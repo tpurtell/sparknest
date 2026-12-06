@@ -427,6 +427,169 @@ async fn an_unsealed_file_is_refused() {
     assert!(r.unwrap_err().contains("not sealed"));
 }
 
+/// Sealed files of `data`, written on node `on`, waiting once for them all.
+async fn sealed_many(c: &TestCluster, on: u64, files: &[(String, Vec<u8>)]) {
+    let v = &c.node(on).vfs;
+    let mut ids = Vec::new();
+    for (name, data) in files {
+        let (a, fh, _) = v
+            .create(FileId::ROOT, name.as_bytes(), 0o644, oflags::WRONLY)
+            .await
+            .unwrap();
+        v.write(fh, 0, data.clone()).await.unwrap();
+        v.release(fh, None).await;
+        ids.push(a.id);
+    }
+    c.eventually("all stable", Duration::from_secs(30), |c| {
+        ids.iter()
+            .all(|&id| c.attr(on, id).unwrap().gen_state == GenState::Stable)
+    })
+    .await;
+    for id in ids {
+        v.seal(id, true).await.unwrap();
+    }
+}
+
+/// CuteAFD issue 240: one rank's manifest of 1600 snapshot paths made a
+/// 248 KB `Create`, over the push message limit. The client sends it in
+/// `Files` batches after an empty `Create`, and the load commits exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_manifest_over_the_create_limit_commits_in_files_batches() {
+    let c = ready(3).await;
+    let (count, each) = (1600usize, 64usize);
+    let files: Vec<(String, Vec<u8>)> = (0..count)
+        .map(|i| {
+            let name = format!(
+                "shared-layer-{:03}-experts-{:03}-{:04}-{}",
+                i / 32,
+                i % 32 * 8,
+                i,
+                "x".repeat(118)
+            );
+            let data = (0..each).map(|j| (i * 7 + j * 13) as u8).collect();
+            (name, data)
+        })
+        .collect();
+    sealed_many(&c, 2, &files).await;
+    let paths: Vec<String> = files.iter().map(|(n, _)| format!("/{n}")).collect();
+    let arena = count * each;
+    let ranks = vec![RankSpec {
+        rank: 0,
+        host: "n3".into(),
+        arena_bytes: arena as u64,
+    }];
+    let create = nest_push::proto::encode(&nest_push::proto::Request::Create {
+        version: nest_push::proto::VERSION,
+        ranks: ranks.clone(),
+        files: paths.clone(),
+    });
+    assert!(
+        create.len() > 240_000 && create.len() > nest_push::proto::MAX_MSG,
+        "{}",
+        create.len()
+    );
+    let (hub, sock) = (c.push_socket(1), c.push_socket(3));
+    let (slots, slot_bytes) = (8u32, 64u32 << 10);
+    let out = tokio::task::spawn_blocking(move || {
+        let t = Some(Duration::from_secs(30));
+        let g = Coordinator::create(&hub, ranks, paths, t).unwrap();
+        g.patterns(vec![Pattern {
+            run: each as u32,
+            dims: vec![],
+        }])
+        .unwrap();
+        g.entries(
+            (0..count as u32)
+                .map(|i| Entry {
+                    file: i,
+                    pattern: 0,
+                    src_base: 0,
+                    dst_base: i as u64 * each as u64,
+                    rank: 0,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let ring = memfd(slots as usize * slot_bytes as usize);
+        let rank = Rank::join(
+            &sock,
+            JoinArgs {
+                group: g.group,
+                token: g.token,
+                rank: 0,
+                ring_fd: ring.as_raw_fd(),
+                slots,
+                slot_bytes,
+            },
+            t,
+        )
+        .unwrap();
+        let rank = std::thread::spawn(move || run_rank(rank, ring, slots, slot_bytes, arena));
+        let forecast = g.start().unwrap();
+        assert_eq!(forecast.rank_bytes, vec![arena as u64]);
+        let out = rank.join().unwrap().expect("rank");
+        loop {
+            match g.next().unwrap() {
+                Some(Event::Done) => break,
+                Some(Event::Progress { .. }) => {}
+                other => panic!("coordinator got {other:?}"),
+            }
+        }
+        out
+    })
+    .await
+    .unwrap();
+    let want: Vec<u8> = files.into_iter().flat_map(|(_, d)| d).collect();
+    assert!(
+        out == want,
+        "the arena differs from the files in manifest order"
+    );
+}
+
+/// `Files` after `Start` is refused: the plan was checked against the
+/// manifest as it stood.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn files_are_refused_once_the_group_started() {
+    let c = ready(2).await;
+    let len = 1usize << 20;
+    sealed(&c, 2, "started.bin", vec![3u8; len]).await;
+    sealed(&c, 2, "late.bin", vec![4u8; 4096]).await;
+    let (hub, sock) = (c.push_socket(1), c.push_socket(1));
+    let r = tokio::task::spawn_blocking(move || {
+        let (mut g, group, token) = one_rank_group(&hub, len as u64, "/started.bin");
+        let (slots, slot_bytes) = (2u32, 64u32 << 10);
+        let ring = memfd(slots as usize * slot_bytes as usize);
+        // Joined but never releasing: the group cannot finish under us.
+        let _rank = Rank::join(
+            &sock,
+            JoinArgs {
+                group,
+                token,
+                rank: 0,
+                ring_fd: ring.as_raw_fd(),
+                slots,
+                slot_bytes,
+            },
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        g.start().unwrap();
+        g.files(vec!["/late.bin".into()]).unwrap();
+        loop {
+            match g.next().unwrap() {
+                Some(Event::Progress { .. }) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&r, Some(Event::Refused(why)) if why.contains("already started")),
+        "{r:?}"
+    );
+}
+
 /// One rank, one file; returns (coordinator, group, token).
 fn one_rank_group(hub: &str, arena: u64, path: &str) -> (Coordinator, u64, u64) {
     let g = Coordinator::create(

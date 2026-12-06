@@ -3376,3 +3376,31 @@ move the small files to a new state dir, start with `data_dir` set (the
 container README's steps). A cold NAS on spinning disks runs with
 `disk_transfers = 2` and its state on an SSD. Hosts that set neither run
 as before, apart from the marker file in their state dir.
+
+## ADR-095 — A push manifest larger than one message follows `Create` in `Files` batches (2026-12-07)
+
+**Context.** sparknestd reads each push request as one SEQPACKET message
+into a `MAX_MSG` (128 KiB) buffer, and `Patterns` and `Entries` were
+already batched under it, but `Create` carried the group's whole file
+manifest. CuteAFD's Ergo EXL3-K4-MC load gives one rank 1600 expert
+shards with ~150-byte snapshot paths: a 248 KB `Create` that the socket
+refuses (EMSGSIZE). CuteAFD had split oversized groups by rank into
+several hub groups, which cannot help when one rank's manifest is too
+large.
+
+**Decision.** `Request::Files(Vec<String>)`, appended to the request enum,
+adds namespace paths to the group this socket created; file ids continue
+from `Create`'s, and it is refused once the group has started. The client
+sends a manifest whose `Create` fits exactly as before, so older hubs keep
+working; a larger one goes as an empty `Create` followed by `Files`
+batches under `MAX_MSG`. An older hub cannot decode `Files`, closes the
+socket and so fails the group; the client's error says so.
+
+**Alternatives.** Several hub groups per rank (each rank joins several
+groups with a ring each: every engine's copy loop multiplexes rings);
+shorter manifest paths (blob paths are still ~125 bytes, 200 KB for 1600
+files); a larger `MAX_MSG` (a SEQPACKET message must fit the sender's
+socket buffer, capped by `net.core.wmem_max` for an unprivileged engine).
+
+**Consequences.** Only the hub (the coordinator's host) needs 0.9.5 for a
+large manifest; ranks and sources are unchanged.

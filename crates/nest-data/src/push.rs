@@ -1068,6 +1068,20 @@ impl Push {
         Ok((group, token))
     }
 
+    /// `Files`: more of the manifest, before `Start`.
+    fn add_files(&self, group: u64, files: Vec<String>) -> NestResult<()> {
+        let mut st = self.state.lock();
+        let g = st
+            .hub
+            .get_mut(&group)
+            .ok_or_else(|| invalid("no such group"))?;
+        if g.started {
+            return Err(invalid("already started"));
+        }
+        g.files.extend(files);
+        Ok(())
+    }
+
     fn add_plan(&self, group: u64, patterns: Vec<Pattern>, entries: Vec<Entry>) -> NestResult<()> {
         let mut st = self.state.lock();
         let g = st
@@ -2575,6 +2589,11 @@ impl Push {
                     }
                     Err(e) => Some(Event::Refused(e.to_string())),
                 },
+                Request::Files(f) => owns_group
+                    .ok_or_else(|| invalid("no group"))
+                    .and_then(|g| self.add_files(g, f))
+                    .err()
+                    .map(|e| Event::Refused(e.to_string())),
                 Request::Patterns(p) => owns_group
                     .ok_or_else(|| invalid("no group"))
                     .and_then(|g| self.add_plan(g, p, Vec::new()))

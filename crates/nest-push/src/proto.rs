@@ -64,6 +64,12 @@ pub enum Request {
     },
     /// The engine is done with this slot (its copy out has completed).
     Release { slot: u32 },
+    /// More namespace paths for the group this socket created, appended
+    /// after `Create`'s (file ids continue from them); refused once the
+    /// group has started. A manifest whose `Create` would pass `MAX_MSG`
+    /// goes here in batches. sparknestd 0.9.4 and earlier cannot decode
+    /// it and close the socket, which fails the group.
+    Files(Vec<String>),
 }
 
 /// sparknestd → engine.

@@ -351,12 +351,17 @@ pub struct Coordinator {
     conn: Conn,
     pub group: u64,
     pub token: u64,
+    /// Files went in `Files` requests, which an older sparknestd cannot
+    /// decode: it closes the socket.
+    appended_files: bool,
 }
 
 impl Coordinator {
     /// `timeout` bounds every call on the group's socket from the first
     /// send on (see [`Conn::set_timeout`]); [`Coordinator::set_timeout`]
-    /// changes it later.
+    /// changes it later. A manifest whose `Create` would pass
+    /// `proto::MAX_MSG` goes after it in `Files` batches (sparknestd 0.9.5
+    /// and later); one that fits stays in `Create`, as older hosts expect.
     pub fn create(
         socket: &str,
         ranks: Vec<RankSpec>,
@@ -364,19 +369,63 @@ impl Coordinator {
         timeout: Option<std::time::Duration>,
     ) -> io::Result<Coordinator> {
         let conn = Conn::connect_timeout(socket, timeout)?;
-        conn.request(
-            &Request::Create {
+        let whole = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: ranks.clone(),
+            files: files.clone(),
+        });
+        let (msg, appended) = if whole.len() <= proto::MAX_MSG {
+            (whole, Vec::new())
+        } else {
+            let create = Request::Create {
                 version: proto::VERSION,
                 ranks,
-                files,
+                files: Vec::new(),
+            };
+            (proto::encode(&create), files)
+        };
+        conn.send(&msg, None)?;
+        let mut g = match conn.event()? {
+            Some(Event::Created { group, token }) => Coordinator {
+                conn,
+                group,
+                token,
+                appended_files: false,
             },
-            None,
-        )?;
-        match conn.event()? {
-            Some(Event::Created { group, token }) => Ok(Coordinator { conn, group, token }),
-            Some(e) => Err(refused(e)),
-            None => Err(io::Error::other("sparknestd closed the push socket")),
+            Some(e) => return Err(refused(e)),
+            None => return Err(io::Error::other("sparknestd closed the push socket")),
+        };
+        if !appended.is_empty() {
+            g.files(appended)?;
         }
+        Ok(g)
+    }
+
+    /// Append files to the group's manifest (ids continue in order), in as
+    /// many messages as needed. Before `start` only.
+    pub fn files(&mut self, f: Vec<String>) -> io::Result<()> {
+        self.appended_files = true;
+        send_batched(&self.conn, f, Request::Files).map_err(|e| self.closed(e))
+    }
+
+    /// Name the likely cause when sparknestd closed the socket after `Files`.
+    fn closed(&self, e: io::Error) -> io::Error {
+        let gone = matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+        );
+        if !(self.appended_files && gone) {
+            return e;
+        }
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e} after the manifest went in Files requests \
+                 (sparknestd 0.9.4 and earlier cannot decode them)"
+            ),
+        )
     }
 
     pub fn set_timeout(&self, t: Option<std::time::Duration>) -> io::Result<()> {
@@ -385,25 +434,32 @@ impl Coordinator {
 
     /// Send patterns (appended in order), in as many messages as needed.
     pub fn patterns(&self, p: Vec<Pattern>) -> io::Result<()> {
-        send_batched(&self.conn, p, Request::Patterns)
+        send_batched(&self.conn, p, Request::Patterns).map_err(|e| self.closed(e))
     }
 
     /// Send entries (appended), in as many messages as needed.
     pub fn entries(&self, e: Vec<Entry>) -> io::Result<()> {
-        send_batched(&self.conn, e, Request::Entries)
+        send_batched(&self.conn, e, Request::Entries).map_err(|e| self.closed(e))
     }
 
     /// Check the plan; streaming starts once every rank has joined.
     /// Progress before Planned is skipped: sparknestd 0.6.3 and earlier
     /// could send some once sources were streaming.
     pub fn start(&self) -> io::Result<Forecast> {
-        self.conn.request(&Request::Start, None)?;
+        self.conn
+            .request(&Request::Start, None)
+            .map_err(|e| self.closed(e))?;
         loop {
-            match self.conn.event()? {
+            match self.conn.event().map_err(|e| self.closed(e))? {
                 Some(Event::Planned(f)) => return Ok(f),
                 Some(Event::Progress { .. }) => {}
                 Some(e) => return Err(refused(e)),
-                None => return Err(io::Error::other("sparknestd closed the push socket")),
+                None => {
+                    return Err(self.closed(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "sparknestd closed the push socket",
+                    )));
+                }
             }
         }
     }
@@ -562,6 +618,7 @@ mod tests {
             conn: b,
             group: 1,
             token: 2,
+            appended_files: false,
         };
         a.send_event(&Event::Progress { done: 1, total: 9 })
             .unwrap();
@@ -573,6 +630,177 @@ mod tests {
         ));
         a.send_event(&Event::Refused("plan: no".into())).unwrap();
         assert_eq!(g.start().unwrap_err().to_string(), "plan: no");
+    }
+
+    /// A manifest like CuteAFD's Ergo EXL3 rank 0 (issue 240): 1600
+    /// snapshot paths, a 248 KB `Create`.
+    fn big_manifest() -> Vec<String> {
+        let dir = format!(
+            "hf-home/hub/models--org--Model-EXL3-K4-MC/snapshots/{}",
+            "6e3b".repeat(10)
+        );
+        (0..1600)
+            .map(|i| {
+                format!(
+                    "{dir}/shared-layer-{:03}-experts-{:03}-{:03}-0001-{}.safetensors",
+                    i / 32,
+                    i % 32 * 8,
+                    i % 32 * 8 + 8,
+                    "x".repeat(6)
+                )
+            })
+            .collect()
+    }
+
+    fn hub(tag: &str) -> (String, Listener) {
+        let name = format!("@nest-push-files-{tag}-{}", std::process::id());
+        let l = Listener::bind(&name).unwrap();
+        (name, l)
+    }
+
+    fn one_rank() -> Vec<RankSpec> {
+        vec![RankSpec {
+            rank: 0,
+            host: "n1".into(),
+            arena_bytes: 1 << 30,
+        }]
+    }
+
+    /// A manifest whose `Create` would pass the limit goes after an empty
+    /// `Create` in `Files` batches under it, in order; one that fits stays
+    /// whole in `Create`, as older hosts expect.
+    #[test]
+    fn a_manifest_over_the_limit_goes_in_files_batches() {
+        let files = big_manifest();
+        let whole = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: one_rank(),
+            files: files.clone(),
+        });
+        assert!(
+            whole.len() > 240_000 && whole.len() > proto::MAX_MSG,
+            "{}",
+            whole.len()
+        );
+        for (tag, files) in [("big", files), ("small", vec!["w.bin".to_string()])] {
+            let (name, l) = hub(tag);
+            let want = files.clone();
+            let t = std::thread::spawn(move || {
+                Coordinator::create(
+                    &name,
+                    one_rank(),
+                    files,
+                    Some(std::time::Duration::from_secs(5)),
+                )
+            });
+            let s = l.accept().unwrap();
+            let mut buf = Vec::new();
+            s.recv(&mut buf).unwrap().unwrap();
+            assert!(buf.len() <= proto::MAX_MSG);
+            let mut got = match proto::decode::<Request>(&buf).unwrap() {
+                Request::Create { files, .. } => files,
+                other => panic!("{other:?}"),
+            };
+            s.send_event(&Event::Created { group: 4, token: 5 })
+                .unwrap();
+            let mut batches = 0;
+            while got.len() < want.len() {
+                buf.clear();
+                s.recv(&mut buf).unwrap().unwrap();
+                assert!(buf.len() <= proto::MAX_MSG);
+                match proto::decode::<Request>(&buf).unwrap() {
+                    Request::Files(f) => got.extend(f),
+                    other => panic!("{other:?}"),
+                }
+                batches += 1;
+            }
+            let g = t.join().unwrap().unwrap();
+            assert_eq!((g.group, g.token), (4, 5));
+            assert_eq!(got, want);
+            assert_eq!(batches > 1, tag == "big", "{tag}: {batches} Files batches");
+            assert_eq!(g.appended_files, tag == "big");
+        }
+    }
+
+    /// Request as sparknestd 0.9.4 and earlier decode it: no `Files`.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    enum OldRequest {
+        Create {
+            version: u32,
+            ranks: Vec<RankSpec>,
+            files: Vec<String>,
+        },
+        Patterns(Vec<Pattern>),
+        Entries(Vec<Entry>),
+        Start,
+        Join {
+            version: u32,
+            group: u64,
+            token: u64,
+            rank: u32,
+            slots: u32,
+            slot_bytes: u32,
+        },
+        Release {
+            slot: u32,
+        },
+    }
+
+    /// An older hub cannot decode `Files` and closes the socket, as its
+    /// engine loop does on any undecodable request: the coordinator fails
+    /// promptly, naming why, and nothing starts.
+    #[test]
+    fn an_old_daemon_that_cannot_decode_files_fails_the_group_cleanly() {
+        let (name, l) = hub("old");
+        let daemon = std::thread::spawn(move || {
+            let s = l.accept().unwrap();
+            let mut started = false;
+            loop {
+                let mut buf = Vec::new();
+                if s.recv(&mut buf).unwrap().is_none() {
+                    break;
+                }
+                match proto::decode::<OldRequest>(&buf) {
+                    Ok(OldRequest::Create { .. }) => s
+                        .send_event(&Event::Created { group: 1, token: 2 })
+                        .unwrap(),
+                    Ok(OldRequest::Start) => started = true,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            started
+        });
+        let t = std::time::Instant::now();
+        let r = (|| {
+            let g = Coordinator::create(
+                &name,
+                one_rank(),
+                big_manifest(),
+                Some(std::time::Duration::from_secs(5)),
+            )?;
+            g.patterns(vec![Pattern {
+                run: 64,
+                dims: vec![],
+            }])?;
+            g.entries(vec![Entry {
+                file: 0,
+                pattern: 0,
+                src_base: 0,
+                dst_base: 0,
+                rank: 0,
+            }])?;
+            g.start()
+        })();
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("0.9.4 and earlier"), "{e}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(4),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(!daemon.join().unwrap(), "the old daemon never saw Start");
     }
 
     #[test]
