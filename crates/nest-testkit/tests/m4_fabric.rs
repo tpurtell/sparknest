@@ -103,9 +103,10 @@ async fn sequential_remote_read_uses_rdma() {
         2 * size,
         "every byte should arrive over RDMA once per pass"
     );
-    // Read exactly as asked (ADR-065): one fabric read per 1 MiB request,
-    // plus each pass's read at the end of the file.
-    assert_eq!(reads, 2 * (size.div_ceil(1 << 20) + 1));
+    // Read exactly as asked (ADR-065): one fabric read per 1 MiB request.
+    // Each pass's read at the end of the file is answered locally (a stable
+    // file's size is final).
+    assert_eq!(reads, 2 * size.div_ceil(1 << 20));
 
     // Same bytes straight from the fabric with 8 chunks in flight, to
     // separate transport + server cost from the Vfs read path.

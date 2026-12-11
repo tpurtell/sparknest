@@ -109,3 +109,10 @@ raw CSV).
 - Watch a live fabric link drop fail over to the LAN standby on real
   hardware (0.5.0 tested it in-process and on the trial cluster's
   start-up paths only; needs a quiet window).
+- Investigate an openraft 0.10.0-alpha.35 assertion seen once (2026-12-11)
+  under the full test suite: `replication/stream_state.rs:105`, "expect
+  AppendEntries prev_log_id(T1-N1.10) to be immediately before the first
+  entry at index 100", in m1's `wiped_node_rejoins_from_snapshot_and_reports_lost_replicas`
+  (a wiped follower rejoining from a snapshot). Passed 5 of 5 alone and in
+  the next full run. A panic there in production would stop replication to
+  that follower.

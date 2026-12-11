@@ -915,8 +915,15 @@ fn writer(
                 } => {
                     let size = f.file.metadata()?.len();
                     let n = (len as u64).min(size.saturating_sub(offset)) as u32;
-                    send_more(&s, &answer_header(ANSWER, id, n))?;
-                    send_file(&s, &f.file, offset, n as usize)?;
+                    if n == 0 {
+                        // Nothing follows (a read at or past the end):
+                        // corked, the header would wait out the kernel's
+                        // 200 ms cork.
+                        s.write_all(&answer_header(ANSWER, id, 0))?;
+                    } else {
+                        send_more(&s, &answer_header(ANSWER, id, n))?;
+                        send_file(&s, &f.file, offset, n as usize)?;
+                    }
                     drop(f); // the object's guard: its bytes are on the wire
                     if let Some(l) = lanes.upgrade() {
                         l.stats.served.fetch_add(1, Ordering::Relaxed);

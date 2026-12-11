@@ -143,11 +143,22 @@ async fn lanes_carry_reads_both_ways() {
             .await,
         Err(NestError::NotFound)
     );
-    // Past the end: nothing.
-    let r = offgrid
-        .read(NodeId(1), FileId(7), Generation(3), big.len() as u64, 10)
-        .await;
-    assert_eq!(r.unwrap(), Vec::<u8>::new());
+    // Past the end: nothing, at once. A body-less answer's header was sent
+    // corked (MSG_MORE) with nothing after it, so each waited out the
+    // kernel's 200 ms cork; an hf cache scan reads thousands of small files
+    // to their end.
+    let t = std::time::Instant::now();
+    for _ in 0..5 {
+        let r = offgrid
+            .read(NodeId(1), FileId(7), Generation(3), big.len() as u64, 10)
+            .await;
+        assert_eq!(r.unwrap(), Vec::<u8>::new());
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(250),
+        "5 reads past the end took {:?}",
+        t.elapsed()
+    );
     assert!(
         core.stats
             .served_bytes

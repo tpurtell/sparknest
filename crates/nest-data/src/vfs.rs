@@ -2595,6 +2595,11 @@ impl Vfs {
                 }
                 return r;
             }
+            // A stable generation's size is final: a read at or past its
+            // end is answered here, with no trip to a holder.
+            if a.gen_state == GenState::Stable && offset >= a.size {
+                return Ok(Vec::new());
+            }
             // No local copy: each read exactly as asked (the kernel reads
             // ahead, ADR-065), from whichever copy is least busy.
             if a.gen_state == GenState::Stable

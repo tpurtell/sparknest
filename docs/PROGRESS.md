@@ -3,6 +3,20 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-11 — Reads at a file's end from off-grid hosts took 200 ms
+
+Tidy hub timed out: `hf cache prune --dry-run` ran past 10 minutes on 5 s of
+CPU. hf reads every shared blob's small `.refs` file to its end, and a read
+at the end of a file held only on an off-grid host (maxq holds most of the
+hub's, kakapo some) took ~215 ms against 4 ms for the bytes before it; the
+fabric hosts answered at once. A lane answers with a header sent MSG_MORE,
+then the file by sendfile; with no bytes to follow the header sat corked
+until the kernel's 200 ms cork timer. Now a body-less answer is sent
+uncorked, and a reader answers a read at or past a stable file's end
+itself, with no trip to a holder (so hosts reading from an older server
+are fixed too). `lanes_carry_reads_both_ways` now times five reads past
+the end: 1.04 s before, milliseconds after.
+
 ## 2026-12-11 — Updating a cached model to the Hub's newest commit (ADR-095)
 
 TJ could not download kindlingai/glm-5.3-exlr8-k2-k3-k4's new main: a
