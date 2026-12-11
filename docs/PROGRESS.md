@@ -16,7 +16,11 @@ uncorked, and a reader answers a read at or past a stable file's end
 itself, with no trip to a holder (so hosts reading from an older server
 are fixed too). `lanes_carry_reads_both_ways` now times five reads past
 the end: 1.04 s before, milliseconds after.
-Released as 0.9.5, with the update below (ADR-095).
+Released as 0.9.5, with the update below (ADR-095) (tap bottles-20261211-1,
+image `ghcr.io/tpurtell/sparknest:0.9.5`); every host has the 0.9.5 keg, the
+daemons keep running 0.9.4 (kakapo, cassowary, maxq 0.9.3) until their next
+restart. Tidy hub needs only raptor's restart; maxq and kakapo serve
+end-of-file reads fast once they restart too.
 
 ## 2026-12-11 — Updating a cached model to the Hub's newest commit (ADR-095)
 
