@@ -16,6 +16,7 @@ uncorked, and a reader answers a read at or past a stable file's end
 itself, with no trip to a holder (so hosts reading from an older server
 are fixed too). `lanes_carry_reads_both_ways` now times five reads past
 the end: 1.04 s before, milliseconds after.
+Released as 0.9.5, with the update below (ADR-095).
 
 ## 2026-12-11 — Updating a cached model to the Hub's newest commit (ADR-095)
 
