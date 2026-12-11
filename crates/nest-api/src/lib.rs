@@ -1333,6 +1333,10 @@ struct HfSizeQ {
     #[serde(default)]
     kind: String,
     revision: Option<String>,
+    /// Size the branch's newest commit on the Hub, not the one the hub
+    /// caches (ADR-095).
+    #[serde(default)]
+    update: bool,
 }
 
 /// A repo as given (an id, `repo@branch`, or a huggingface.co link), with
@@ -1368,6 +1372,7 @@ async fn hf_size(State(api): State<Api>, Query(q): Query<HfSizeQ>) -> R<serde_js
         &repo,
         &kind,
         revision.as_deref(),
+        q.update,
     )
     .await?;
     Ok(Json(json!({
@@ -1402,12 +1407,13 @@ async fn hf_refs(State(api): State<Api>, Query(q): Query<HfRefsQ>) -> R<serde_js
             v.into_iter()
                 .map(|b| {
                     let have = std::fs::read_to_string(dir.join(&b.name)).ok();
-                    let cached = match have.as_deref().map(str::trim) {
+                    let have = have.as_deref().map(str::trim);
+                    let cached = match have {
                         Some(c) if c == b.sha => "current",
                         Some(_) => "older",
                         None => "",
                     };
-                    json!({ "name": b.name, "sha": b.sha, "cached": cached })
+                    json!({ "name": b.name, "sha": b.sha, "cached": cached, "have": have })
                 })
                 .collect()
         };
@@ -1447,6 +1453,11 @@ struct HfDownloadReq {
     /// Unused (the daemon finds hf itself); kept for older CLIs.
     #[allow(dead_code)]
     hf: Option<String>,
+    /// Update the branch (default main) to its newest commit on the Hub,
+    /// doing this with the commit it named before (ADR-095). Without it a
+    /// branch the hub caches is finished at its cached commit.
+    #[serde(default)]
+    update: Option<nest_place::hfimport::Previous>,
 }
 
 /// Download a repo: the files no host has, spread over the hosts (or on
@@ -1461,6 +1472,12 @@ async fn hf_download(State(api): State<Api>, Json(r): Json<HfDownloadReq>) -> R<
         ..r
     };
     if let Some(archive) = r.archive.filter(|a| !a.is_empty()) {
+        if r.update.is_some() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "an update downloads onto hosts; offload it into the archive afterwards".into(),
+            ));
+        }
         if !r.host.is_empty() || !r.hosts.is_empty() {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -1487,6 +1504,7 @@ async fn hf_download(State(api): State<Api>, Json(r): Json<HfDownloadReq>) -> R<
             r.revision,
             hosts,
             r.in_flight.unwrap_or(4).clamp(1, 16),
+            r.update,
         )
         .await?;
     Ok(Json(json!({ "job": job, "attached": attached })))

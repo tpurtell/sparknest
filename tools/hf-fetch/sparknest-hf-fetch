@@ -98,8 +98,14 @@ def plan(args):
     info = HfApi().repo_info(
         args.repo, repo_type=args.repo_type, revision=args.revision, files_metadata=True
     )
+    # Each file's blob name in the cache (hf's etag): an LFS file's sha256,
+    # else its git blob id. A blob another revision has is only linked.
+    def blob(s):
+        lfs = getattr(s, "lfs", None)
+        return (lfs.sha256 if lfs else None) or getattr(s, "blob_id", None)
+
     files = [
-        {"name": s.rfilename, "size": int(s.size or 0)}
+        {"name": s.rfilename, "size": int(s.size or 0), "blob": blob(s)}
         for s in (info.siblings or [])
     ]
     emit({"sha": info.sha, "files": files})

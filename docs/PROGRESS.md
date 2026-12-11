@@ -3,6 +3,27 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-11 — Updating a cached model to the Hub's newest commit (ADR-095)
+
+TJ could not download kindlingai/glm-5.3-exlr8-k2-k3-k4's new main: a
+cached repo was always sized and fetched at its cached commit, and the
+dialog had no way to ask otherwise. TJ ran plain `hf download`, which moved
+`refs/main` before fetching and left the old revision detached (TJ is
+letting it go). Now the dialog spots a branch the Hub has moved past
+(`/v1/hf/refs` returns the cached commit as `have`), sizes only the new
+files, and offers Update with Replace (default) or Keep both;
+`nest hf download REPO --update replace|keep` does the same. The branch
+moves only once the new commit is whole (a cancel or failed file leaves it,
+as before this a cancelled download moved it too). Replace then removes the
+old revision unless another ref, such as a Cute pin, names it; Keep names it
+`refs/keep/sparknest-<branch>-<sha7>`. A cached `repo@branch` now resolves
+to its cached commit, so Finish on a per-branch row no longer jumps to the
+Hub's newest. Files whose blob the repo already has are linked, not counted
+against room. Reviewed by Fable before building; tested on the trial
+cluster (see ADR-095). The first Replace run left the old snapshot behind
+while reporting it removed; not reproduced in three runs since, and Replace
+now checks hf's `revisions_deleted` and says when a revision stayed.
+
 ## 2026-11-26 — eyrie: cold storage on a spinning disk
 
 eyrie (QNAP TS-X64, 172.22.1.11, 10 GbE) joined as off-grid host 13 on

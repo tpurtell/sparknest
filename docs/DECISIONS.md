@@ -3376,3 +3376,75 @@ move the small files to a new state dir, start with `data_dir` set (the
 container README's steps). A cold NAS on spinning disks runs with
 `disk_transfers = 2` and its state on an SSD. Hosts that set neither run
 as before, apart from the marker file in their state dir.
+
+## ADR-095 — Updating a cached branch to the Hub's newest commit (2026-12-11; amends ADR-043 and ADR-061)
+
+**Context.** kindlingai's glm-5.3-exlr8-k2-k3-k4 got a new main on the
+Hub. The Download dialog said "already complete in the cluster" and
+refused, so TJ ran `hf download` by hand. A repo the hub caches is sized and
+downloaded at the commit its `refs/main` names (Finish never jumps to a
+newer one, ADR-043), the dialog dropped `@main`, and its branch picker only
+showed for repos with two or more branches. Plain hf writes the ref before
+fetching, so the old commit was at once detached: hidden from the list
+(ADR-061's amendment) and deleted by the next Tidy hub. Reviewing the fix
+found two more problems. `REPO@main` already fetched the Hub's newest
+main, so Finish on a per-branch row (`repo@main`) did jump, which ADR-043
+forbids. And a download wrote its branch's ref once any file of the
+snapshot existed, so a cancelled or part-failed download moved the branch
+too.
+
+**Decision.**
+1. **A cached branch means its cached commit** unless an update is asked
+   for: `org/name@branch` resolves through the hub's `refs/<branch>`
+   (nested refs too) when it exists, else on the Hub. A commit is itself.
+   Sizing, Finish and downloads all use this (`resolve_revision`).
+2. **`update`** on `/v1/hf/download` (`replace` or `keep`, no default) and
+   on `/v1/hf/size` (a boolean), and `nest hf download --update
+   replace|keep`, take the branch (default main) at its newest commit on
+   the Hub. Not with an archive (download onto hosts, then offload), nor
+   with a commit.
+3. **The branch moves only when the new commit is whole**: not cancelled,
+   no file failed, every file of the plan in its snapshot. Otherwise the
+   old commit stays named, nothing is removed, and the job says so.
+4. **Then `keep`** names the old commit `refs/keep/sparknest-<branch>-<sha7>`
+   (raw, no newline, as hf reads refs), written just before the branch
+   moves; it is a model row of its own, deleted as a branch (ADR-081).
+   **`replace`** removes the old commit with `hf cache rm` once the branch
+   names the new one; blobs the new one shares stay. If any other ref (a
+   tag, CuteAFD's `refs/keep/<name>`) still names the old commit it is not
+   removed, since `hf cache rm` would drop that ref too.
+5. **Files the hub already holds are linked, not fetched.** The plan
+   carries each file's blob name (an LFS file's sha256, else its git blob
+   id); a file whose blob the repo has is still given to a host, which only
+   makes its pointer, but counts no bytes against room or progress.
+6. **The dialog** shows "has a newer version on the Hub" when the chosen
+   branch's ref is `older` (`/v1/hf/refs` now returns `have`, the cached
+   commit), sizes only the new files, offers Replace (default) or Keep
+   both, and enables Update even when no file is new (only the branch
+   moves).
+
+An update requested while one for the same commit is already downloading
+attaches to it, with that one's choice. An old ref naming a commit with no
+snapshot (a plain hf download that failed) has nothing to keep or remove;
+the branch just moves. hf answers success when `cache rm` finds nothing, so
+Replace checks its `revisions_deleted` and says when the old revision is
+still there. Update jobs are named `hf download org/name@branch (update
+old -> new, …)`: cancelling and the Models view's running downloads match on
+`hf download `.
+
+Tested on the trial cluster, each repo first cached at its previous main:
+hf-internal-testing/tiny-random-gpt2 with Keep (two rows, `main` and
+`keep/sparknest-main-914a383`); tiny-random-bert with Replace (9 of 10
+files linked, not fetched; the old snapshot gone); sshleifer/tiny-gpt2
+with Replace while `refs/keep/cute` named the old commit (kept, with a
+note); updating again (already the newest); an update naming a commit
+(refused); openai-community/gpt2 (5.6 GB) cancelled mid-fetch (`refs/main`
+unchanged, nothing kept) and then finished. A cached `main` sized and
+finished at its cached commit throughout.
+
+**Alternatives.** Making an explicit branch mean "the Hub's newest": that
+is how Finish on per-branch rows jumped. Keeping the old commit by default:
+it brings back the near-duplicate rows ADR-061's amendment removed, and an
+old version is one Keep away. Leaving it detached, as plain hf does: hidden
+but still taking space until someone tidies. Removing the old commit before
+the new one is whole: a failed update would leave neither.

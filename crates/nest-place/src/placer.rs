@@ -1943,8 +1943,15 @@ impl Placer {
             let here = me.vfs.data().id();
             // Only what the cluster lacks is fetched (hf skips files the hub
             // cache holds, wherever they are); nothing is moved here.
-            match crate::hfimport::download_size(&hf, &mount_hub, &repo, &kind, revision.as_deref())
-                .await
+            match crate::hfimport::download_size(
+                &hf,
+                &mount_hub,
+                &repo,
+                &kind,
+                revision.as_deref(),
+                false,
+            )
+            .await
             {
                 Ok(s) => {
                     let mut p = progress.lock();
@@ -2186,6 +2193,9 @@ impl Placer {
     /// has is finished at its cached revision; a new one at its main branch,
     /// whose ref is then written. Returns the job id, and whether it was
     /// already running here for that commit (a second ask joins it).
+    /// `update`: take the branch at the Hub's newest commit, then replace or
+    /// keep the one it named (ADR-095).
+    #[allow(clippy::too_many_arguments)]
     pub async fn hf_download_spread(
         self: &Arc<Self>,
         hub: String,
@@ -2194,20 +2204,40 @@ impl Placer {
         revision: Option<String>,
         hosts: Vec<String>,
         in_flight: usize,
+        update: Option<crate::hfimport::Previous>,
     ) -> NestResult<(u64, bool)> {
-        use crate::hfimport::{FetchHost, FetchState};
+        use crate::hfimport::{FetchHost, FetchState, Previous};
         let mount_hub = self.mount_hub(&hub)?;
+        let is_sha = |r: &str| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit());
+        if update.is_some() && revision.as_deref().is_some_and(is_sha) {
+            return Err(NestError::Invalid(
+                "an update names a branch, not a commit".into(),
+            ));
+        }
         let cached = crate::hfimport::cached_revision(&mount_hub, &repo, &kind);
-        let rev = revision.clone().or(cached.clone());
+        let rev = crate::hfimport::resolve_revision(
+            &mount_hub,
+            &repo,
+            &kind,
+            revision.as_deref(),
+            update.is_some(),
+        );
         // Planned before the job starts, so a wrong name fails the request.
         let plan =
             crate::hfimport::repo_plan(None, &mount_hub, &repo, &kind, rev.as_deref()).await?;
-        let is_sha = |r: &str| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit());
         let branch = match (&revision, &cached) {
+            _ if update.is_some() => Some(revision.clone().unwrap_or_else(|| "main".into())),
             (None, None) => Some("main".to_string()),
             (Some(r), _) if !is_sha(r) => Some(r.clone()),
             _ => None,
         };
+        // An update replaces or keeps the commit the branch named, if any
+        // and not already the newest (ADR-095).
+        let previous = update.and_then(|u| {
+            let b = branch.as_deref()?;
+            let old = crate::hfimport::cached_ref(&mount_hub, &repo, &kind, b)?;
+            (old != plan.sha).then_some((u, old))
+        });
         // Where: the places named (hosts, a host's disks, off-grid hosts;
         // ADR-075), else every serving fabric host; room is free space
         // above the margin spread imports keep.
@@ -2280,22 +2310,37 @@ impl Placer {
         if fhosts.is_empty() {
             return Err(NestError::Invalid("no host to download to".into()));
         }
-        // What the hub lacks at that commit.
-        let snap = mount_hub
-            .join(crate::hfimport::repo_dir(&kind, &repo))
-            .join("snapshots")
-            .join(&plan.sha);
+        // What the hub lacks at that commit. A file whose blob the repo
+        // already has (another revision shares it) is only linked: it is
+        // still given to a host, which makes its pointer, but takes no room.
+        let repo_path = mount_hub.join(crate::hfimport::repo_dir(&kind, &repo));
+        let snap = repo_path.join("snapshots").join(&plan.sha);
         let all: Vec<(String, u64)> = plan
             .files
             .iter()
             .map(|f| (f.name.clone(), f.size))
             .collect();
-        let (missing, present): (Vec<_>, Vec<_>) = {
+        let (missing, present, linked): (Vec<_>, Vec<_>, usize) = {
             let snap = snap.clone();
-            let all = all.clone();
+            let blobs = repo_path.join("blobs");
+            let files = plan.files.clone();
             tokio::task::spawn_blocking(move || {
-                all.into_iter()
-                    .partition::<Vec<_>, _>(|(n, _)| std::fs::metadata(snap.join(n)).is_err())
+                let (mut missing, mut present, mut linked) = (Vec::new(), Vec::new(), 0);
+                for f in files {
+                    if std::fs::metadata(snap.join(&f.name)).is_ok() {
+                        present.push((f.name, f.size));
+                    } else if f
+                        .blob
+                        .as_deref()
+                        .is_some_and(|b| !b.contains('/') && blobs.join(b).exists())
+                    {
+                        linked += 1;
+                        missing.push((f.name, 0));
+                    } else {
+                        missing.push((f.name, f.size));
+                    }
+                }
+                (missing, present, linked)
             })
             .await
             .map_err(|e| NestError::Io(e.to_string()))?
@@ -2321,7 +2366,23 @@ impl Placer {
 
         let job = Arc::new(Mutex::new(ClusterJob {
             id,
-            what: format!("hf download {}", at_revision(&repo, &revision)),
+            what: match previous {
+                // "hf download " first: cancelling and the Models view's
+                // running downloads go by it.
+                Some((u, ref old)) => format!(
+                    "hf download {}@{} (update {:.7} -> {:.7}, {})",
+                    repo,
+                    branch.as_deref().unwrap_or("main"),
+                    old,
+                    plan.sha,
+                    if u == Previous::Keep {
+                        "keeping the old"
+                    } else {
+                        "replacing the old"
+                    }
+                ),
+                None => format!("hf download {}", at_revision(&repo, &revision)),
+            },
             started_ms: now_ms(),
             ..Default::default()
         }));
@@ -2332,6 +2393,18 @@ impl Placer {
                     "{} of {} files already in the cluster",
                     present.len(),
                     all.len()
+                ));
+            }
+            if linked > 0 {
+                j.notes.push(format!(
+                    "{linked} files are shared with a revision already here: linked, not fetched"
+                ));
+            }
+            if update.is_some() && previous.is_none() {
+                j.notes.push(format!(
+                    "the hub's {} already is the newest ({:.7})",
+                    branch.as_deref().unwrap_or("main"),
+                    plan.sha
                 ));
             }
             for (i, h) in fhosts.iter().enumerate() {
@@ -2373,7 +2446,7 @@ impl Placer {
 
         let me = self.clone();
         tokio::spawn(async move {
-            let ref_path = branch.map(|b| {
+            let ref_path = branch.clone().map(|b| {
                 mount_hub
                     .join(crate::hfimport::repo_dir(&kind, &repo))
                     .join("refs")
@@ -2537,21 +2610,135 @@ impl Placer {
             // download that fetched nothing (cancelled, every file failed)
             // left a repo whose ref names a commit it does not have, which hf
             // then ignores and cannot delete.
+            // An update moves its branch only once every file of the new
+            // commit is there (not cancelled, nothing failed): otherwise the
+            // old commit stays named and nothing is replaced (ADR-095).
+            let mut update_notes = Vec::new();
+            let mut replace_old = None;
             if let Some(r) = ref_path.clone() {
                 let sha = plan.sha.clone();
                 let snap = snap.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let names: Vec<String> = plan.files.iter().map(|f| f.name.clone()).collect();
+                let previous = previous.clone();
+                let cancelled = job.lock().cancelled;
+                let failed = !sched.failed.is_empty();
+                let refs_dir = r
+                    .ancestors()
+                    .find(|a| a.ends_with("refs"))
+                    .map(std::path::Path::to_path_buf);
+                let b = branch.clone().unwrap_or_default();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut notes = Vec::new();
+                    let mut replace = None;
                     if !snap.is_dir() {
-                        return Ok(());
+                        return (notes, replace);
+                    }
+                    if let Some((u, old)) = &previous {
+                        let whole = !cancelled
+                            && !failed
+                            && names.iter().all(|n| std::fs::metadata(snap.join(n)).is_ok());
+                        if !whole {
+                            notes.push(format!(
+                                "refs/{b} still names {old:.7}: the new commit is not whole, so nothing was replaced; run it again to finish"
+                            ));
+                            return (notes, replace);
+                        }
+                        // A ref naming a commit with no snapshot (a plain
+                        // hf download that failed) keeps nothing: hf
+                        // ignores a repo with such a ref (ADR-076).
+                        let had = snap.parent().is_some_and(|d| d.join(old).is_dir());
+                        if !had {
+                            notes.push(format!(
+                                "refs/{b} named {old:.7}, which has no snapshot here: nothing to keep or remove"
+                            ));
+                        }
+                        if had
+                            && *u == Previous::Keep
+                            && let Some(refs) = &refs_dir
+                        {
+                            let k = refs.join(crate::hfimport::keep_ref(&b, old));
+                            if let Some(d) = k.parent() {
+                                let _ = std::fs::create_dir_all(d);
+                            }
+                            match std::fs::write(&k, old) {
+                                Ok(()) => notes.push(format!(
+                                    "kept {old:.7} as refs/{}",
+                                    crate::hfimport::keep_ref(&b, old)
+                                )),
+                                Err(e) => {
+                                    notes.push(format!(
+                                        "could not keep {old:.7} ({e}); refs/{b} left on it"
+                                    ));
+                                    return (notes, replace);
+                                }
+                            }
+                        }
                     }
                     if let Some(d) = r.parent() {
                         let _ = std::fs::create_dir_all(d);
                     }
-                    std::fs::write(&r, &sha)
+                    if let Err(e) = std::fs::write(&r, &sha) {
+                        notes.push(format!("writing refs/{b}: {e}"));
+                        return (notes, replace);
+                    }
+                    if let (Some((Previous::Replace, old)), Some(refs)) = (&previous, &refs_dir)
+                        && snap.parent().is_some_and(|d| d.join(old).is_dir())
+                    {
+                        // Another ref (a tag, someone's pin) still naming the
+                        // old commit keeps it: `hf cache rm` would drop that
+                        // ref too.
+                        let named = crate::hfimport::refs_naming(refs, old);
+                        if named.is_empty() {
+                            replace = Some(old.clone());
+                        } else {
+                            notes.push(format!(
+                                "{old:.7} not removed: refs/{} still names it",
+                                named.join(", refs/")
+                            ));
+                        }
+                    }
+                    (notes, replace)
                 })
                 .await;
+                if let Ok((n, rep)) = res {
+                    update_notes = n;
+                    replace_old = rep;
+                }
+            }
+            if let Some(old) = replace_old {
+                // hf answers success when it finds nothing to remove; its
+                // count says whether the revision went.
+                let target = format!(
+                    "{}{repo}@{old}",
+                    if kind.starts_with("dataset") {
+                        "hf-dataset:"
+                    } else {
+                        "hf:"
+                    }
+                );
+                let rm = match crate::hfimport::find_hf() {
+                    Some(hf) => crate::hfimport::remove(&hf, &mount_hub, &[target], false)
+                        .await
+                        .and_then(|v| match v["revisions_deleted"].as_u64() {
+                            Some(n) if n > 0 => Ok(v),
+                            _ => Err(NestError::Invalid(format!("hf removed nothing: {v}"))),
+                        }),
+                    None => Err(NestError::Invalid(
+                        "hf is not installed on this host".into(),
+                    )),
+                };
+                update_notes.push(match rm {
+                    Ok(v) => format!(
+                        "removed the previous revision {old:.7} ({} freed)",
+                        v["freed"].as_str().unwrap_or("?")
+                    ),
+                    Err(e) => format!(
+                        "the previous revision {old:.7} is still here ({e}); Tidy hub or `nest hf rm` removes it"
+                    ),
+                });
             }
             let mut j = job.lock();
+            j.notes.append(&mut update_notes);
             j.notes.append(&mut sched.notes);
             if !unmoved.is_empty() {
                 j.notes.push(format!(
@@ -2701,9 +2888,15 @@ impl Placer {
         let mount_hub = self.mount_hub(&hub)?;
         crate::hfimport::driver(None)?;
         let cached = crate::hfimport::cached_revision(&mount_hub, &repo, &kind);
-        let rev = revision.clone().or(cached.clone());
-        let plan =
-            crate::hfimport::repo_plan(None, &mount_hub, &repo, &kind, rev.as_deref()).await?;
+        let plan = crate::hfimport::repo_plan(
+            None,
+            &mount_hub,
+            &repo,
+            &kind,
+            crate::hfimport::resolve_revision(&mount_hub, &repo, &kind, revision.as_deref(), false)
+                .as_deref(),
+        )
+        .await?;
         let is_sha = |r: &str| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit());
         let branch = match (&revision, &cached) {
             (None, None) => Some("main".to_string()),

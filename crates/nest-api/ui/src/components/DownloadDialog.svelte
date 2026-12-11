@@ -7,7 +7,9 @@
   // it is a gateway of are offered). A host's extra disks are places of
   // their own. One copy of each file: the Hub is fetched once. A repo with
   // branches (turboderp's quants live one per branch) offers them; each
-  // downloaded branch is its own model.
+  // downloaded branch is its own model. A branch the Hub has moved past
+  // the cached commit offers an update (ADR-095): fetch the new commit, then
+  // replace the old one (default) or keep it as a model of its own.
   import { get } from "../lib/api";
   import { app, startJob, places } from "../lib/state.svelte";
   import { human } from "../lib/format";
@@ -21,11 +23,14 @@
   let results = $state<Hit[]>([]);
   let searching = $state(false);
   let repo = $state("");
-  type Ref = { name: string; sha: string; cached: "current" | "older" | "" };
+  type Ref = { name: string; sha: string; cached: "current" | "older" | ""; have?: string };
   let refs = $state<Ref[]>([]);
   let branch = $state("");
   // What is downloaded: org/name, or org/name@branch off the default one.
   const target = $derived(branch && branch !== "main" ? `${repo}@${branch}` : repo);
+  // The chosen branch, when the hub holds an older commit of it.
+  const stale = $derived(refs.find((b) => b.name === (branch || "main") && b.cached === "older" && b.have));
+  let previous = $state<"replace" | "keep">("replace");
   let size = $state<{ files: number; missing_files: number; missing_bytes: number } | null>(null);
   let sizeErr = $state("");
   type Mode = "multi" | "single" | "offgrid" | "archive";
@@ -112,16 +117,21 @@
         // A repo whose main holds only a README (one quant per branch)
         // still starts on main; the picker shows the rest.
         if (!branch && refs.length) branch = refs.some((b) => b.name === "main") ? "main" : refs[0].name;
+        if (stale) {
+          if (mode === "archive") mode = "multi";
+          sizeUp();
+        }
       })
       .catch(() => {});
   }
   function sizeUp() {
     const t = target;
+    const up = stale ? `${repo}@${stale.name}` : "";
     size = null;
     sizeErr = "";
-    get<{ files: number; missing_files: number; missing_bytes: number }>(`/v1/hf/size?repo=${encodeURIComponent(t)}&kind=${kind}`)
+    get<{ files: number; missing_files: number; missing_bytes: number }>(`/v1/hf/size?repo=${encodeURIComponent(up || t)}&kind=${kind}${up ? "&update=true" : ""}`)
       .then((s) => {
-        if (target === t) size = s;
+        if (target === t && (stale ? `${repo}@${stale.name}` : "") === up) size = s;
       })
       .catch((e) => {
         if (target === t) sizeErr = (e as Error).message;
@@ -146,6 +156,7 @@
     repo = "";
     refs = [];
     branch = "";
+    previous = "replace";
     results = [];
     size = null;
     sizeErr = "";
@@ -155,6 +166,18 @@
 
   async function download() {
     const t = target;
+    if (stale) {
+      const what = `${repo}@${stale.name}`;
+      const label = `Updating ${what} to ${stale.sha.slice(0, 7)} (${previous === "keep" ? "keeping" : "replacing"} ${stale.have?.slice(0, 7)})`;
+      const body = { repo: what, kind, update: previous };
+      if (targets.length === 1) await startJob("/v1/hf/download", { ...body, host: targets[0] }, `${label} on ${targets[0]}`);
+      else {
+        const everyone = mode === "multi" && multi.length === hosts.length && multi.every((m) => hosts.some((h) => h.name === m));
+        await startJob("/v1/hf/download", { ...body, hosts: everyone ? [] : targets }, label);
+      }
+      close();
+      return;
+    }
     if (mode === "archive") await startJob("/v1/hf/download", { repo: t, kind, archive }, `Downloading ${t} into ${archive}`);
     else if (targets.length === 1) await startJob("/v1/hf/download", { repo: t, kind, host: targets[0] }, `Downloading ${t} to ${targets[0]}`);
     else {
@@ -203,15 +226,29 @@
               </select>
             </div>
           {/if}
+          {#if stale}
+            <div class="small update">
+              <b>{stale.name}</b> has a newer version on the Hub: <span class="mono">{stale.have?.slice(0, 7)}</span> here, <span class="mono">{stale.sha.slice(0, 7)}</span> on the Hub.
+              <div class="chips">
+                <button class="chip" class:on={previous === "replace"} onclick={() => (previous = "replace")}>Replace the old version</button>
+                <button class="chip" class:on={previous === "keep"} onclick={() => (previous = "keep")}>Keep both</button>
+              </div>
+              <span class="tiny muted">
+                {previous === "replace"
+                  ? `Once every new file is here, ${stale.name} moves to the new commit and the old revision is removed (files both share stay). Anything still reading the old snapshot's path loses it. A failed or cancelled update changes nothing.`
+                  : `Once every new file is here, ${stale.name} moves to the new commit; the old one stays as its own model (refs/keep/sparknest-…).`}
+              </span>
+            </div>
+          {/if}
           <div class="small">
-            <b>{target}</b>:
-            {#if size}{size.missing_files === size.files ? `${size.files} files, ${human(size.missing_bytes)}` : size.missing_files ? `${size.missing_files} of ${size.files} files missing, ${human(size.missing_bytes)}` : "already complete in the cluster"}{:else if sizeErr}<span style="color:var(--bad)">{sizeErr}</span>{:else}<span class="muted">sizing…</span>{/if}
+            <b>{stale ? `${repo}@${stale.name}` : target}</b>:
+            {#if size && stale}{size.missing_files ? `${size.missing_files} of ${size.files} files new, ${human(size.missing_bytes)}` : "no new files to fetch: only the branch moves"}{:else if size}{size.missing_files === size.files ? `${size.files} files, ${human(size.missing_bytes)}` : size.missing_files ? `${size.missing_files} of ${size.files} files missing, ${human(size.missing_bytes)}` : "already complete in the cluster"}{:else if sizeErr}<span style="color:var(--bad)">{sizeErr}</span>{:else}<span class="muted">sizing…</span>{/if}
           </div>
           <div class="modes">
             <button class="mode" class:on={mode === "multi"} onclick={() => (mode = "multi")}><b>Multi host</b><span class="tiny muted">spread over them</span></button>
             <button class="mode" class:on={mode === "single"} onclick={() => (mode = "single")}><b>Single host</b><span class="tiny muted">all on one</span></button>
             <button class="mode" class:on={mode === "offgrid"} disabled={!offgrid.length} onclick={() => (mode = "offgrid")}><b>Off-grid</b><span class="tiny muted">off the fabric</span></button>
-            <button class="mode" class:on={mode === "archive"} disabled={!archives.length} onclick={() => (mode = "archive")}><b>Archive</b><span class="tiny muted">into a store</span></button>
+            <button class="mode" class:on={mode === "archive"} disabled={!archives.length || !!stale} onclick={() => (mode = "archive")}><b>Archive</b><span class="tiny muted">into a store</span></button>
           </div>
           {#if mode === "archive"}
             <div class="tiles">
@@ -248,7 +285,7 @@
       {/if}
       <div class="row end">
         <button class="btn ghost" onclick={close}>Cancel</button>
-        <button class="btn primary" disabled={!repo || (mode === "archive" ? !archive : !targets.length) || !fits || !!sizeErr || size?.missing_files === 0} onclick={download}>Download</button>
+        <button class="btn primary" disabled={!repo || (mode === "archive" ? !archive : !targets.length) || !fits || !!sizeErr || (size?.missing_files === 0 && !stale)} onclick={download}>{stale ? "Update" : "Download"}</button>
       </div>
     </div>
   </div>
@@ -276,4 +313,5 @@
   .tile.on { border-color: var(--spark); box-shadow: var(--glow); background: rgba(56, 232, 255, 0.1); }
   @media (max-width: 560px) { .modes { grid-template-columns: repeat(2, 1fr); } }
   .end { justify-content: flex-end; }
+  .update { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line-hi); }
 </style>

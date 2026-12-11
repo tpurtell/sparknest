@@ -1118,8 +1118,6 @@ pub struct DownloadSize {
     pub missing_bytes: u64,
 }
 
-/// The revision the hub cache holds of `repo` (its `refs/main`), so that
-/// finishing a download fetches the files of that snapshot, not a newer one.
 /// The hub directory of a repo: `models--org--name` or `datasets--org--name`.
 pub fn repo_dir(kind: &str, repo: &str) -> String {
     format!(
@@ -1129,23 +1127,101 @@ pub fn repo_dir(kind: &str, repo: &str) -> String {
     )
 }
 
-pub fn cached_revision(mount_hub: &Path, repo: &str, kind: &str) -> Option<String> {
+/// The commit the hub cache's `refs/<branch>` names (`branch` may be nested,
+/// `keep/x`), or none.
+pub fn cached_ref(mount_hub: &Path, repo: &str, kind: &str, branch: &str) -> Option<String> {
+    if branch
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return None;
+    }
     let dir = repo_dir(kind, repo);
-    let r = std::fs::read_to_string(mount_hub.join(dir).join("refs/main")).ok()?;
+    let r = std::fs::read_to_string(mount_hub.join(dir).join("refs").join(branch)).ok()?;
     let r = r.trim();
-    (r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit())).then(|| r.to_string())
+    is_commit(r).then(|| r.to_string())
 }
 
-/// `revision`, or the one the cache holds, or none (the latest).
-fn resolve_revision(
+/// The revision the hub cache holds of `repo` (its `refs/main`), so that
+/// finishing a download fetches the files of that snapshot, not a newer one.
+pub fn cached_revision(mount_hub: &Path, repo: &str, kind: &str) -> Option<String> {
+    cached_ref(mount_hub, repo, kind, "main")
+}
+
+/// What updating a branch does with the commit it named before (ADR-095).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Previous {
+    /// Remove it (`hf cache rm`) once the new one is whole and the branch
+    /// names it; blobs the new one shares stay.
+    Replace,
+    /// Keep it, named by `refs/keep/sparknest-<branch>-<sha7>`, a model row
+    /// of its own.
+    Keep,
+}
+
+impl std::str::FromStr for Previous {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "replace" => Ok(Previous::Replace),
+            "keep" => Ok(Previous::Keep),
+            _ => Err(format!("{s:?}: expected replace or keep")),
+        }
+    }
+}
+
+/// The ref that keeps `branch`'s previous commit `old` (relative to `refs/`).
+pub fn keep_ref(branch: &str, old: &str) -> String {
+    format!(
+        "keep/sparknest-{}-{}",
+        branch.replace('/', "-"),
+        &old[..old.len().min(7)]
+    )
+}
+
+/// The refs under `refs` (nested, as hf reads them) naming `commit`.
+pub fn refs_naming(refs: &Path, commit: &str) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, commit: &str, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, commit, out);
+            } else if std::fs::read_to_string(&p).is_ok_and(|c| c.trim() == commit)
+                && let Ok(rel) = p.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(refs, refs, commit, &mut out);
+    out.sort();
+    out
+}
+
+/// The revision a download or sizing of `repo` uses (ADR-095). A commit is
+/// itself. Without `update`, a branch the hub caches is the commit its ref
+/// names (finishing never jumps to a newer one, ADR-043), and no revision is
+/// the cached main; anything else is resolved on the Hub. With `update`, the
+/// branch (default main) is the Hub's: its newest commit.
+pub fn resolve_revision(
     mount_hub: &Path,
     repo: &str,
     kind: &str,
     revision: Option<&str>,
+    update: bool,
 ) -> Option<String> {
-    revision
-        .map(str::to_string)
-        .or_else(|| cached_revision(mount_hub, repo, kind))
+    match revision {
+        Some(r) if is_commit(r) => Some(r.to_string()),
+        Some(b) if update => Some(b.to_string()),
+        None if update => Some("main".to_string()),
+        Some(b) => cached_ref(mount_hub, repo, kind, b).or_else(|| Some(b.to_string())),
+        None => cached_revision(mount_hub, repo, kind),
+    }
 }
 
 pub async fn download_size(
@@ -1154,8 +1230,9 @@ pub async fn download_size(
     repo: &str,
     kind: &str,
     revision: Option<&str>,
+    update: bool,
 ) -> NestResult<DownloadSize> {
-    let revision = resolve_revision(mount_hub, repo, kind, revision);
+    let revision = resolve_revision(mount_hub, repo, kind, revision, update);
     // hf's dry run still writes refs/<branch> into the cache it reads, so
     // looking at a model left a repo of nothing but a ref (hf then ignores
     // it). Given a commit it writes nothing: resolve a branch on the Hub
@@ -1205,7 +1282,7 @@ pub async fn download(
     revision: Option<&str>,
     stop: impl Fn() -> bool,
 ) -> NestResult<()> {
-    let revision = resolve_revision(mount_hub, repo, kind, revision);
+    let revision = resolve_revision(mount_hub, repo, kind, revision, false);
     let mut cmd = tokio::process::Command::new(hf);
     cmd.args(["download", repo, "--repo-type", repo_type(kind)])
         .arg("--cache-dir")
@@ -1708,6 +1785,7 @@ mod repair_tests {
             "hf-internal-testing/tiny-random-gpt2",
             "model",
             Some("main"),
+            false,
         )
         .await;
         let Ok(s) = r else { return }; // offline
@@ -1962,6 +2040,49 @@ mod rm_tests {
         let _ = std::fs::remove_dir_all(hub.parent().unwrap());
     }
 
+    /// ADR-095: a cached branch is finished at its cached commit unless
+    /// updating; an update takes the branch (default main) from the Hub.
+    #[test]
+    fn a_cached_branch_resolves_to_its_commit_unless_updating() {
+        use super::{Previous, keep_ref, refs_naming, resolve_revision};
+        let t = tempfile::tempdir().unwrap();
+        let (old, other) = ("a".repeat(40), "b".repeat(40));
+        let refs = t.path().join("models--org--m/refs");
+        std::fs::create_dir_all(refs.join("keep")).unwrap();
+        std::fs::write(refs.join("main"), &old).unwrap();
+        std::fs::write(refs.join("2.0bpw"), format!("{other}\n")).unwrap();
+        std::fs::write(refs.join("keep/x"), &old).unwrap();
+        let r = |rev: Option<&str>, up| resolve_revision(t.path(), "org/m", "model", rev, up);
+        assert_eq!(r(None, false), Some(old.clone()));
+        assert_eq!(r(Some("main"), false), Some(old.clone()));
+        assert_eq!(r(Some("2.0bpw"), false), Some(other.clone()));
+        assert_eq!(r(Some("keep/x"), false), Some(old.clone()));
+        assert_eq!(r(Some("4.0bpw"), false), Some("4.0bpw".into()));
+        assert_eq!(r(Some(&other), false), Some(other.clone()));
+        assert_eq!(r(None, true), Some("main".into()));
+        assert_eq!(r(Some("2.0bpw"), true), Some("2.0bpw".into()));
+        assert_eq!(r(Some(&other), true), Some(other.clone()));
+        assert_eq!(
+            r(Some("../x"), false),
+            Some("../x".into()),
+            "never read outside refs/"
+        );
+        // A repo the hub lacks: the Hub's main.
+        let none = resolve_revision(t.path(), "org/new", "model", None, false);
+        assert_eq!(none, None);
+        // Every ref naming a commit, nested ones too.
+        assert_eq!(refs_naming(&refs, &old), vec!["keep/x", "main"]);
+        assert_eq!(refs_naming(&refs, &other), vec!["2.0bpw"]);
+        assert_eq!(keep_ref("main", &old), "keep/sparknest-main-aaaaaaa");
+        assert_eq!(keep_ref("a/b", &old), "keep/sparknest-a-b-aaaaaaa");
+        assert_eq!("keep".parse::<Previous>(), Ok(Previous::Keep));
+        assert!("drop".parse::<Previous>().is_err());
+        assert_eq!(
+            serde_json::from_str::<Previous>("\"replace\"").unwrap(),
+            Previous::Replace
+        );
+    }
+
     #[test]
     fn hf_sizes_parse() {
         assert_eq!(super::parse_size("548.1M"), 548_100_000);
@@ -2146,6 +2267,11 @@ pub struct RepoPlan {
 pub struct PlanFile {
     pub name: String,
     pub size: u64,
+    /// Its blob's name in a repo's `blobs/` (an LFS file's sha256, else its
+    /// git blob id): a file whose blob the hub already has (another revision
+    /// shares it) is only linked, never fetched. Absent from older drivers.
+    #[serde(default)]
+    pub blob: Option<String>,
 }
 
 /// List `repo` at `revision` (default: its main branch) on the Hub.

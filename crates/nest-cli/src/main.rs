@@ -427,6 +427,14 @@ enum PushCmd {
     },
 }
 
+/// What `nest hf download --update` does with the commit the branch named.
+#[derive(Clone, Copy, Debug, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Previous {
+    Replace,
+    Keep,
+}
+
 #[derive(Subcommand, Debug)]
 enum HfCmd {
     /// Bring an existing Hugging Face cache into sparknest's hub
@@ -575,6 +583,15 @@ enum HfCmd {
         /// hosts.
         #[arg(long, conflicts_with_all = ["host", "hosts"])]
         archive: Option<String>,
+        /// Update the branch (default main) to its newest commit on the
+        /// Hub, and replace or keep the commit it named before
+        ///
+        /// replace: remove the old revision once the new one is whole (files
+        /// they share stay). keep: name it refs/keep/sparknest-<branch>-<sha>,
+        /// a model of its own. Without --update a cached branch is finished
+        /// at the commit the hub has.
+        #[arg(long, value_name = "replace|keep", conflicts_with = "archive")]
+        update: Option<Previous>,
         /// Follow the job until it finishes.
         #[arg(long)]
         wait: bool,
@@ -2478,6 +2495,7 @@ async fn main() -> Result<()> {
                     revision,
                     in_flight,
                     archive,
+                    update,
                     wait,
                 },
         } => {
@@ -2492,6 +2510,7 @@ async fn main() -> Result<()> {
                         "revision": revision,
                         "in_flight": in_flight,
                         "archive": archive,
+                        "update": update,
                     }),
                 )
                 .await?;

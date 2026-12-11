@@ -1793,8 +1793,15 @@ paths:
         - $ref: "#/components/parameters/HfKindQuery"
         - name: revision
           in: query
+          description: Branch, tag or commit. A branch the hub caches is sized at its cached commit unless `update`.
           schema:
             type: string
+        - name: update
+          in: query
+          description: Size the branch's (default main) newest commit on the Hub instead of the cached one (ADR-095). Files the cached revision shares count as present.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Size.
@@ -1852,7 +1859,11 @@ paths:
                     type: string
                 revision:
                   type: [string, "null"]
-                  description: Branch, tag or commit; overrides one named in `repo`. Each cached branch is its own model.
+                  description: Branch, tag or commit; overrides one named in `repo`. Each cached branch is its own model; a branch the hub caches is finished at its cached commit unless `update` (ADR-095).
+                update:
+                  type: [string, "null"]
+                  enum: [replace, keep, null]
+                  description: "Update the branch (default main) to its newest commit on the Hub (not with `archive`, nor a commit). The branch moves only once every file of the new commit is there; then `replace` removes the commit it named before (`hf cache rm`, unless another ref still names it) and `keep` names that commit `refs/keep/sparknest-<branch>-<sha7>`. ADR-095."
                 in_flight:
                   type: [integer, "null"]
                   description: Files downloading at once across the cluster (default 4, 1..16).
@@ -3531,6 +3542,9 @@ components:
           type: string
           enum: [current, older, ""]
           description: "`current`: the hub here holds that commit under this name; `older`: an earlier commit; empty: not cached."
+        have:
+          type: [string, "null"]
+          description: The commit the hub here names this ref (`older` - what an update replaces or keeps; ADR-095).
 
     HfRepo:
       type: object
