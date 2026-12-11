@@ -634,6 +634,12 @@ async fn port_counters_match_the_bytes_moved() {
         assert_eq!(b.len(), *n);
     }
     let bytes: u64 = sizes.iter().map(|n| *n as u64).sum();
+    // The serving host counts a read's bytes when it polls its write's
+    // completion, which can come just after the reader has the data.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while total(&f1).bytes_sent - s0.bytes_sent < bytes && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let (s1, r1) = (total(&f1), total(&f2));
     let mtu = ports[0].path_mtu as u64;
     let packets: u64 = sizes.iter().map(|n| (*n as u64).div_ceil(mtu)).sum();
