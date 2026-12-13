@@ -3448,3 +3448,43 @@ it brings back the near-duplicate rows ADR-061's amendment removed, and an
 old version is one Keep away. Leaving it detached, as plain hf does: hidden
 but still taking space until someone tidies. Removing the old commit before
 the new one is whole: a failed update would leave neither.
+
+## ADR-096 — The local file behind a sealed copy, through FUSE (2026-12-13)
+
+**Context.** A no-copy import (`nest import`, `copy: false`) hard-links
+each source file into a store, so the copy sparknest serves is the source
+file itself. CuteAFD cleans up a package after importing it and must know
+the bytes survive the source path's removal: that sparknest's object is the
+same inode, linked more than once. Through the mount it cannot tell: stat
+shows sparknest's own device and inode numbers. Asked for as CuteAFD #548,
+with a patch by codex; this follows its design with the changes below.
+
+**Decision.**
+1. **An unlisted, read-only attribute.** `user.sparknest.backing` on a
+   file returns JSON `{node, file_id, generation, size, st_dev, st_ino,
+   st_nlink}`: the host answering, the file and generation, and a stat of
+   that host's own object file for it. Like the placement attributes
+   (ADR-064) it is answered by getxattr, never listed (so `cp -a`, `rsync
+   -X` and `tar --xattrs` do not copy it), and set or remove is EPERM. It
+   follows symlinks, as stat does, so an HF snapshot entry works.
+2. **Only when there is one to name.** A sealed, stable regular file
+   whose current generation this host serves from its own disks: a valid
+   lease, a live replica record on one of its disk stores, not fenced
+   (`servable_local`). The attributes are read and the copy checked before
+   and after the stat; any change in between, or an object that went away
+   (ENOENT), answers ENODATA. Unsealed (it may still change), a directory,
+   held only elsewhere, evicted, without a lease: ENODATA. A remote copy,
+   an archive or an open descriptor never stands in for the file on disk.
+3. **On demand, off the executor.** The stat runs on the blocking pool
+   only when asked; nothing is cached.
+4. **An observation, not a hold.** Device and inode mean something on
+   `node` only. The copy may be evicted or the file rewritten right after
+   the answer; a consumer re-checks before acting on it, and an absent
+   value proves nothing either way.
+
+Changes from the proposal: `node` added (device numbers are per host); a
+copy evicted between the check and the stat answers ENODATA instead of EIO;
+tests for refused set and remove, the size query and short buffer, a host
+without a copy, eviction, a rewrite's new generation, deletion, and losing
+the lease (`crates/nest-testkit/tests/backing.rs`, `fuse_mount.rs`,
+`disks.rs` for the import's own inode).

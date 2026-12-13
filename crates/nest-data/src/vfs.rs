@@ -222,6 +222,20 @@ pub struct Copy {
     pub kind: CopyKind,
 }
 
+/// The local file behind a sealed copy this host serves (ADR-096): its
+/// inode, for comparing with a file a no-copy import linked from. Device
+/// and inode mean something on `node` only.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Backing {
+    pub node: u64,
+    pub file_id: u64,
+    pub generation: u64,
+    pub size: u64,
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_nlink: u64,
+}
+
 /// What holds a copy, in the order reads prefer them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1656,6 +1670,59 @@ impl Vfs {
         self.d
             .servable_local(ObjectKey::new(a.id, a.generation))
             .is_some()
+    }
+
+    /// The local file behind `file`'s current generation (ADR-096), stat'ed
+    /// now: only for a sealed, stable regular file whose copy this host
+    /// serves from its own disks under a valid lease, the same before and
+    /// after the stat. Anything else, including the copy going away while
+    /// it is looked at, is NotFound: never a remote copy, an archive or an
+    /// open descriptor standing in for the file on disk. An observation, not
+    /// a hold: the copy may be evicted or the file rewritten right after.
+    /// Blocking (a stat): call it off the async executor.
+    pub fn backing(&self, file: FileId) -> NestResult<Backing> {
+        use std::os::unix::fs::MetadataExt;
+        let current = || {
+            let a = self.raw_attr(file)?;
+            if a.kind != FileKind::Regular
+                || !a.sealed
+                || a.nlink == 0
+                || a.gen_state != GenState::Stable
+            {
+                return Err(NestError::NotFound);
+            }
+            Ok(a)
+        };
+        let a = current()?;
+        let key = ObjectKey::new(file, a.generation);
+        let (store, objects) = self.d.servable_local(key).ok_or(NestError::NotFound)?;
+        let m = match std::fs::symlink_metadata(objects.path(key)) {
+            Ok(m) => m,
+            // Evicted between the check and the stat.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) => {
+                return Err(NestError::NotFound);
+            }
+            Err(e) => return Err(NestError::Io(format!("stat of the local copy: {e}"))),
+        };
+        let after = current()?;
+        if !m.is_file()
+            || m.len() != a.size
+            || m.nlink() == 0
+            || after.generation != a.generation
+            || after.size != a.size
+            || self.d.servable_local(key).map(|(s, _)| s) != Some(store)
+        {
+            return Err(NestError::NotFound);
+        }
+        Ok(Backing {
+            node: self.d.id().0,
+            file_id: file.0,
+            generation: a.generation.0,
+            size: m.len(),
+            st_dev: m.dev(),
+            st_ino: m.ino(),
+            st_nlink: m.nlink(),
+        })
     }
 
     /// Where `file`'s current generation can be read from: every live copy,

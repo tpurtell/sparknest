@@ -659,3 +659,111 @@ async fn placement_attributes_are_readable_and_never_listed() {
     .await;
     c.node(1).unmount();
 }
+
+/// `getxattr(path, name)` with a buffer of `len` bytes: the value, or errno.
+fn getx(path: &std::path::Path, name: &str, len: usize) -> Result<Vec<u8>, i32> {
+    use std::ffi::CString;
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let name = CString::new(name).unwrap();
+    let mut buf = vec![0u8; len];
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr() as *mut _,
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// The backing attribute through the kernel (ADR-096): the local object
+/// file's identity for a sealed file, followed through symlinks like
+/// stat(2); ENODATA where there is none; never listed; never writable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn backing_attribute_names_the_local_object_file() {
+    let Some((c, mp)) = cluster_with_mount(3).await else {
+        return;
+    };
+    let p = mp.join("shard.safetensors");
+    let p2 = p.clone();
+    blocking(move || fs::write(&p2, vec![5u8; 1 << 16]).unwrap()).await;
+    let id = c.lookup(1, FileId::ROOT, "shard.safetensors").unwrap();
+    c.eventually("stable", std::time::Duration::from_secs(3), |c| {
+        c.attr(1, id).unwrap().gen_state == nest_types::GenState::Stable
+    })
+    .await;
+    const ATTR: &str = "user.sparknest.backing";
+    // Not sealed yet: nothing.
+    let p2 = p.clone();
+    assert_eq!(
+        blocking(move || getx(&p2, ATTR, 4096)).await,
+        Err(libc::ENODATA)
+    );
+    let sealed = c.node(1).vfs.seal(id, true).await.unwrap();
+    let object = c
+        .node(1)
+        .data
+        .store()
+        .path(nest_store::ObjectKey::new(id, sealed.generation));
+    let mp2 = mp.clone();
+    blocking(move || {
+        use std::ffi::CString;
+        let m = fs::symlink_metadata(&object).unwrap();
+        let b: serde_json::Value = serde_json::from_slice(&getx(&p, ATTR, 4096).unwrap()).unwrap();
+        assert_eq!(b["node"], 1, "{b}");
+        assert_eq!(b["file_id"], fs::metadata(&p).unwrap().ino(), "{b}");
+        assert_eq!(b["generation"], sealed.generation.0, "{b}");
+        assert_eq!(b["size"], 1 << 16, "{b}");
+        assert_eq!(b["st_dev"], m.dev(), "{b}");
+        assert_eq!(b["st_ino"], m.ino(), "{b}");
+        assert_eq!(b["st_nlink"], m.nlink(), "{b}");
+        // Through a symlink (an HF snapshot entry), like stat(2).
+        let link = mp2.join("snapshot-entry");
+        std::os::unix::fs::symlink("shard.safetensors", &link).unwrap();
+        assert_eq!(
+            getx(&link, ATTR, 4096).unwrap(),
+            getx(&p, ATTR, 4096).unwrap()
+        );
+        // Its size when asked with no buffer; ERANGE when the buffer is short.
+        let len = getx(&p, ATTR, 4096).unwrap().len();
+        let path = CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        let name = CString::new(ATTR).unwrap();
+        let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        assert_eq!(n as usize, len);
+        assert_eq!(getx(&p, ATTR, 4), Err(libc::ERANGE));
+        // Directories have none.
+        assert_eq!(getx(&mp2, ATTR, 4096), Err(libc::ENODATA));
+        // Never listed: only the seal attribute is.
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe { libc::listxattr(path.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len()) };
+        assert_eq!(&buf[..n as usize], b"user.sparknest.sealed\0");
+        // Read-only: set and remove are refused.
+        let r = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                b"{}".as_ptr() as *const _,
+                2,
+                0,
+            )
+        };
+        assert_eq!(r, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let r = unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) };
+        assert_eq!(r, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+    })
+    .await;
+    c.node(1).unmount();
+}

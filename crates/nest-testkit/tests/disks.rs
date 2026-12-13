@@ -561,6 +561,20 @@ async fn an_import_links_into_the_disk_its_files_are_on() {
             .unwrap()
             .unwrap();
         let st = stores_of(&c, f);
+        // A no-copy import keeps the source's own file (ADR-096): the
+        // backing attribute names its inode, linked twice, on the importer
+        // only, whichever of its disks took it.
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(src.join(format!("shard-{i}.bin"))).unwrap();
+            let b = c.node(2).vfs.backing(f).unwrap();
+            assert_eq!(
+                (b.st_dev, b.st_ino, b.st_nlink),
+                (m.dev(), m.ino(), m.nlink())
+            );
+            assert!(m.nlink() >= 2, "shard {i}: {}", m.nlink());
+            assert!(matches!(c.node(1).vfs.backing(f), Err(NestError::NotFound)));
+        }
         if apart {
             // Linked into the disk it sits on, the only store that can.
             assert_eq!(st, vec![s2], "shard {i}");

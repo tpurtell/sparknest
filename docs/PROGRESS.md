@@ -3,6 +3,17 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-13 — The local file behind a sealed copy (ADR-096)
+
+`getfattr -n user.sparknest.backing FILE` on the mount names the object file
+behind a sealed copy this host serves: its device, inode and link count, with
+the host, file and generation. CuteAFD (#548) uses it after a no-copy import
+to confirm sparknest's copy is the source's own inode before removing the
+source package (190 GB on maxq). Followed codex's design, with the host added,
+ENODATA instead of EIO when the copy goes away mid-stat, and tests for every
+case where there is nothing to name (unsealed, directory, no local copy,
+evicted, rewritten, deleted, no lease) and for refused set and remove.
+
 ## 2026-12-11 — Reads at a file's end from off-grid hosts took 200 ms
 
 Tidy hub timed out: `hf cache prune --dry-run` ran past 10 minutes on 5 s of

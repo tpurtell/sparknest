@@ -94,9 +94,13 @@ const WHERE_XATTR: &[u8] = b"user.sparknest.where";
 /// On the mount's root only: JSON `{me, leader, hosts: [{name, node,
 /// offgrid, me}], archives: [{name, gateways}]}`, from metadata alone.
 const CLUSTER_XATTR: &[u8] = b"user.sparknest.cluster";
+/// `backing`: JSON `{node, file_id, generation, size, st_dev, st_ino,
+/// st_nlink}`, the local file behind a sealed copy this host serves
+/// (ADR-096), stat'ed when asked; ENODATA when there is none.
+const BACKING_XATTR: &[u8] = b"user.sparknest.backing";
 
 fn read_only_xattr(name: &[u8]) -> bool {
-    name == HOSTS_XATTR || name == WHERE_XATTR || name == CLUSTER_XATTR
+    name == HOSTS_XATTR || name == WHERE_XATTR || name == CLUSTER_XATTR || name == BACKING_XATTR
 }
 
 /// The value of a placement attribute for `name`, or None if `name` is not
@@ -951,6 +955,20 @@ impl Filesystem for Fs {
 
     fn getxattr(&self, _req: &Request, i: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let eino: u64 = i.0;
+        if name.as_bytes() == BACKING_XATTR {
+            // A stat on the local disk: on the blocking pool.
+            let vfs = self.vfs.clone();
+            return self.spawn(async move {
+                match tokio::task::spawn_blocking(move || vfs.backing(fid(i))).await {
+                    Ok(Ok(b)) => {
+                        reply_xattr(reply, size, &serde_json::to_vec(&b).expect("plain JSON"))
+                    }
+                    Ok(Err(NestError::NotFound)) => reply.error(Errno::from_i32(libc::ENODATA)),
+                    Ok(Err(e)) => reply.error(errno_for("getxattr", eino, &e)),
+                    Err(_) => reply.error(Errno::EIO),
+                }
+            });
+        }
         if name.as_bytes() != SEAL_XATTR {
             if let Some(v) = placement_xattr(&self.vfs, fid(i), name.as_bytes()) {
                 return match v {
