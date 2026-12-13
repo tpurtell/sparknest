@@ -18,7 +18,8 @@ the real cluster (kakapo: not cabled yet, every host on 0.9.5, as expected).
 No move on the real cluster yet: every host needs 0.10.0 first.
 Released as 0.10.0, with the backing attribute below (ADR-096): tap bottles
 bottles-20261213-1 (arm64 built on kakapo), installed on all ten brew hosts;
-image ghcr.io/tpurtell/sparknest:0.10.0 built. Restarts are CuteAFD's call.
+image ghcr.io/tpurtell/sparknest:0.10.0 on aviary and eyrie. All 12 hosts restarted
+onto 0.10.0 by 2026-12-13 15:13Z (CuteAFD cleared each), so a move can go ahead.
 
 ## 2026-12-13 — The local file behind a sealed copy (ADR-096)
 
