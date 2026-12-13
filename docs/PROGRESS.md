@@ -3,6 +3,20 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-13 — Moving a host between off-grid and the fabric (ADR-097)
+
+For cabling kakapo and cassowary into the RDMA switch, and going back if the
+house's power can't take it. A host's LAN address is recorded when it moves
+onto the fabric, and a peer loop on every host reaches it there from off-grid
+hosts and keeps fabric standbys to fabric hosts only, so no other host's
+node.toml changes. `nest cluster role` records first, waits, then switches;
+`scripts/move-host.sh` checks, writes the new node.toml, cuts over (once
+CuteAFD clears the restart) and verifies. Tested in-process with off-grid
+nodes that cannot dial fabric addresses at all, both directions, the
+in-between states held; `check`, `render` and `verify` run read-only against
+the real cluster (kakapo: not cabled yet, every host on 0.9.5, as expected).
+No move on the real cluster yet: every host needs 0.10.0 first.
+
 ## 2026-12-13 — The local file behind a sealed copy (ADR-096)
 
 `getfattr -n user.sparknest.backing FILE` on the mount names the object file

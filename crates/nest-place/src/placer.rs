@@ -4228,6 +4228,18 @@ impl Placer {
             .collect();
         let mc = m.membership_config.membership();
         let voters: std::collections::BTreeSet<u64> = mc.voter_ids().collect();
+        // Recorded LAN addresses (ADR-097).
+        let lans: HashMap<NodeId, String> = self
+            .vfs
+            .data()
+            .with_reader(nest_meta::query::settings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let n = nest_types::LanAddr::node_of(&k)?;
+                Some((n, nest_types::LanAddr::decode(v).to_string()))
+            })
+            .collect();
         let nodes: Vec<serde_json::Value> = mc
             .nodes()
             .map(|(id, n)| {
@@ -4236,6 +4248,7 @@ impl Placer {
                     "name": names.get(&NodeId(*id)).cloned().unwrap_or_default(),
                     "addr": n.addr,
                     "voter": voters.contains(id),
+                    "lan": lans.get(&NodeId(*id)),
                 })
             })
             .collect();

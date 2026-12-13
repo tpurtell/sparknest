@@ -380,52 +380,6 @@ impl Node {
             for m in cfg.cluster.members.iter().filter(|m| m.id != id) {
                 lanes.dial(m.id, m.lanes());
             }
-            // Other off-grid hosts with an address in membership (ADR-071):
-            // lanes to them too, so two off-grid hosts copy between them
-            // directly. Of each pair the lower id dials, unless the other
-            // has no address to be dialled at.
-            let (l, m, known) = (
-                Arc::downgrade(&lanes),
-                meta.clone(),
-                cfg.cluster
-                    .members
-                    .iter()
-                    .map(|m| m.id)
-                    .collect::<std::collections::HashSet<_>>(),
-            );
-            tokio::spawn(async move {
-                loop {
-                    let Some(lanes) = l.upgrade() else { return };
-                    let nodes: BTreeMap<u64, BasicNode> = m
-                        .metrics()
-                        .membership_config
-                        .nodes()
-                        .map(|(i, n)| (*i, n.clone()))
-                        .collect();
-                    let mine = nodes.get(&id.0).is_some_and(|n| !n.addr.is_empty());
-                    for (peer, n) in &nodes {
-                        let peer = nest_types::NodeId(*peer);
-                        if peer == id || known.contains(&peer) {
-                            continue;
-                        }
-                        match n.addr.parse::<std::net::SocketAddr>() {
-                            Ok(a) if !mine || id < peer => {
-                                lanes.dial(peer, crate::config::port_plus_2(a))
-                            }
-                            _ => lanes.dial_n(peer, "0.0.0.0:0".parse().unwrap(), 0),
-                        }
-                    }
-                    // A host that left membership (removed, or re-added
-                    // under another id) is dialled no more: an entry kept
-                    // for it would dial its address forever and drop each
-                    // lane on the handshake (ADR-091).
-                    for peer in departed(&lanes.dialled(), &known, &nodes) {
-                        lanes.dial_n(peer, "0.0.0.0:0".parse().unwrap(), 0);
-                    }
-                    drop(lanes);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            });
         } else {
             // Standby data lanes between fabric hosts on the LAN, for when
             // the RDMA link fails (ADR-057): the lower id dials.
@@ -434,6 +388,89 @@ impl Node {
                     lanes.dial_n(m.id, a, cfg.node.lanes_fabric);
                 }
             }
+        }
+        // Every member not in this node.toml, and any whose role or LAN
+        // record changes, is reached as membership and the recorded LAN
+        // addresses say, re-decided every 2 s (ADR-071, ADR-097): an
+        // off-grid host reaches a host that moved onto the fabric at its
+        // LAN address, fabric hosts keep a standby to fabric hosts only, and
+        // hosts that left are let go (ADR-091).
+        {
+            let (l, m, d, rpc) = (
+                Arc::downgrade(&lanes),
+                meta.clone(),
+                data.clone(),
+                rpc.clone(),
+            );
+            let listed: std::collections::HashSet<nest_types::NodeId> = if offgrid {
+                cfg.cluster.members.iter().map(|m| m.id).collect()
+            } else {
+                Default::default()
+            };
+            let config_lan: std::collections::HashMap<nest_types::NodeId, std::net::SocketAddr> =
+                if offgrid {
+                    Default::default()
+                } else {
+                    cfg.cluster
+                        .members
+                        .iter()
+                        .filter_map(|m| Some((m.id, m.lan?)))
+                        .collect()
+                };
+            let (per_peer, per_fabric) = (cfg.node.lanes.max(1), cfg.node.lanes_fabric);
+            tokio::spawn(async move {
+                loop {
+                    let Some(lanes) = l.upgrade() else { return };
+                    let mc = m.metrics().membership_config.clone();
+                    let voters: std::collections::HashSet<u64> =
+                        mc.membership().voter_ids().collect();
+                    let records: std::collections::HashMap<
+                        nest_types::NodeId,
+                        std::net::SocketAddr,
+                    > = d
+                        .with_reader(nest_meta::query::settings)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|(k, v)| {
+                            Some((
+                                nest_types::LanAddr::node_of(&k)?,
+                                nest_types::LanAddr::decode(v),
+                            ))
+                        })
+                        .collect();
+                    let members: BTreeMap<nest_types::NodeId, crate::peers::Peer> = mc
+                        .nodes()
+                        .map(|(i, n)| {
+                            let p = nest_types::NodeId(*i);
+                            let peer = crate::peers::Peer {
+                                addr: n.addr.parse().ok(),
+                                voter: voters.contains(i),
+                                lan: records.get(&p).or(config_lan.get(&p)).copied(),
+                            };
+                            (p, peer)
+                        })
+                        .collect();
+                    let me = crate::peers::Me {
+                        id,
+                        offgrid,
+                        has_addr: members.get(&id).is_some_and(|p| p.addr.is_some()),
+                        lanes: per_peer,
+                        lanes_fabric: per_fabric,
+                    };
+                    let standbys: Vec<_> = rpc.paths().into_iter().map(|(n, _)| n).collect();
+                    let actions = crate::peers::plan(
+                        &me,
+                        &listed,
+                        &members,
+                        &lanes.dialled(),
+                        &rpc.pinned_peers(),
+                        &standbys,
+                    );
+                    crate::peers::apply(&actions, &rpc, &lanes);
+                    drop(lanes);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
         }
         let fabric = Arc::new(parking_lot::Mutex::new(fabric));
         if retry_fabric {
@@ -725,37 +762,5 @@ impl Node {
         if let Err(e) = self.runstate.lock().end_clean() {
             tracing::warn!(error = %e, "could not record a clean shutdown");
         }
-    }
-}
-
-/// Dialled peers to stop dialling: in neither this host's `members` nor the
-/// cluster's membership (ADR-091).
-fn departed<V>(
-    dialled: &[nest_types::NodeId],
-    known: &std::collections::HashSet<nest_types::NodeId>,
-    membership: &BTreeMap<u64, V>,
-) -> Vec<nest_types::NodeId> {
-    dialled
-        .iter()
-        .copied()
-        .filter(|p| !known.contains(p) && !membership.contains_key(&p.0))
-        .collect()
-}
-
-#[cfg(test)]
-mod departed_tests {
-    use super::departed;
-    use nest_types::NodeId;
-    use std::collections::{BTreeMap, HashSet};
-
-    #[test]
-    fn a_peer_gone_from_membership_is_dialled_no_more() {
-        let known: HashSet<_> = [NodeId(1), NodeId(2)].into();
-        let membership: BTreeMap<u64, ()> = [(1, ()), (2, ()), (8, ()), (12, ())].into();
-        // 9 was added and removed (aviary's first id); 3 is in node.toml
-        // only and stays, whatever membership says.
-        let dialled = [NodeId(1), NodeId(3), NodeId(9), NodeId(12)];
-        let known: HashSet<_> = known.into_iter().chain([NodeId(3)]).collect();
-        assert_eq!(departed(&dialled, &known, &membership), vec![NodeId(9)]);
     }
 }

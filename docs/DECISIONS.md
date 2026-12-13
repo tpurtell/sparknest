@@ -3488,3 +3488,80 @@ tests for refused set and remove, the size query and short buffer, a host
 without a copy, eviction, a rewrite's new generation, deletion, and losing
 the lease (`crates/nest-testkit/tests/backing.rs`, `fuse_mount.rs`,
 `disks.rs` for the import's own inode).
+
+## ADR-097 — Moving a host between off-grid and the fabric, with no one else's config edited (2026-12-13)
+
+**Context.** kakapo and cassowary, off-grid Sparks (ADR-047), are being
+cabled into the RDMA switch; a house power limit may send one back later.
+They keep their 10G LAN addresses. ADR-050's `nest cluster role` changes
+membership, but every off-grid host (maxq, aviary, eyrie, and whichever of
+the two stays off-grid) reaches the fabric hosts only at the LAN addresses
+in its own node.toml. A host that becomes a voter at a fabric address is in
+none of them, so they would learn its fabric address from membership
+(unroutable from the LAN) and dial no lanes to it, since fabric hosts never
+dial lanes to off-grid hosts: no data path, and no control path, until each
+one's node.toml was edited and it restarted (two are containers on NASes).
+Fabric hosts would also have no LAN standby to it (ADR-057). Reviewed by
+Fable before building.
+
+**Decision.**
+1. **A member's LAN address is recorded cluster-wide** as the per-host
+   setting `lan@<id>` (`nest_types::LanAddr`: IPv4 in the high bits, port in
+   the low 16), with the existing `SetSetting` command, so hosts on an older
+   version replay it (ADR-018) and the settings list does not show it.
+2. **One peer loop on every host** (`sparknestd::peers`, every 2 s) replaces
+   the off-grid hosts' lane loop and the start-only standby wiring. From
+   membership and the records, a pure `plan`:
+   - an off-grid host pins every member not in its node.toml that has a
+     LAN record at that address, whatever its role (so the two steps of a
+     role change never expose the fabric address), and dials lanes to it:
+     always to a voter, by the lower id between off-grid hosts (ADR-071);
+   - a fabric host keeps a standby (and, as the lower id, standby lanes) to
+     every voter with a LAN address, from its node.toml or a record, and
+     withdraws both from a host that is no longer a voter;
+   - a host that left membership is unpinned, undialled and its standby
+     cleared (ADR-091). Hosts in a node.toml stay as configured.
+   `Rpc` gained `unpin_peer` and `clear_standby`; neither existed.
+3. **`nest cluster role HOST fabric --addr FABRIC [--lan LAN]`** records the
+   LAN address first (default: the recorded one, else its current off-grid
+   address), waits 5 s for every host to pin it, then sets the fabric address
+   and makes it a voter. `offgrid` without `--addr` uses the recorded LAN
+   address. `cluster remove` drops the record. Refused while a host that
+   answers runs an older version (it would not follow records); hosts that
+   do not answer are listed as unchecked, not refused, since the host being
+   moved off the fabric may be the one that is down.
+4. **The host may keep running through the role change**: only `systemctl
+   restart` is passwordless, and CuteAFD schedules restarts. The state
+   between the role change and the restart (a voter on its off-grid config,
+   or a learner on its fabric config) is tested as a steady state.
+5. **`scripts/move-host.sh check|render|prepare|cutover|verify HOST
+   fabric|offgrid`**: checks every host's version, the voter count, the
+   host's fabric address, link, reachability of fabric peers on each rail,
+   its RDMA device, the fabric QoS (applied and persisted), listen address
+   and lane ports; writes `node.toml.<role>` from its current node.toml
+   (only the role, the members and `[fabric]` change); cutover, with
+   `--cleared` once CuteAFD has cleared the restart, swaps the config (the old
+   one kept), changes the role, restarts, updates `scripts/cluster.env` and
+   verifies each host's link to it (RDMA from fabric hosts, lanes from
+   off-grid hosts, no standby once off-grid).
+
+**Placement.** On the fabric its copies count toward Place's factor and HF
+downloads spread onto it; off it they stop counting, so a later Place may
+add copies elsewhere. Nothing is moved by the role change itself. No rules
+name kakapo or cassowary.
+
+**Tests.** `crates/nest-testkit/tests/move_host.rs`: three fabric nodes
+with LAN standbys, an off-grid node on the LAN, a NAT one, and the mover;
+off-grid nodes cannot dial the "fabric" address at all, so a wrong address
+fails. The mover goes onto the fabric (each half of the role change held,
+the voter-on-off-grid-config window held 10 s with reads both ways every
+round), restarts as fabric, an off-grid node restarts and finds it from the
+record, it goes back (the window held again), restarts off-grid, and is
+removed; a contrast test shows an off-grid node losing it without the
+record. `sparknestd::peers` unit tests cover each decision.
+
+**Alternatives.** Listing the moved hosts in every off-grid node.toml: the
+hand edit this avoids, on two containers too. A LAN address in Raft
+membership: `BasicNode` holds one address, persisted. A new Command
+variant: an older host could not decode the log; a setting replays
+anywhere.

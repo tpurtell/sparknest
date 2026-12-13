@@ -6,6 +6,7 @@ mod datadir;
 pub mod export;
 mod node;
 pub mod offline;
+mod peers;
 pub mod recovery;
 pub mod runstate;
 pub mod sdnotify;

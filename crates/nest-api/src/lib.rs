@@ -1547,13 +1547,66 @@ struct RoleReq {
     host: String,
     /// "offgrid" or "fabric".
     role: String,
-    /// Its control address on the fabric (role "fabric").
+    /// Role "fabric": its control address on the fabric. Role "offgrid":
+    /// its LAN control address, where every host dials it (ADR-071);
+    /// defaults to the recorded one (ADR-097), else none (behind NAT).
     #[serde(default)]
     addr: Option<String>,
+    /// Role "fabric": its LAN control address, recorded so off-grid hosts
+    /// keep reaching it there (ADR-097). Defaults to the recorded one, else
+    /// its current address when it is an off-grid host on the LAN.
+    #[serde(default)]
+    lan: Option<String>,
 }
 
-/// Move a host off the fabric or onto it (ADR-047). Done while the host is
-/// stopped for the move; it starts again with the matching node.toml.
+/// How long hosts take to act on a new LAN record: their peer loop runs
+/// every 2 s (ADR-097).
+const LAN_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The LAN address recorded for `node` (ADR-097).
+fn recorded_lan(
+    api: &Api,
+    node: nest_types::NodeId,
+) -> Result<Option<std::net::SocketAddr>, ApiError> {
+    let key = nest_types::LanAddr::key(node);
+    Ok(api
+        .vfs
+        .data()
+        .with_reader(query::settings)
+        .map_err(|e| NestError::Io(format!("metadata: {e}")))?
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| nest_types::LanAddr::decode(v)))
+}
+
+async fn record_lan(
+    api: &Api,
+    node: nest_types::NodeId,
+    lan: Option<std::net::SocketAddr>,
+) -> Result<(), ApiError> {
+    let value = match lan {
+        Some(a) => Some(
+            nest_types::LanAddr::encode(a).ok_or(bad("the LAN address must be IPv4 (ip:port)"))?,
+        ),
+        None => None,
+    };
+    api.vfs
+        .data()
+        .meta()
+        .propose(nest_meta::Command::SetSetting {
+            name: nest_types::LanAddr::key(node),
+            value,
+        })
+        .await?;
+    Ok(())
+}
+
+/// Move a host onto the RDMA fabric or off it (ADR-050, ADR-097). Onto the
+/// fabric: its LAN address is recorded first and every host given time to
+/// pin it, so off-grid hosts, which cannot reach fabric addresses, never
+/// lose it; then it gets its fabric address and becomes a voter. Off: it
+/// stops voting and every host dials it at its LAN address. Either way it
+/// may keep running; it restarts afterwards with the matching node.toml.
 async fn cluster_role(State(api): State<Api>, Json(r): Json<RoleReq>) -> R<serde_json::Value> {
     let h = api
         .placer
@@ -1561,27 +1614,102 @@ async fn cluster_role(State(api): State<Api>, Json(r): Json<RoleReq>) -> R<serde
         .pop()
         .ok_or(bad("unknown host"))?;
     use nest_place::admin::MembershipChange;
-    let ok = |a: &str| a.parse::<std::net::SocketAddr>().is_ok();
-    let change = match (r.role.as_str(), r.addr) {
-        ("offgrid", None) => MembershipChange::SetRole {
-            node: h.node,
-            addr: String::new(),
-        },
-        // On the LAN: every host dials it there (ADR-071).
-        ("offgrid", Some(a)) if ok(&a) => MembershipChange::OffgridAt {
-            node: h.node,
-            addr: a,
-        },
-        ("offgrid", Some(_)) => return Err(bad("addr is its LAN control address (ip:port)")),
-        ("fabric", Some(a)) if ok(&a) => MembershipChange::SetRole {
-            node: h.node,
-            addr: a,
-        },
-        ("fabric", _) => return Err(bad("role fabric needs addr, its control address (ip:port)")),
+    let parse = |a: &str, what: &str| {
+        a.parse::<std::net::SocketAddr>()
+            .map_err(|_| bad(format!("{what} is ip:port")))
+    };
+    // Every host must follow LAN records (ADR-097): an older off-grid host
+    // would lose a host that moved onto the fabric. One that does not answer
+    // cannot be checked, but does not block: the host being moved off the
+    // fabric may be the one that is down. It is named in the reply.
+    let mine = env!("CARGO_PKG_VERSION");
+    let mut silent = Vec::new();
+    let mut behind = Vec::new();
+    for n in api.placer.status().await? {
+        match &n.info {
+            Some(i) if semver(&i.version) >= semver(mine) => {}
+            Some(i) => behind.push(format!("{} runs {}", n.name, i.version)),
+            None => silent.push(n.name),
+        }
+    }
+    if !behind.is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "moving a host between the fabric and off-grid needs every host on {mine} or later first: {}",
+                behind.join(", ")
+            ),
+        ));
+    }
+    let recorded = recorded_lan(&api, h.node)?;
+    let (current, voter) = {
+        let m = api.vfs.data().meta().metrics();
+        let mc = m.membership_config.membership();
+        let current = mc
+            .nodes()
+            .find(|(i, _)| **i == h.node.0)
+            .and_then(|(_, n)| n.addr.parse::<std::net::SocketAddr>().ok());
+        (current, mc.voter_ids().any(|v| v == h.node.0))
+    };
+    let (change, lan) = match r.role.as_str() {
+        "fabric" => {
+            let addr = parse(
+                r.addr.as_deref().ok_or(bad(
+                    "role fabric needs addr, its control address on the fabric (ip:port)",
+                ))?,
+                "addr",
+            )?;
+            let lan = match r.lan.as_deref() {
+                Some(l) => Some(parse(l, "lan")?),
+                None => recorded.or(if voter { None } else { current }),
+            }
+            .ok_or(bad(
+                "give lan, its LAN control address: off-grid hosts reach it there",
+            ))?;
+            if lan == addr {
+                return Err(bad("addr (fabric) and lan are the same address"));
+            }
+            if recorded != Some(lan) {
+                record_lan(&api, h.node, Some(lan)).await?;
+                tokio::time::sleep(LAN_RECORD_SETTLE).await;
+            }
+            (
+                MembershipChange::SetRole {
+                    node: h.node,
+                    addr: addr.to_string(),
+                },
+                Some(lan),
+            )
+        }
+        "offgrid" => {
+            let addr = match r.addr.as_deref() {
+                Some(a) => Some(parse(a, "addr")?),
+                None => recorded,
+            };
+            let change = match addr {
+                // On the LAN: every host dials it there (ADR-071).
+                Some(a) => MembershipChange::OffgridAt {
+                    node: h.node,
+                    addr: a.to_string(),
+                },
+                // Behind NAT: it dials in.
+                None => MembershipChange::SetRole {
+                    node: h.node,
+                    addr: String::new(),
+                },
+            };
+            (change, addr)
+        }
         _ => return Err(bad("role is offgrid or fabric")),
     };
     api.placer.change_membership(change).await?;
-    Ok(Json(json!({ "host": h.name, "role": r.role })))
+    Ok(Json(json!({
+        "host": h.name,
+        "role": r.role,
+        "lan": lan.map(|a| a.to_string()),
+        // Hosts whose version could not be checked (they did not answer).
+        "unchecked": silent,
+    })))
 }
 
 async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<serde_json::Value> {
@@ -1611,6 +1739,10 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
     api.placer
         .change_membership(nest_place::admin::MembershipChange::Remove { node: h.node })
         .await?;
+    // Its LAN record goes with it (ADR-097): nothing pins a departed host.
+    if recorded_lan(&api, h.node)?.is_some() {
+        record_lan(&api, h.node, None).await?;
+    }
     Ok(Json(json!({ "removed": h.name, "forgot_copies": forgot })))
 }
 

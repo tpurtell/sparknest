@@ -67,6 +67,13 @@ pub struct TestCluster {
     boots: BTreeMap<u64, u64>,
     /// Off-grid nodes (ADR-047): learners the others have no address for.
     offgrid: std::collections::BTreeSet<u64>,
+    /// Nodes on the "LAN" only (ADR-097): they cannot dial 127.0.0.1, the
+    /// "fabric", so any fabric address they use fails.
+    lan_only: std::collections::BTreeSet<u64>,
+    /// The members a LAN off-grid node's node.toml lists, written when it
+    /// joined or moved off the fabric and not regenerated after (as on real
+    /// hosts, whose configs nobody edits when another host moves).
+    listed: BTreeMap<u64, std::collections::BTreeSet<u64>>,
     /// Each node's TCP lanes address, kept across restarts.
     lanes: BTreeMap<u64, SocketAddr>,
     /// Fabric hosts also reachable on a "LAN" (ADR-057): nodes listen on
@@ -106,6 +113,8 @@ impl TestCluster {
             nodes: BTreeMap::new(),
             boots: BTreeMap::new(),
             offgrid: Default::default(),
+            lan_only: Default::default(),
+            listed: BTreeMap::new(),
             lanes: BTreeMap::new(),
             standby,
             split: Default::default(),
@@ -233,19 +242,29 @@ impl TestCluster {
                 // Fabric hosts' configs never list off-grid hosts (they
                 // cannot dial them); an off-grid host lists every fabric
                 // host and itself as a learner.
+                // With a standby, an off-grid host lists them at their "LAN"
+                // addresses, as on real hosts.
                 members: self
                     .addrs
                     .iter()
-                    .filter(|(i, _)| **i == id || !self.offgrid.contains(i))
-                    .map(|(i, a)| Member {
+                    .filter(|(i, _)| match self.listed.get(&id) {
+                        Some(l) => l.contains(i),
+                        None => **i == id || !self.offgrid.contains(i),
+                    })
+                    .map(|(i, a)| {
+                        let on_lan = self.standby && self.offgrid.contains(&id);
+                        (i, if on_lan { lan_addr(*a) } else { *a }, on_lan)
+                    })
+                    .map(|(i, a, on_lan)| Member {
                         id: NodeId(*i),
                         name: format!("n{i}"),
-                        addr: *a,
+                        addr: a,
                         voter: !self.offgrid.contains(i),
-                        lanes: self.lanes.get(i).copied(),
-                        lan: self
-                            .standby
-                            .then(|| SocketAddr::from(([127, 0, 0, 2], a.port()))),
+                        lanes: self
+                            .lanes
+                            .get(i)
+                            .map(|l| if on_lan { lan_addr(*l) } else { *l }),
+                        lan: self.standby.then(|| lan_addr(a)),
                     })
                     .collect(),
             },
@@ -279,6 +298,9 @@ impl TestCluster {
         let mut tuning = self.tuning.clone();
         tuning.boot_id = Some(format!("test-boot-{}", self.boots.entry(id).or_insert(0)));
         let node = start_node(cfg, tuning).await;
+        if self.lan_only.contains(&id) {
+            node.rpc.filter().refuse_ip([127, 0, 0, 1].into());
+        }
         self.addrs.insert(id, loopback(node.rpc.local_addr()));
         if let Some(a) = node.vfs.lanes().and_then(|l| l.local_addr()) {
             self.lanes.insert(id, loopback(a));
@@ -380,13 +402,76 @@ impl TestCluster {
         add.await.unwrap().unwrap();
     }
 
+    /// Add an off-grid node `id` on the "LAN" of a cluster started with a
+    /// standby (ADR-097): registered at its LAN address (127.0.0.2), or with
+    /// none (`nat`, it dials in), listing the fabric hosts at theirs, and
+    /// unable to dial any 127.0.0.1 ("fabric") address.
+    pub async fn add_offgrid_lan(&mut self, id: u64, nat: bool) {
+        assert!(self.standby, "start the cluster with a standby");
+        self.offgrid.insert(id);
+        self.lan_only.insert(id);
+        self.freeze_listed(id);
+        let (l, p) = port_pair();
+        let addr = SocketAddr::from(([127, 0, 0, 1], l));
+        self.addrs.insert(id, addr);
+        self.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
+        let at = if nat {
+            String::new()
+        } else {
+            lan_addr(addr).to_string()
+        };
+        let leader = self.wait_leader().await;
+        let meta = self.nodes[&leader].meta.clone();
+        let add = tokio::spawn(async move { meta.add_node(NodeId(id), at, false).await });
+        let listen = self.listen_addr(addr);
+        self.boot(id, listen).await;
+        add.await.unwrap().unwrap();
+    }
+
+    /// Write node `id`'s member list as its node.toml would be written now:
+    /// the fabric hosts and itself.
+    fn freeze_listed(&mut self, id: u64) {
+        let l = self
+            .addrs
+            .keys()
+            .copied()
+            .filter(|i| *i == id || !self.offgrid.contains(i))
+            .chain([id])
+            .collect();
+        self.listed.insert(id, l);
+    }
+
+    /// Whether node `id` can dial "fabric" (127.0.0.1) addresses from its
+    /// next start (ADR-097).
+    pub fn set_lan_only(&mut self, id: u64, lan_only: bool) {
+        if lan_only {
+            self.lan_only.insert(id);
+        } else {
+            self.lan_only.remove(&id);
+        }
+    }
+
+    /// Node `id`'s "fabric" control address (127.0.0.1).
+    pub fn fabric_addr(&self, id: u64) -> SocketAddr {
+        self.addrs[&id]
+    }
+
+    /// Node `id`'s "LAN" control address (127.0.0.2, with a standby).
+    pub fn lan_of(&self, id: u64) -> SocketAddr {
+        lan_addr(self.addrs[&id])
+    }
+
     /// Configure stopped node `id` as off-grid or fabric for its next start
     /// (its role in membership is changed separately).
     pub fn set_offgrid(&mut self, id: u64, offgrid: bool) {
         if offgrid {
             self.offgrid.insert(id);
+            if self.lan_only.contains(&id) || self.listed.contains_key(&id) {
+                self.freeze_listed(id);
+            }
         } else {
             self.offgrid.remove(&id);
+            self.listed.remove(&id);
         }
     }
 
@@ -540,6 +625,11 @@ fn port_pair() -> (u16, u16) {
             return (p, p + 2);
         }
     }
+}
+
+/// The "LAN" (127.0.0.2) address for a "fabric" (127.0.0.1) one, same port.
+fn lan_addr(a: SocketAddr) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 2], a.port()))
 }
 
 /// An address peers can dial: a node bound to every address is reached on

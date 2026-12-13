@@ -378,6 +378,12 @@ impl Lanes {
         }
     }
 
+    /// Where and how many lanes this host keeps open to `peer`, if it
+    /// dials it.
+    pub fn dial_target(&self, peer: NodeId) -> Option<(SocketAddr, usize)> {
+        self.dial.lock().get(&peer).copied()
+    }
+
     /// The peers this host keeps lanes open to.
     pub fn dialled(&self) -> Vec<NodeId> {
         self.dial.lock().keys().copied().collect()

@@ -273,6 +273,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lan_address_round_trips_through_its_setting() {
+        for a in ["172.22.2.7:7400", "255.255.255.255:65535", "0.0.0.0:0"] {
+            let a: std::net::SocketAddr = a.parse().unwrap();
+            let v = LanAddr::encode(a).unwrap();
+            assert!(v < 1 << 48, "fits the kv table's i64");
+            assert_eq!(LanAddr::decode(v), a);
+        }
+        assert_eq!(LanAddr::encode("[::1]:7400".parse().unwrap()), None);
+        assert_eq!(LanAddr::key(NodeId(8)), "lan@8");
+        assert_eq!(LanAddr::node_of("lan@8"), Some(NodeId(8)));
+        assert_eq!(LanAddr::node_of("new-files@8"), None);
+        assert_eq!(LanAddr::node_of("lan@x"), None);
+    }
+
+    #[test]
     fn names() {
         assert!(validate_name(b"config.json").is_ok());
         assert!(validate_name(b"\xff\xfe").is_ok());
@@ -434,6 +449,40 @@ pub enum NewFiles {
     /// Every new file goes to one disk: 0 is the primary, else the host's
     /// disk store number.
     Disk(u8),
+}
+
+/// A host's LAN control address, recorded cluster-wide when it moves onto
+/// the fabric (ADR-097): off-grid hosts, which cannot reach fabric
+/// addresses, keep reaching it there, and fabric hosts keep a standby to it.
+/// Stored as a per-host setting, IPv4 only: the address in the high bits,
+/// the port in the low 16.
+pub struct LanAddr;
+
+impl LanAddr {
+    /// The per-host setting's name.
+    pub fn key(node: NodeId) -> String {
+        format!("lan@{}", node.0)
+    }
+
+    /// The setting's value, or None for an IPv6 address.
+    pub fn encode(a: std::net::SocketAddr) -> Option<u64> {
+        match a {
+            std::net::SocketAddr::V4(v) => {
+                Some((u64::from(u32::from(*v.ip())) << 16) | u64::from(v.port()))
+            }
+            std::net::SocketAddr::V6(_) => None,
+        }
+    }
+
+    pub fn decode(v: u64) -> std::net::SocketAddr {
+        let ip = std::net::Ipv4Addr::from((v >> 16) as u32);
+        std::net::SocketAddr::from((ip, v as u16))
+    }
+
+    /// The node a setting named `name` records, if it is one of these.
+    pub fn node_of(name: &str) -> Option<NodeId> {
+        name.strip_prefix("lan@")?.parse().ok().map(NodeId)
+    }
 }
 
 impl NewFiles {

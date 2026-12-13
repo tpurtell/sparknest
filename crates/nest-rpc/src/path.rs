@@ -215,6 +215,18 @@ impl Paths {
     }
 
     /// Whether `peer` has a standby configured or accepted.
+    /// Forget `peer`'s standby entirely, closing its connection.
+    pub(crate) fn remove(&self, peer: NodeId) {
+        let p = self.peers.lock().remove(&peer);
+        if let Some(c) = p.and_then(|p| p.conn) {
+            c.close("standby withdrawn");
+        }
+    }
+
+    pub(crate) fn addr(&self, peer: NodeId) -> Option<SocketAddr> {
+        self.peers.lock().get(&peer).and_then(|p| p.addr)
+    }
+
     pub(crate) fn has(&self, peer: NodeId) -> bool {
         self.peers.lock().contains_key(&peer)
     }

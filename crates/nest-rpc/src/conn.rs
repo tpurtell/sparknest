@@ -189,6 +189,9 @@ impl Conn {
         if !standby && inner.filter.is_cut(peer) {
             return Err(unreachable("primary path cut by filter".into()));
         }
+        if inner.filter.is_refused(addr.ip()) {
+            return Err(unreachable(format!("{} is unroutable (filter)", addr.ip())));
+        }
         let mut s = tokio::time::timeout(inner.cfg.connect_timeout, TcpStream::connect(addr))
             .await
             .map_err(|_| unreachable("connect timeout".into()))?
@@ -532,6 +535,27 @@ impl Rpc {
         }
     }
 
+    /// Stop fixing `node`'s address: what membership says applies again
+    /// (an address pinned for a host that moved onto the fabric whose LAN
+    /// address is no longer recorded, or that left the cluster). Its
+    /// connection is closed; it is redialled where membership says.
+    pub fn unpin_peer(&self, node: NodeId) {
+        if self.inner.pinned.write().remove(&node).is_some() {
+            self.inner.addrs.write().remove(&node);
+            self.inner.conns.lock().remove(&node);
+        }
+    }
+
+    /// Every pinned peer.
+    pub fn pinned_peers(&self) -> Vec<NodeId> {
+        self.inner.pinned.read().keys().copied().collect()
+    }
+
+    /// The address pinned for `node`, if any.
+    pub fn pinned_addr(&self, node: NodeId) -> Option<SocketAddr> {
+        self.inner.pinned.read().get(&node).copied()
+    }
+
     /// Send control requests on the standby (LAN) while it answers, the
     /// fabric the fallback (ADR-068); off, the standby is only the fallback.
     pub fn prefer_standby(&self, on: bool) {
@@ -554,6 +578,18 @@ impl Rpc {
         if node != self.inner.cfg.node {
             self.inner.paths.set_standby(node, addr);
         }
+    }
+
+    /// Drop `node`'s standby (ADR-057): it left the fabric, so its LAN
+    /// address is its primary now, or it left the cluster. The standby
+    /// connection is closed and no longer redialled.
+    pub fn clear_standby(&self, node: NodeId) {
+        self.inner.paths.remove(node);
+    }
+
+    /// The standby address this host dials for `node`, if any.
+    pub fn standby_addr(&self, node: NodeId) -> Option<SocketAddr> {
+        self.inner.paths.addr(node)
     }
 
     /// Stop dialling `node` (it went off-grid and dials in, ADR-047). A

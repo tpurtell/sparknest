@@ -261,6 +261,43 @@ Other root-level performance levers, measured or suspected on the Sparks
 Optional later: raise switch ports to 200G for the benchmark pass; create
 `/mnt/models/sparknest` on the NAS share; reformat `/mnt/scratch` after drain.
 
+## Moving kakapo or cassowary onto the fabric, and back (ADR-097)
+
+Needs every host, the containers on aviary and eyrie included, on 0.10.0
+or later first (`move-host.sh check` refuses otherwise). Addresses (proposed,
+matching the LAN ones): kakapo 10.55.0.7 / 10.55.1.7, cassowary 10.55.0.8 /
+10.55.1.8; they keep 172.22.2.7 / .8.
+
+On each host, as TJ (root):
+
+```bash
+# 1. Cable both functions of the ConnectX-7 (rail 0 enp1s0f0np0, rail 1
+#    enP2p1s0f0np0) into the switch; switch ports with SparkNest's QoS
+#    (DSCP 18 / PFC class 2, tools/fabric-qos/sparknest-qos.rsc), like the
+#    other Spark ports.
+# 2. Static fabric addresses, as in ostrich's /etc/netplan/spark.yaml, with
+#    10.55.0.7/24 on enp1s0f0np0 and 10.55.1.7/24 on enP2p1s0f0np0 (.8 for
+#    cassowary); then: sudo netplan apply
+# 3. SparkNest's NIC QoS, now and at every boot:
+sudo /home/linuxbrew/.linuxbrew/opt/sparknest/bin/sparknest-fabric-qos apply
+sudo /home/linuxbrew/.linuxbrew/opt/sparknest/bin/sparknest-fabric-qos persist
+```
+
+Then from raptor (the host keeps working off-grid until the cutover):
+
+```bash
+scripts/move-host.sh check   kakapo fabric --addr 10.55.0.7
+scripts/move-host.sh prepare kakapo fabric --addr 10.55.0.7
+# CuteAFD clears the restart (containers binding kakapo's mount), then:
+scripts/move-host.sh cutover kakapo fabric --addr 10.55.0.7 --cleared
+```
+
+Back off the fabric (cable out, or a power limit): `check`, `prepare` and
+`cutover kakapo offgrid --cleared`; the fabric addresses can stay
+configured. If the host is down, `nest cluster role kakapo offgrid` alone
+takes it off the vote (dialled at its recorded LAN address); install its
+`node.toml.offgrid` as node.toml before it next starts.
+
 ## Trial deployment conventions
 
 Trial clusters currently run from user-owned paths, `~/sparknest-test/state`

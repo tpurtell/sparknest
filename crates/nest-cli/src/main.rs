@@ -866,18 +866,29 @@ enum ClusterCmd {
         #[arg(long)]
         forget_copies: bool,
     },
-    /// Move a host off the RDMA fabric or onto it (ADR-047). Stop it, run
-    /// this, switch its cable and node.toml (role, listen, members), start it.
-    /// `offgrid --addr` gives an off-grid host its LAN address, where every
-    /// host then dials it (ADR-071); it may stay running.
+    /// Move a host off the RDMA fabric or onto it (ADR-047, ADR-097).
+    ///
+    /// `fabric --addr FABRIC_IP:7400`: records its LAN address (`--lan`, or
+    /// its current off-grid address) so off-grid hosts keep reaching it
+    /// there, then makes it a voter at its fabric address. `offgrid`: it stops
+    /// voting and every host dials it at its LAN address (`--addr`, or the
+    /// recorded one; none: it dials in, behind NAT). The host may keep
+    /// running: install its new node.toml, run this, restart it
+    /// (scripts/move-host.sh does all three and checks the result).
     Role {
         host: String,
         #[arg(value_parser = ["offgrid", "fabric"])]
         role: String,
         /// Its control address (ip:port): on the fabric for `fabric`, on the
-        /// LAN for `offgrid` (omitted: it dials in, as behind NAT).
+        /// LAN for `offgrid` (omitted: the recorded LAN address, else it
+        /// dials in, as behind NAT).
         #[arg(long, required_if_eq("role", "fabric"))]
         addr: Option<String>,
+        /// For `fabric`: its LAN control address (ip:port), where off-grid
+        /// hosts reach it (default: the recorded one, else its current
+        /// off-grid address).
+        #[arg(long)]
+        lan: Option<String>,
     },
     /// Release a held host: remove what nothing lists in its stores.
     ///
@@ -2193,7 +2204,7 @@ async fn main() -> Result<()> {
                     println!("leader: node{}   term: {}", v["leader"], v["term"]);
                     for n in v["nodes"].as_array().into_iter().flatten() {
                         println!(
-                            "  {:>3} {:<9} {:<22} {}",
+                            "  {:>3} {:<9} {:<22} {:<7} {}",
                             n["id"],
                             n["name"].as_str().unwrap_or(""),
                             n["addr"].as_str().unwrap_or(""),
@@ -2201,7 +2212,11 @@ async fn main() -> Result<()> {
                                 "voter"
                             } else {
                                 "learner"
-                            }
+                            },
+                            n["lan"]
+                                .as_str()
+                                .map(|l| format!("lan {l}"))
+                                .unwrap_or_default()
                         );
                     }
                     return Ok(());
@@ -2243,10 +2258,15 @@ async fn main() -> Result<()> {
                 )
                 .await?
             }
-            ClusterCmd::Role { host, role, addr } => {
+            ClusterCmd::Role {
+                host,
+                role,
+                addr,
+                lan,
+            } => {
                 c.post(
                     "/v1/cluster/role",
-                    json!({ "host": host, "role": role, "addr": addr }),
+                    json!({ "host": host, "role": role, "addr": addr, "lan": lan }),
                 )
                 .await?
             }

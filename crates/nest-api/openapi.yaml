@@ -2227,9 +2227,14 @@ paths:
                           type: string
                         addr:
                           type: string
-                          description: Control address; empty for an off-grid host.
+                          description: Control address; empty for an off-grid host behind NAT.
                         voter:
                           type: boolean
+                        lan:
+                          type: [string, "null"]
+                          description: >-
+                            Its recorded LAN control address (ADR-097), set when it moved
+                            onto the fabric; off-grid hosts reach it there.
         default:
           $ref: "#/components/responses/Error"
 
@@ -2407,7 +2412,15 @@ paths:
   /v1/cluster/role:
     post:
       tags: [cluster]
-      summary: Move a host off the fabric or onto it (ADR-047)
+      summary: Move a host off the fabric or onto it (ADR-047, ADR-097)
+      description: >-
+        Onto the fabric, the host's LAN address is recorded first and every
+        host given a few seconds to pin it, so off-grid hosts keep reaching it
+        there; then it gets its fabric address and becomes a voter. Off the
+        fabric, it stops voting and every host dials it at its LAN address.
+        The host may keep running and restarts afterwards with the matching
+        node.toml. Refused (409) while a host that answers runs an older
+        version; hosts that do not answer are listed as `unchecked`.
       operationId: clusterRole
       requestBody:
         required: true
@@ -2427,7 +2440,14 @@ paths:
                   description: >-
                     Control address `ip:port`: on the fabric, required for `fabric`;
                     for `offgrid`, its LAN address, where every host dials it (ADR-071).
-                    Omitted for `offgrid`, it dials in (behind NAT).
+                    Omitted for `offgrid`: the recorded LAN address (ADR-097), else it
+                    dials in (behind NAT).
+                lan:
+                  type: [string, "null"]
+                  description: >-
+                    For `fabric`: its LAN control address `ip:port` (IPv4), recorded so
+                    off-grid hosts reach it there (ADR-097). Defaults to the recorded
+                    one, else its current address when it is an off-grid host on the LAN.
       responses:
         "200":
           description: Changed.
@@ -2435,12 +2455,20 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [host, role]
+                required: [host, role, unchecked]
                 properties:
                   host:
                     type: string
                   role:
                     type: string
+                  lan:
+                    type: [string, "null"]
+                    description: Its LAN address (recorded, or where it is dialled off-grid).
+                  unchecked:
+                    type: array
+                    items:
+                      type: string
+                    description: Hosts whose version could not be checked (they did not answer).
         default:
           $ref: "#/components/responses/Error"
 
