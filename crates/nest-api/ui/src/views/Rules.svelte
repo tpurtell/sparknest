@@ -52,7 +52,7 @@
     {#each rules as r (r.name)}
       {@const sum = selSummary(r.selector, r.summary)}
       <div class="rule panel">
-        <div class="row"><b class="title" title={r.selector}>{sum.title}</b>{#if r.auto}<span class="badge spark">automatic</span>{/if}</div>
+        <div class="row"><b class="title" title={r.selector}>{sum.title}</b>{#if r.auto}<span class="badge spark">automatic</span>{/if}{#if r.gone}<span class="badge warn" title="What this rule names no longer exists, so it holds nothing; plans pass over it. Delete it, or set it again on the files' new path.">holds nothing</span>{/if}</div>
         <div class="small muted">{r.name}{sum.detail ? ` · ${sum.detail}` : ""}</div>
         <div class="row">
           <div class="chips">{#each r.hosts as h}<span class="badge">{h}</span>{/each}</div>

@@ -300,12 +300,21 @@ fn sql(e: rusqlite::Error) -> NestError {
 /// Which copies the current rules require, and the first rule requiring
 /// each. Archive-store targets are not host requirements.
 pub async fn requirements(placer: &Placer) -> NestResult<HashMap<(FileId, NodeId), String>> {
+    Ok(requirements_and_gone(placer).await?.0)
+}
+
+/// `requirements`, and the rules passed over because what they name is
+/// gone (they hold nothing; one such rule must not fail every plan).
+pub async fn requirements_and_gone(
+    placer: &Placer,
+) -> NestResult<(HashMap<(FileId, NodeId), String>, Vec<String>)> {
     let stores: Vec<String> = placer
         .archive_stores()?
         .into_iter()
         .map(|(_, n, _)| n)
         .collect();
     let mut required_by = HashMap::new();
+    let mut gone = Vec::new();
     for (rname, spec, _) in placer.rules()? {
         let hosts: Vec<String> = spec
             .hosts
@@ -313,7 +322,10 @@ pub async fn requirements(placer: &Placer) -> NestResult<HashMap<(FileId, NodeId
             .filter(|x| !stores.contains(x))
             .cloned()
             .collect();
-        let m = placer.manifest(&spec.selector).await?;
+        let Some(m) = placer.rule_manifest(&spec.selector).await? else {
+            gone.push(rname);
+            continue;
+        };
         for h in placer.resolve_places(&hosts)? {
             for e in &m.entries {
                 required_by
@@ -322,7 +334,7 @@ pub async fn requirements(placer: &Placer) -> NestResult<HashMap<(FileId, NodeId
             }
         }
     }
-    Ok(required_by)
+    Ok((required_by, gone))
 }
 
 /// Everything a goal needs to know about the cluster, gathered once.
@@ -393,7 +405,7 @@ impl World {
                 disk.insert(slot, d.read_bps);
             }
         }
-        let required_by = requirements(placer).await?;
+        let (required_by, gone_rules) = requirements_and_gone(placer).await?;
         let (copies_on, count, created_ms) = collect_copies(placer)?;
         let usage = if usage_days > 0 {
             placer
@@ -416,7 +428,10 @@ impl World {
             usage,
             dest: Vec::new(),
             blocked: Vec::new(),
-            notes: Vec::new(),
+            notes: gone_rules
+                .iter()
+                .map(|r| format!("rule {r:?} holds nothing: what it names is gone (delete it)"))
+                .collect(),
             offgrid,
         };
         w.archives(placer, archives).await?;

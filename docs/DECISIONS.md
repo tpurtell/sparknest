@@ -3565,3 +3565,54 @@ hand edit this avoids, on two containers too. A LAN address in Raft
 membership: `BasicNode` holds one address, persisted. A new Command
 variant: an older host could not decode the log; a setting replays
 anywhere.
+
+## ADR-098 — A rule whose files are gone holds nothing (2026-12-19)
+
+**Context.** Every plan (Place, Free, Speed up, Consolidate, Off-grid)
+first collects what each placement rule requires, and applying a plan
+collects it again before each eviction. A rule's selection that no longer
+resolves failed that step, so one stale rule failed every plan for every
+model. On 2026-12-19 two automatic rules pinning shared-store blobs to
+raptor outlived the Qwen4 repos deleted on 2026-12-18 with `hf rm`, and
+placing Ling-3.2-flash from the UI failed with "/hf-home/hub/blobs/0c/…
+not found". Reconciling every rule failed the same way.
+
+**Decision.**
+- *Gone* means the rule's selection no longer resolves: the path, repo or
+  revision is missing (resolving fails as invalid only for a missing name
+  or a symlink loop). Any other failure (metadata, reading a ref) is still
+  an error. A selection that resolves to nothing (an empty folder) is not
+  gone.
+- A gone rule holds nothing. Plans pass over it with a note naming it;
+  plan application, reconciling every rule and the automatic reconcile
+  pass over it too. Reconciling it by name still fails, saying why.
+- `GET /v1/rules` reports `gone` per rule, checked live (not from the
+  five-minute summary cache); `nest rule ls` and the Rules view mark it
+  "holds nothing".
+- sparknest's own deletes remove the rules on what they took: `hf rm`
+  (its job's notes name them), `hf prune` and `rm` (`rules_removed` in
+  the reply; the CLI and the UI say so). A rule is removed only if it
+  resolved just before the delete and is gone right after, so a rule
+  already gone, or set ahead of its files, is left alone.
+- Deletes made outside sparknest (through the mount) cannot be seen as
+  such; their rules stay, marked, harmless, for people to delete or set
+  again on the files' new path.
+
+**Alternatives.** Deleting every gone rule automatically: a rule may be
+set before its files exist (ahead of a download), and a path can come
+back; only a delete sparknest ran is known to have taken the files.
+Keeping pruned revisions a rule names: declined before (pinning a
+revision is done with a ref, `refs/keep/<name>`). Failing loudly but only
+for the plan's own selection: plans need every rule's requirements to
+know which copies they may remove, and a rule that holds nothing requires
+none.
+
+**Tests.** `crates/nest-testkit/tests/dead_rules.rs`: a rule on a file
+deleted through the VFS and one on a path that never existed; Place and
+Free plans succeed with notes, the live rule is still required, reconcile
+of all starts only the live rule, a Consolidate plan applies, and the
+sweep removes only the rule alive before and gone after. Through the
+management socket: `rm` dry run removes no rule, removing a file and then
+its folder remove the rules on each (the folder's rule survives the
+first), and a file deleted another way leaves its rule listed `gone`.
+`hf rm` and `hf prune` call the same sweep around the `hf` program.

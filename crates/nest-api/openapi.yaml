@@ -186,6 +186,13 @@ paths:
                     description: >-
                       The path is a hub repo (its selector, `hf:org/name`)
                       or holds the hub (the hub's path); delete it as a model.
+                  rules_removed:
+                    type: array
+                    items:
+                      type: string
+                    description: >-
+                      Placement rules whose selection the removal took
+                      (they had nothing left to hold); absent on a dry run.
         default:
           $ref: "#/components/responses/Error"
 
@@ -456,6 +463,14 @@ paths:
                           type: boolean
                         revision:
                           type: integer
+                        gone:
+                          type: boolean
+                          description: >-
+                            What the rule names no longer exists (deleted
+                            outside `hf rm`, `hf prune` and `rm`, which
+                            remove such rules): it holds nothing, plans and
+                            reconciling every rule pass over it. Checked
+                            live.
                         summary:
                           $ref: "#/components/schemas/SelectionSummary"
         default:
@@ -1530,6 +1545,10 @@ paths:
     post:
       tags: [hf]
       summary: Delete repos with `hf cache rm` through this node's mount
+      description: >-
+        Placement rules whose selection the delete took (the repos, a
+        revision, or blobs only they used) are removed with it; the job's
+        notes name them.
       operationId: hfRemove
       requestBody:
         required: true
@@ -1643,6 +1662,13 @@ paths:
                 properties:
                   dry_run: { type: boolean }
                   report: { type: object }
+                  rules_removed:
+                    type: array
+                    items:
+                      type: string
+                    description: >-
+                      Placement rules whose selection the prune took (they
+                      had nothing left to hold); absent on a dry run.
   /v1/hf/share:
     post:
       tags: [hf]

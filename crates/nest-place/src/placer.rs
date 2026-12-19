@@ -8,7 +8,7 @@ use nest_meta::{Command, StoreClass, query};
 use nest_types::{FileId, NestError, NestResult, NodeId, StoreId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -3122,11 +3122,22 @@ impl Placer {
     ) -> u64 {
         let what = format!("hf rm {}", targets.join(" "));
         tracing::info!(?targets, "hf rm started");
+        let me = self.clone();
         self.local_job(what, move |_vfs, progress, notes| async move {
+            let before = me.rules_alive().await;
             let r = crate::hfimport::remove(&hf, &mount_hub, &targets, false).await;
+            // Rules on what hf deleted (the repos, or blobs only they
+            // used) have nothing left to hold: remove them, and say so.
+            let dropped = me.drop_rules_gone(&before).await;
             progress.lock().finished = true;
             if let Ok(v) = &r {
                 notes.lock().push(format!("hf: {v}"));
+            }
+            if !dropped.is_empty() {
+                notes.lock().push(format!(
+                    "rules removed (what they held was deleted): {}",
+                    dropped.join(", ")
+                ));
             }
             r.map(|_| ())
         })
@@ -4375,6 +4386,58 @@ impl Placer {
         }
     }
 
+    /// A rule's selection, or `None` when what it names is gone: the
+    /// path, repo or revision no longer resolves (deleted, pruned,
+    /// renamed). Such a rule holds nothing, so plans and reconciles pass
+    /// over it rather than fail (a pin on a deleted blob once blocked
+    /// every plan for every model). Resolving only fails as invalid for
+    /// a missing name or a symlink loop; other errors are passed on.
+    pub async fn rule_manifest(&self, sel: &Selector) -> NestResult<Option<Manifest>> {
+        match self.manifest(sel).await {
+            Ok(m) => Ok(Some(m)),
+            Err(NestError::Invalid(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The rules whose selection resolves now: taken before a delete, so
+    /// that `drop_rules_gone` removes only what the delete took.
+    pub async fn rules_alive(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (name, spec, _) in self.rules().unwrap_or_default() {
+            if let Ok(Some(_)) = self.rule_manifest(&spec.selector).await {
+                out.insert(name);
+            }
+        }
+        out
+    }
+
+    /// Delete the rules of `before` whose selection is now gone, after a
+    /// delete sparknest ran (`hf rm`, `hf prune`, `nest rm`): a rule on
+    /// what was deleted has nothing left to hold. A rule already gone
+    /// before is left for people to see, and one that could not be
+    /// resolved for another reason is kept. Returns the names removed.
+    pub async fn drop_rules_gone(&self, before: &HashSet<String>) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for (name, spec, _) in self.rules().unwrap_or_default() {
+            if !before.contains(&name) {
+                continue;
+            }
+            if let Ok(None) = self.rule_manifest(&spec.selector).await {
+                match self.delete_rule(&name).await {
+                    Ok(()) => {
+                        tracing::info!(rule = %name, selector = %spec.selector.describe(), "rule removed: what it held was deleted");
+                        dropped.push(name);
+                    }
+                    Err(e) => {
+                        tracing::warn!(rule = %name, error = %e, "rule on deleted files not removed")
+                    }
+                }
+            }
+        }
+        dropped
+    }
+
     pub async fn delete_rule(&self, name: &str) -> NestResult<()> {
         self.vfs
             .data()
@@ -4393,6 +4456,12 @@ impl Placer {
         let mut ids = Vec::new();
         for (n, spec, _) in self.rules()? {
             if name.is_some_and(|x| x != n) {
+                continue;
+            }
+            // Reconciling every rule passes over one whose files are gone
+            // (it holds nothing); asked for by name, it says why it fails.
+            if name.is_none() && matches!(self.rule_manifest(&spec.selector).await, Ok(None)) {
+                tracing::info!(rule = %n, "not reconciled: what it names is gone");
                 continue;
             }
             ids.push(

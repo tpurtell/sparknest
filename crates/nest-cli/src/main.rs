@@ -1508,6 +1508,7 @@ async fn main() -> Result<()> {
                             for e in errs.iter().take(20) {
                                 println!("  {}", e.as_str().unwrap_or(""));
                             }
+                            print_rules_removed(&v);
                         }
                         failed |= !errs.is_empty();
                         all.push(v);
@@ -1709,7 +1710,7 @@ async fn main() -> Result<()> {
                 if !cli.json {
                     for r in v["rules"].as_array().into_iter().flatten() {
                         println!(
-                            "{:<20} {:<5} {:<50} -> {}",
+                            "{:<20} {:<5} {:<50} -> {}{}",
                             r["name"].as_str().unwrap_or(""),
                             if r["auto"].as_bool() == Some(true) {
                                 "auto"
@@ -1724,7 +1725,12 @@ async fn main() -> Result<()> {
                                     .filter_map(|x| x.as_str())
                                     .collect::<Vec<_>>()
                                     .join(","))
-                                .unwrap_or_default()
+                                .unwrap_or_default(),
+                            if r["gone"].as_bool() == Some(true) {
+                                "   (holds nothing: what it names is gone)"
+                            } else {
+                                ""
+                            }
                         );
                     }
                     return Ok(());
@@ -2751,6 +2757,7 @@ async fn main() -> Result<()> {
                 if !*apply {
                     println!("`nest hf prune --apply` deletes it");
                 }
+                print_rules_removed(&v);
                 return Ok(());
             }
             v
@@ -3142,5 +3149,21 @@ fn print_steps(v: &serde_json::Value, files: bool) {
                 );
             }
         }
+    }
+}
+
+/// The placement rules a delete removed with what they held.
+fn print_rules_removed(v: &serde_json::Value) {
+    let names: Vec<&str> = v["rules_removed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !names.is_empty() {
+        println!(
+            "rules removed (what they held was deleted): {}",
+            names.join(", ")
+        );
     }
 }

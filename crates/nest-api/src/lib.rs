@@ -524,11 +524,20 @@ async fn remove(State(api): State<Api>, Json(r): Json<RmReq>) -> R<serde_json::V
         .as_bytes()
         .to_vec();
     let (_, parent) = selector::resolve_path(&api.conn()?, &path)?;
+    let before = if r.dry_run {
+        Default::default()
+    } else {
+        api.placer.rules_alive().await
+    };
     let rep = api
         .vfs
         .remove_tree(parent, &name, r.recursive, r.dry_run)
         .await?;
     let mut v = serde_json::to_value(rep).unwrap_or_default();
+    // Rules on what was removed have nothing left to hold.
+    if !r.dry_run {
+        v["rules_removed"] = json!(api.placer.drop_rules_gone(&before).await);
+    }
     // A dry run tells the caller to delete a repo as a model instead.
     if let Some(repo) = hub_repo_dir(&api.hub, &path) {
         v["hub_repo"] = json!(repo);
@@ -791,10 +800,18 @@ async fn rules(State(api): State<Api>) -> R<serde_json::Value> {
     for (name, spec, rev) in api.placer.rules()? {
         // What it covers, for people: the models, files and bytes (a rule
         // on one shared-store blob names the models linking to it).
-        let summary = selection_summary(&api, &spec.selector.describe())
-            .await
-            .unwrap_or_else(|| json!({ "error": "selection not found" }));
-        rules.push(json!({ "name": name, "selector": spec.selector.describe(), "hosts": spec.hosts, "auto": spec.auto, "revision": rev, "summary": summary }));
+        // Gone: what it names no longer exists (deleted outside
+        // sparknest's own deletes, which remove such rules); it holds
+        // nothing and plans pass over it. Checked live, not cached.
+        let gone = matches!(api.placer.rule_manifest(&spec.selector).await, Ok(None));
+        let summary = if gone {
+            json!({ "error": "holds nothing: what it names is gone" })
+        } else {
+            selection_summary(&api, &spec.selector.describe())
+                .await
+                .unwrap_or_else(|| json!({ "error": "selection not found" }))
+        };
+        rules.push(json!({ "name": name, "selector": spec.selector.describe(), "hosts": spec.hosts, "auto": spec.auto, "revision": rev, "gone": gone, "summary": summary }));
     }
     Ok(Json(json!({ "rules": rules })))
 }
@@ -1166,11 +1183,19 @@ async fn hf_prune(State(api): State<Api>, body: Option<Json<HfPruneReq>>) -> R<s
                     "hf is not installed on this node".into(),
                 )
             })?;
+    let before = if r.dry_run {
+        Default::default()
+    } else {
+        api.placer.rules_alive().await
+    };
     let v = nest_place::hfimport::prune(&hf, &hub, r.dry_run).await?;
+    let mut out = json!({ "dry_run": r.dry_run, "report": v });
     if !r.dry_run {
         tracing::info!(report = %v, "hf cache prune applied");
+        // Rules on pruned revisions (or their blobs) hold nothing now.
+        out["rules_removed"] = json!(api.placer.drop_rules_gone(&before).await);
     }
-    Ok(Json(json!({ "dry_run": r.dry_run, "report": v })))
+    Ok(Json(out))
 }
 
 fn mount_hub(api: &Api) -> Result<std::path::PathBuf, ApiError> {

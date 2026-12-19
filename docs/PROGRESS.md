@@ -3,6 +3,16 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-19 — A pin on deleted files failed every plan (ADR-098)
+
+Placing Ling-3.2-flash from the UI failed with "/hf-home/hub/blobs/0c/…
+not found". Two automatic rules pinned shared-store blobs to raptor whose
+Qwen4 repos were deleted on 2026-12-18; every plan resolves every rule
+first, so any placement of any model failed. Removed the two rules by hand
+(CuteAFD's; definitions kept), then fixed it: a rule whose files are gone
+holds nothing, plans note it and go on, listings mark it, and `hf rm`,
+`hf prune` and `rm` remove the rules on what they deleted. For 0.10.1.
+
 ## 2026-12-13 — Moving a host between off-grid and the fabric (ADR-097)
 
 For cabling kakapo and cassowary into the RDMA switch, and going back if the

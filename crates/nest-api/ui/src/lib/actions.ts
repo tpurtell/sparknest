@@ -108,8 +108,9 @@ export async function tidyHub() {
   );
   if (!ok) return;
   try {
-    await post("/v1/hf/prune", { dry_run: false });
-    toast(`Pruned ${report.revisions ?? 0} revision${report.revisions === 1 ? "" : "s"}`);
+    const r = await post<{ rules_removed?: string[] }>("/v1/hf/prune", { dry_run: false });
+    const gone = r.rules_removed ?? [];
+    toast(`Pruned ${report.revisions ?? 0} revision${report.revisions === 1 ? "" : "s"}${gone.length ? `; rules removed with them: ${gone.join(", ")}` : ""}`);
   } catch (e) {
     toast((e as Error).message, true);
   }

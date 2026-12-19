@@ -326,6 +326,8 @@ export interface Rule {
   hosts: string[];
   auto: boolean;
   revision: number;
+  /** What it names no longer exists: it holds nothing (plans pass over it). */
+  gone?: boolean;
   summary?: SelectionSummary;
 }
 export interface LogLine {
