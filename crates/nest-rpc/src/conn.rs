@@ -608,7 +608,8 @@ impl Rpc {
     /// Whether a live connection to `peer` is open (either direction,
     /// either path).
     pub fn connected(&self, peer: NodeId) -> bool {
-        self.primary_now(peer).is_some() || self.inner.paths.standby_conn(peer).is_some()
+        !self.inner.filter.is_blocked(peer)
+            && (self.primary_now(peer).is_some() || self.inner.paths.standby_conn(peer).is_some())
     }
 
     /// Which path `peer`'s requests take, and how often they moved

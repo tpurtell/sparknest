@@ -8,8 +8,9 @@ what is next. Keep entries short; link to benchmarks and ADRs.
 A three-node test with the sole holder stopped timed out behind two reads
 before the fix. Now 32 reads fail within the test's two-second budget
 alongside listings, stat and healthy reads, including through a temporary
-FUSE mount. A second test keeps a connection open but silent and checks
-that other handles skip the slow probe. Both read again after recovery.
+FUSE mount. Recovery tests cover a partition before lease expiry, a missed
+replica and truncate, a silent first choice rejoining the rotation, and
+late answers over TCP and both RDMA read paths.
 
 ## 2026-12-19 — A pin on deleted files failed every plan (ADR-098)
 

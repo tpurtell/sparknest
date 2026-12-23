@@ -630,7 +630,11 @@ type Answer = Result<(usize, Slot), NestError>;
 /// waits at all).
 enum Notify {
     Task(oneshot::Sender<Answer>),
-    Call(Box<dyn FnOnce(Answer) + Send>),
+    Call {
+        peer: NodeId,
+        done: Option<ReadDone>,
+        complete: Box<dyn FnOnce(Answer, ReadDone) + Send>,
+    },
 }
 
 impl Notify {
@@ -639,7 +643,12 @@ impl Notify {
             Notify::Task(tx) => {
                 let _ = tx.send(a);
             }
-            Notify::Call(f) => f(a),
+            Notify::Call {
+                complete,
+                done: Some(done),
+                ..
+            } => complete(a, done),
+            Notify::Call { done: None, .. } => {} // reader already notified
         }
     }
 }
@@ -1729,6 +1738,46 @@ impl Fabric {
         })
     }
 
+    /// Peers with callback reads old enough for a reachability probe.
+    /// Reuse the pending table so normal completions need no extra task,
+    /// lock or timer on the FUSE fast path.
+    pub fn slow_read_peers(&self, before: std::time::Instant) -> std::collections::HashSet<NodeId> {
+        self.pending
+            .lock()
+            .values()
+            .filter_map(|w| match &w.tx {
+                Notify::Call {
+                    peer,
+                    done: Some(_),
+                    ..
+                } if w.since <= before => Some(*peer),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Release only the callbacks observed before a failed probe. Keep
+    /// the landing slot and both permits in the pending table until the
+    /// NIC completes or its ordinary timeout/failure fences the lane.
+    pub fn release_slow_readers(&self, peer: NodeId, before: std::time::Instant) {
+        let callbacks: Vec<_> = self
+            .pending
+            .lock()
+            .values_mut()
+            .filter_map(|w| match &mut w.tx {
+                Notify::Call { peer: p, done, .. } if *p == peer && w.since <= before => {
+                    done.take()
+                }
+                _ => None,
+            })
+            .collect();
+        for done in callbacks {
+            done(Err(NestError::Unavailable(format!(
+                "node {peer} unreachable"
+            ))));
+        }
+    }
+
     /// Fail reads made with `Reservation::send` that have waited past
     /// `READ_TIMEOUT` (their lane is retired, as `read` does on a timeout),
     /// and release writes whose writer gave up waiting past `write_timeout`
@@ -1760,7 +1809,7 @@ impl Fabric {
             .lock()
             .iter()
             .filter(|(_, w)| {
-                matches!(w.tx, Notify::Call(_)) && now.duration_since(w.since) > READ_TIMEOUT
+                matches!(w.tx, Notify::Call { .. }) && now.duration_since(w.since) > READ_TIMEOUT
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2323,7 +2372,7 @@ impl Reservation {
         }
         .encode(&mut msg);
         let f = fabric.clone();
-        let call = Box::new(move |a: Answer| {
+        let complete = Box::new(move |a: Answer, done: ReadDone| {
             let _held = (budget, window);
             match a {
                 Ok((n, slot)) => {
@@ -2344,7 +2393,11 @@ impl Reservation {
             Waiter {
                 lane: lane.id,
                 slot,
-                tx: Notify::Call(call),
+                tx: Notify::Call {
+                    peer: lane.peer,
+                    done: Some(done),
+                    complete,
+                },
                 since: t0,
             },
         );

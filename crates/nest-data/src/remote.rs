@@ -136,21 +136,77 @@ pub(crate) async fn call(
 /// fabric route too, without changing the route or any replica state.
 #[derive(Default)]
 pub(crate) struct ReadPeers {
-    peers: Mutex<HashMap<NodeId, ReadPeer>>,
+    peers: Arc<Mutex<HashMap<NodeId, ReadPeer>>>,
 }
 
 #[derive(Default)]
 struct ReadPeer {
     retry: Option<Instant>,
+    backoff: Duration,
+    disconnected: bool,
     probe: Arc<tokio::sync::Mutex<Option<bool>>>,
 }
 
 impl ReadPeers {
-    pub(crate) fn down(&self, peer: NodeId) -> bool {
-        self.peers
-            .lock()
-            .get(&peer)
-            .is_some_and(|p| p.retry.is_some())
+    pub(crate) fn down(&self, rpc: &nest_rpc::Rpc, peer: NodeId) -> bool {
+        let mut peers = self.peers.lock();
+        let Some(p) = peers.get(&peer) else {
+            return false;
+        };
+        // Reconnection during a quorum barrier is fresh evidence. A socket
+        // that stayed open throughout a blackout is not.
+        if p.disconnected && rpc.connected(peer) && p.probe.try_lock().is_ok() {
+            peers.remove(&peer);
+            return false;
+        }
+        p.retry.is_some()
+    }
+
+    /// After a quorum barrier even a cold dial may work again. This
+    /// confirmation belongs to the original read, not a second failure.
+    pub(crate) async fn confirm(&self, rpc: &nest_rpc::Rpc, peer: NodeId, lease: Duration) -> bool {
+        let gate = {
+            let peers = self.peers.lock();
+            let Some(p) = peers.get(&peer) else {
+                return true;
+            };
+            if !p.disconnected || p.retry.is_some_and(|at| at > Instant::now()) {
+                return false;
+            }
+            let Ok(g) = p.probe.clone().try_lock_owned() else {
+                return false;
+            };
+            g
+        };
+        self.check(rpc, peer, lease, gate, false).await
+    }
+
+    /// A healthy replica may keep answering every read. Give a skipped
+    /// peer a chance to rejoin, without waiting or spawning per request.
+    pub(crate) fn recover(
+        &self,
+        rt: &tokio::runtime::Handle,
+        rpc: &nest_rpc::Rpc,
+        peer: NodeId,
+        lease: Duration,
+    ) {
+        let gate = {
+            let peers = self.peers.lock();
+            let Some(p) = peers.get(&peer) else { return };
+            if !p.retry.is_some_and(|at| Instant::now() >= at) {
+                return;
+            }
+            let Ok(g) = p.probe.clone().try_lock_owned() else {
+                return;
+            };
+            g
+        };
+        let (peers, rpc) = (self.peers.clone(), rpc.clone());
+        rt.spawn(async move {
+            ReadPeers { peers }
+                .check(&rpc, peer, lease, gate, true)
+                .await;
+        });
     }
 
     /// Verify a cold connection or a failed read. A slow disk or a peer
@@ -162,14 +218,25 @@ impl ReadPeers {
             let p = peers.entry(peer).or_default();
             (p.probe.clone(), p.retry)
         };
-        let mut result = match retry {
+        let result = match retry {
             Some(at) if Instant::now() < at => return false,
-            Some(_) => match gate.try_lock() {
+            Some(_) => match gate.try_lock_owned() {
                 Ok(g) => g,
                 Err(_) => return false,
             },
-            None => gate.lock().await,
+            None => gate.lock_owned().await,
         };
+        self.check(rpc, peer, lease, result, retry.is_some()).await
+    }
+
+    async fn check(
+        &self,
+        rpc: &nest_rpc::Rpc,
+        peer: NodeId,
+        lease: Duration,
+        mut result: tokio::sync::OwnedMutexGuard<Option<bool>>,
+        retry: bool,
+    ) -> bool {
         if let Some(ok) = *result {
             return ok;
         }
@@ -179,16 +246,28 @@ impl ReadPeers {
         );
         *result = Some(ok);
         let mut peers = self.peers.lock();
+        if !peers
+            .get(&peer)
+            .is_some_and(|p| Arc::ptr_eq(&p.probe, tokio::sync::OwnedMutexGuard::mutex(&result)))
+        {
+            return ok;
+        }
         if ok {
             peers.remove(&peer);
         } else {
             // One immediate recheck on the next read (a path switch or
             // short partition may already have healed), then back off.
-            let now = Instant::now();
+            let backoff = if retry {
+                (2 * peers[&peer].backoff).clamp(lease, 4 * lease)
+            } else {
+                Duration::ZERO
+            };
             peers.insert(
                 peer,
                 ReadPeer {
-                    retry: Some(if retry.is_none() { now } else { now + lease }),
+                    retry: Some(Instant::now() + backoff),
+                    backoff,
+                    disconnected: !rpc.connected(peer),
                     ..Default::default()
                 },
             );

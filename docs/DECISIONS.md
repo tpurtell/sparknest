@@ -3627,14 +3627,22 @@ ADR-056 recovery wait even started. Two such reads can stall unrelated
 requests on that queue even with idle executor threads.
 
 **Decision.** Mount reads share a DATA ping per peer on cold connections
-and after unavailability. A control read still waiting after one lease
-also checks the peer, keeping the original read if the peer answers.
-A ping gets one lease. After failure just one reader may recheck immediately
-(to catch a short partition or path switch), then one per lease after
-each failed recheck. Other reads skip that host, including on cached
-fabric routes. The next successful probe restores it. Probes run on demand.
+and after unavailability. Control, TCP lane and RDMA reads still waiting
+after one lease also check the peer. A ping gets one lease. Keep waiting
+for slow storage if the peer answers. Otherwise release the reader and
+let the transport finish. For callback reads, the one-second sweep checks
+for stalls and detaches only the reply callback. Landing slots, windows
+and byte budgets stay with the transport until completion or retirement.
 
-If all known holders are unreachable, no local archive can serve and this
-reader has a valid lease, reply with EIO without retrying the whole route.
-Keep ADR-056 for lease loss and reachable peers unable to serve. Replica
-state, generation checks, writes and copy retries are unchanged.
+Prefer answering holders, preserving replica order within each group.
+Recheck a failed host once immediately to catch a short partition or
+path switch, then back off for one, two and at most four leases. Only
+one reader may probe it. When a healthy copy can serve, the probe runs
+in the background so a recovered host can rejoin the rotation. Skip
+live stat overlays for unreachable owners.
+
+If every holder is unreachable and no local archive can serve, refresh
+through a quorum read index and route again before replying with EIO.
+A lease can predate a partition, a new replica or a new generation.
+Keep ADR-056 when the refresh fails or a reachable peer cannot serve.
+Replica state, generation checks, writes and copy retries are unchanged.

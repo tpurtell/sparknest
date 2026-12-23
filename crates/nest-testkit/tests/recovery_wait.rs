@@ -300,3 +300,253 @@ async fn a_silent_holder_gets_only_one_slow_recheck() {
         v.release(handle, None).await;
     }
 }
+
+/// A still-valid lease says nothing about contact with the leader now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_read_waits_when_partitioned_before_lease_expiry() {
+    let c = ready(3).await;
+    let leader = c.wait_leader().await;
+    let reader = leader % 3 + 1;
+    let owner = reader % 3 + 1;
+    let f = file(&c, owner, "remote", b"back").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    c.partition(&[reader], &[leader, owner]);
+    assert!(c.node(reader).data.lease_valid());
+    let mut read = std::pin::pin!(v.read(fh, 0, 64));
+    assert!(
+        tokio::time::timeout(c.tuning.lease / 4, &mut read)
+            .await
+            .is_err()
+    );
+    c.heal();
+    assert_eq!(read.await.unwrap(), b"back");
+    v.release(fh, None).await;
+}
+
+/// A follower misses both a new replica and a truncate while cut off.
+/// The former holder stays unreachable even when the leader returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn offline_refresh_finds_new_replicas_and_generations() {
+    // A learner cannot trigger a new election during the fencing wait.
+    let mut c = ready(3).await;
+    let leader = c.wait_leader().await;
+    let reader = 4;
+    let owner = leader % 3 + 1;
+    c.add_offgrid(reader).await;
+    c.eventually("learner ready", Duration::from_secs(8), |c| {
+        c.node(reader).data.caught_up()
+    })
+    .await;
+    c.node(reader).vfs.swap_transports(None, None);
+    let stable = file(&c, owner, "stable", b"copy").await;
+    let changed = file(&c, owner, "changed", b"old").await;
+    let writer = &c.node(leader).vfs;
+    let v = &c.node(reader).vfs;
+    let (a, _) = v.open(stable, 0).await.unwrap();
+    let (b, _) = v.open(changed, 0).await.unwrap();
+    c.partition(&[reader], &[1, 2, 3]);
+    let mut reads = std::pin::pin!(async { tokio::join!(v.read(a, 0, 64), v.read(b, 0, 64)) });
+    assert!(futures::poll!(&mut reads).is_pending());
+    writer
+        .replicate_into(stable, NodeId(leader).live_store())
+        .await
+        .unwrap();
+    let (fh, _) = writer
+        .open(changed, oflags::WRONLY | oflags::TRUNC)
+        .await
+        .unwrap();
+    writer
+        .write(fh, 0, b"new generation".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(v.read_order(stable).unwrap(), [NodeId(owner)]);
+    assert_ne!(
+        c.attr(reader, changed).unwrap().generation,
+        c.attr(leader, changed).unwrap().generation
+    );
+    c.node(reader).rpc.filter().unblock(NodeId(leader));
+    c.node(leader).rpc.filter().unblock(NodeId(reader));
+    let (copy, new) = reads.await;
+    assert_eq!(copy.unwrap(), b"copy");
+    assert_eq!(new.unwrap(), b"new generation");
+    c.heal();
+    writer.release(fh, None).await;
+    v.release(a, None).await;
+    v.release(b, None).await;
+}
+
+/// Delay real served objects until after the reader has given up.
+struct HeldSource {
+    vfs: std::sync::Arc<nest_data::Vfs>,
+    release: tokio::sync::watch::Receiver<bool>,
+}
+
+impl nest_fabric::ReadSource for HeldSource {
+    fn open_now(&self, _: FileId, _: Generation) -> Option<NestResult<nest_fabric::ServeFile>> {
+        None
+    }
+
+    fn open(
+        &self,
+        file: FileId,
+        generation: Generation,
+    ) -> futures::future::BoxFuture<'static, NestResult<nest_fabric::ServeFile>> {
+        let mut release = self.release.clone();
+        let v = self.vfs.clone();
+        Box::pin(async move {
+            release.wait_for(|&go| go).await.unwrap();
+            nest_fabric::ReadSource::open(&*v, file, generation).await
+        })
+    }
+}
+
+/// Stalled transport reads must give up their FUSE replies before the
+/// data timeout. Their late answers must still be consumed safely.
+async fn stalled_bulk(mut c: TestCluster, rdma: bool) {
+    use std::sync::{Arc, atomic::Ordering};
+    let reader = c.wait_leader().await % 3 + 1;
+    let holder = if rdma {
+        reader % 3 + 1
+    } else {
+        c.add_offgrid(4).await;
+        c.eventually("TCP lanes", Duration::from_secs(8), |c| {
+            c.node(4).data.caught_up()
+                && c.node(reader).vfs.lanes().unwrap().connected(NodeId(4)) > 0
+        })
+        .await;
+        4
+    };
+    let f = file(&c, holder, "bulk", b"remote").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 6).await.unwrap(), b"remote");
+    let (go, release) = tokio::sync::watch::channel(false);
+    let src: Arc<dyn nest_fabric::ReadSource> = Arc::new(HeldSource {
+        vfs: c.node(holder).vfs.clone(),
+        release,
+    });
+    let reads = || {
+        if rdma {
+            v.fabric().unwrap().stats.reads.load(Ordering::Relaxed)
+        } else {
+            v.lanes().unwrap().stats.reads.load(Ordering::Relaxed)
+        }
+    };
+    let before = reads();
+    assert!(before > 0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if rdma {
+        c.node(holder)
+            .fabric()
+            .unwrap()
+            .set_source(Arc::downgrade(&src));
+        v.prepare_remote(fh, 0, 6)
+            .unwrap()
+            .start(Box::new(move |result| {
+                tx.send(result.map(|_| ())).unwrap();
+            }));
+    } else {
+        c.node(holder)
+            .vfs
+            .lanes()
+            .unwrap()
+            .set_source(Arc::downgrade(&src));
+    }
+    c.node(reader).rpc.filter().mute(NodeId(holder));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(
+            v.read(fh, 0, 6).await,
+            Err(NestError::Unavailable(_))
+        ));
+        if rdma {
+            assert!(matches!(rx.await.unwrap(), Err(NestError::Unavailable(_))));
+        }
+    })
+    .await
+    .expect("read waited for bulk timeout");
+    c.heal();
+    go.send(true).unwrap();
+    c.eventually(
+        "detached transport consumed late reply",
+        Duration::from_secs(5),
+        |_| reads() > before,
+    )
+    .await;
+    tokio::time::sleep(c.tuning.lease).await;
+    assert_eq!(v.read(fh, 0, 6).await.unwrap(), b"remote");
+    v.release(fh, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stalled_lane_releases_the_reader() {
+    stalled_bulk(ready(3).await, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn stalled_rdma_releases_both_async_and_callback_readers() {
+    if nest_fabric::discover(&[]).is_empty() {
+        return;
+    }
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.fabric = Some(nest_fabric::FabricConfig {
+        client_slots: 32,
+        server_slots: 16,
+        window: 16,
+        ..Default::default()
+    });
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("serving", Duration::from_secs(8), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    stalled_bulk(c, true).await;
+}
+
+/// Even with no sole-copy reads, a recovered peer rejoins the rotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn replicated_reads_skip_then_restore_a_silent_first_choice() {
+    let c = ready(3).await;
+    let reader = c.wait_leader().await;
+    let a = reader % 3 + 1;
+    let b = a % 3 + 1;
+    let both = file(&c, a, "both", b"replicated").await;
+    c.node(b)
+        .vfs
+        .replicate_into(both, NodeId(b).live_store())
+        .await
+        .unwrap();
+    c.converge().await;
+    let v = &c.node(reader).vfs;
+    let order = v.read_order(both).unwrap();
+    let quiet = order[0];
+    let f = file(&c, quiet.0, "sole", b"only").await;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    let (shared, _) = v.open(both, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"only");
+    c.node(reader).rpc.filter().mute(quiet);
+    assert!(matches!(
+        v.read(fh, 0, 64).await,
+        Err(NestError::Unavailable(_))
+    ));
+    assert_eq!(v.read_order(both).unwrap(), [order[1], quiet]);
+    let lease = c.tuning.lease;
+    let fast = || async {
+        let bytes = tokio::time::timeout(lease / 2, v.read(shared, 0, 64))
+            .await
+            .expect("a probe delayed the healthy holder")
+            .unwrap();
+        assert_eq!(bytes, b"replicated");
+    };
+    fast().await;
+    // One lease for the background ping, another for the backoff.
+    tokio::time::sleep(3 * lease).await;
+    c.heal();
+    fast().await;
+    c.eventually("replica returned to rotation", 2 * lease, |_| {
+        v.read_order(both).unwrap() == order
+    })
+    .await;
+    v.release(fh, None).await;
+    v.release(shared, None).await;
+}
