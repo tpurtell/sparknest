@@ -3,6 +3,13 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-23 — Count preferred LAN moves in `nest net` (ADR-068)
+
+The default move onto the LAN went uncounted, so switching control back
+to the fabric could show more returns than moves onto the LAN. The quorum
+test now waits for both moves before simulating a fabric outage and
+checks the failover and recovery separately.
+
 ## 2026-12-23 — An offline holder no longer ties up the mount (ADR-099)
 
 A three-node test with the sole holder stopped timed out behind two reads

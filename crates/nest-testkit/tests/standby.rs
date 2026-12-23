@@ -45,16 +45,33 @@ async fn quorum_survives_losing_the_fabric() {
         (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
     })
     .await;
-    // The fabric first (ADR-057), the LAN only its fallback.
+    // Let the default preference take effect before switching it off.
+    // Otherwise the first LAN move races startup and only some peers see it.
+    let pairs = peer_pairs();
+    c.eventually(
+        "every pair on the preferred LAN",
+        Duration::from_secs(8),
+        |c| pairs.iter().all(|&(a, b)| on_lan(c, a, b)),
+    )
+    .await;
+    for &(a, b) in &pairs {
+        let p = c.node(a).rpc.path(NodeId(b)).unwrap();
+        assert_eq!((p.failovers, p.returns), (1, 0), "{a}->{b}: {p:?}");
+        assert!(!p.degraded, "{a}->{b}: {p:?}");
+    }
+    // Fabric first (ADR-057). Wait for RPC to apply the setting too.
     set_control_on_lan(&c, 0).await;
-    c.eventually("standbys up", Duration::from_secs(5), |c| {
-        (1..=3u64).all(|a| {
-            (1..=3u64)
-                .filter(|b| *b != a)
-                .all(|b| c.node(a).rpc.path(NodeId(b)).is_some_and(|p| p.standby_up))
+    c.eventually("fabric active, standbys up", Duration::from_secs(5), |c| {
+        pairs.iter().all(|&(a, b)| {
+            let p = c.node(a).rpc.path(NodeId(b)).unwrap();
+            !p.on_standby && !p.degraded && p.standby_up
         })
     })
     .await;
+    for &(a, b) in &pairs {
+        let p = c.node(a).rpc.path(NodeId(b)).unwrap();
+        assert_eq!((p.failovers, p.returns), (1, 1), "{a}->{b}: {p:?}");
+    }
     let before = write_file(&c, 1, "before", b"on the fabric").await;
     let leader = c.wait_leader().await;
     let term = c.node(leader).meta.metrics().current_term;
@@ -101,16 +118,16 @@ async fn quorum_survives_losing_the_fabric() {
     assert_eq!(lr.peers.len(), 2);
     for p in &lr.peers {
         assert!(p.control_on_standby, "{p:?}");
-        assert!(p.standby_up && p.failovers >= 1, "{p:?}");
+        assert!(p.standby_up, "{p:?}");
+        assert_eq!((p.failovers, p.returns), (2, 1), "{p:?}");
         assert!(p.reason.is_some(), "{p:?}");
         assert!(p.raft.as_ref().is_some_and(|r| r.heartbeat.ok > 0), "{p:?}");
     }
-    for a in 1..=3u64 {
-        for b in (1..=3u64).filter(|b| *b != a) {
-            let p = c.node(a).rpc.path(NodeId(b)).unwrap();
-            if p.on_standby {
-                assert_eq!(p.failovers, 1, "{a}->{b}: {p:?}");
-            }
+    for &(a, b) in &pairs {
+        let p = c.node(a).rpc.path(NodeId(b)).unwrap();
+        if p.on_standby {
+            assert!(p.degraded, "{a}->{b}: {p:?}");
+            assert_eq!((p.failovers, p.returns), (2, 1), "{a}->{b}: {p:?}");
         }
     }
     // The leader rode it out: no election was needed (a failover takes
@@ -129,15 +146,17 @@ async fn quorum_survives_losing_the_fabric() {
         "every peer back on the fabric",
         Duration::from_secs(8),
         |c| {
-            (1..=3u64).all(|a| {
-                (1..=3u64).filter(|b| *b != a).all(|b| {
-                    let p = c.node(a).rpc.path(NodeId(b)).unwrap();
-                    !p.on_standby && p.returns == p.failovers
-                })
+            pairs.iter().all(|&(a, b)| {
+                let p = c.node(a).rpc.path(NodeId(b)).unwrap();
+                !p.on_standby && !p.degraded && p.returns == p.failovers
             })
         },
     )
     .await;
+    for b in (1..=3u64).filter(|b| *b != leader) {
+        let p = c.node(leader).rpc.path(NodeId(b)).unwrap();
+        assert_eq!((p.failovers, p.returns), (2, 2), "{leader}->{b}: {p:?}");
+    }
     let f = write_file(&c, 3, "after", b"back on the fabric").await;
     c.converge().await;
     assert_eq!(read_all(&c, 1, f).await, b"back on the fabric");
@@ -227,6 +246,12 @@ async fn set_control_on_lan(c: &TestCluster, v: u64) {
     .await;
 }
 
+fn peer_pairs() -> Vec<(u64, u64)> {
+    (1..=3u64)
+        .flat_map(|a| (1..=3u64).filter(move |b| *b != a).map(move |b| (a, b)))
+        .collect()
+}
+
 fn on_lan(c: &TestCluster, a: u64, b: u64) -> bool {
     c.node(a).rpc.path(NodeId(b)).is_some_and(|p| p.on_standby)
 }
@@ -242,9 +267,7 @@ async fn control_prefers_the_lan_and_falls_back_to_the_fabric() {
         (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
     })
     .await;
-    let pairs: Vec<(u64, u64)> = (1..=3u64)
-        .flat_map(|a| (1..=3u64).filter(move |b| *b != a).map(move |b| (a, b)))
-        .collect();
+    let pairs = peer_pairs();
     // On by default: every pair moves to the LAN.
     c.eventually("every pair on the LAN", Duration::from_secs(8), |c| {
         pairs.iter().all(|(a, b)| on_lan(c, *a, *b))

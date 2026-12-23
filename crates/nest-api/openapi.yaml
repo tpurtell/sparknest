@@ -3781,8 +3781,10 @@ components:
           type: integer
         failovers:
           type: integer
+          description: Control moves to the LAN standby, including when the LAN is preferred.
         returns:
           type: integer
+          description: Control moves back to the fabric, including when the preference changes.
         standby_up:
           type: boolean
         standby_rtt_us:

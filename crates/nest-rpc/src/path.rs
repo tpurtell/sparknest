@@ -94,8 +94,9 @@ pub struct PathState {
     pub on_standby: bool,
     /// When requests last moved (or when the standby was configured).
     pub since: SystemTime,
-    /// Moves to the standby, and back, since this process started.
+    /// Moves to the LAN standby, including when it is preferred (ADR-068).
     pub failovers: u64,
+    /// Moves back to the fabric, including when the preference changes.
     pub returns: u64,
     /// The standby connection is open and answered its last probe.
     pub standby_up: bool,
@@ -179,6 +180,16 @@ impl Peer {
 
     fn answering(&self, fresh: Duration) -> bool {
         self.live().is_some() && self.answered.is_some_and(|t| t.elapsed() < fresh)
+    }
+
+    fn move_to_standby(&mut self, now: Instant, why: &str) {
+        self.on_standby = true;
+        self.since = SystemTime::now();
+        self.failovers += 1;
+        self.reason = Some(why.to_string());
+        self.redialled = Some(now);
+        self.primary_answered = None;
+        self.primary_ok_since = None;
     }
 
     fn return_to_primary(&mut self, peer: NodeId, why: &str) {
@@ -287,14 +298,9 @@ impl Paths {
             return None;
         }
         if !p.on_standby {
-            p.on_standby = true;
-            p.since = SystemTime::now();
-            p.failovers += 1;
-            p.reason = Some(why.to_string());
-            p.answered = Some(Instant::now());
-            p.redialled = Some(Instant::now());
-            p.primary_answered = None;
-            p.primary_ok_since = None;
+            let now = Instant::now();
+            p.move_to_standby(now, why);
+            p.answered = Some(now);
             tracing::warn!(%peer, reason = why, "control path failed over to the standby");
         }
         drop(g);
@@ -446,12 +452,7 @@ fn step(rpc: &Rpc, peer: NodeId) {
             && p.standby_ok_since
                 .is_some_and(|t| t.elapsed() >= cfg.return_after)
         {
-            p.on_standby = true;
-            p.since = SystemTime::now();
-            p.reason = Some(PREFERRED.into());
-            p.redialled = Some(now);
-            p.primary_answered = None;
-            p.primary_ok_since = None;
+            p.move_to_standby(now, PREFERRED);
             tracing::info!(%peer, "control path on the LAN (preferred)");
             return;
         }
