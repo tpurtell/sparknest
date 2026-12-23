@@ -339,7 +339,19 @@ struct Owned {
     fenced: watch::Receiver<bool>,
 }
 
+enum ReadFailure {
+    Fs(NestError),
+    Offline(NodeId),
+}
+
+impl From<NestError> for ReadFailure {
+    fn from(e: NestError) -> Self {
+        Self::Fs(e)
+    }
+}
+
 pub struct Vfs {
+    read_peers: remote::ReadPeers,
     /// Bytes read through sparknest from this host's own disk (tracked
     /// reads; passthrough bypasses us), for live rates.
     local_read_bytes: AtomicU64,
@@ -489,6 +501,7 @@ impl Vfs {
     /// observer of ownership and session effects.
     pub fn new(d: Arc<DataNode>, cfg: VfsConfig) -> Arc<Vfs> {
         let vfs = Arc::new_cyclic(|weak| Vfs {
+            read_peers: Default::default(),
             local_read_bytes: AtomicU64::new(0),
             d: d.clone(),
             cfg,
@@ -634,14 +647,21 @@ impl Vfs {
     /// The handle's route for `a`'s generation, deciding it on first use.
     fn route(&self, h: &Handle, a: &FileAttr) -> Option<Route> {
         let mut r = h.route.lock();
-        match r.as_ref() {
+        let mut route = match r.as_ref() {
             Some((g, route)) if *g == a.generation => route.clone(),
             _ => {
                 let route = self.route_for(a);
                 *r = Some((a.generation, route.clone()));
                 route
             }
-        }
+        }?;
+        drop(r);
+        // Reachability can change within a generation. Filter the copy
+        // for this read, leaving the handle's cached route intact.
+        route
+            .sources
+            .retain(|s| matches!(s, crate::balance::Source::Peer(n) if !self.read_peers.down(*n)));
+        (!route.sources.is_empty()).then_some(route)
     }
 
     /// Move a handle's byte counters into the usage table's pending batch.
@@ -670,16 +690,7 @@ impl Vfs {
             return None;
         }
         let fab = self.fabric()?;
-        let route = self.route(&h, &a)?;
-        let peers: Vec<crate::balance::Source> = route
-            .sources
-            .iter()
-            .copied()
-            .filter(|s| matches!(s, crate::balance::Source::Peer(_)))
-            .collect();
-        if peers.is_empty() {
-            return None;
-        }
+        let peers = self.route(&h, &a)?.sources;
         let len = a.size.saturating_sub(offset).min(size as u64) as usize;
         let ticket = self
             .balancer
@@ -2557,15 +2568,21 @@ impl Vfs {
     // ------------------------------------------------------------ data
 
     /// Read through a handle. A read that finds no copy it may serve (the
-    /// lease lapsed, holders unreachable, the leader changing) retries
+    /// lease lapsed, the leader changing) retries
     /// until the cluster's read recovery wait is spent (ADR-056): a model
-    /// load would rather stall through an election than fail.
+    /// load would rather stall through an election than fail. When our
+    /// lease is good but every holder is offline, free the reply slot
+    /// immediately. FUSE over io_uring has just two per CPU (ADR-099).
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
         let mut deadline = None;
         let mut pause = Duration::from_millis(50);
         loop {
             match self.read_once(fh, offset, size).await {
-                Err(e @ NestError::Unavailable(_)) => {
+                Err(ReadFailure::Offline(peer)) => {
+                    return Err(NestError::Unavailable(format!("node {peer} unreachable")));
+                }
+                Ok(bytes) => return Ok(bytes),
+                Err(ReadFailure::Fs(e @ NestError::Unavailable(_))) => {
                     let d = *deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now()
                             + Duration::from_millis(self.setting(Setting::ReadRecoveryWait))
@@ -2578,7 +2595,7 @@ impl Vfs {
                     tokio::time::sleep(pause.min(d - now)).await;
                     pause = (pause * 2).min(Duration::from_millis(500));
                 }
-                r => return r,
+                Err(ReadFailure::Fs(e)) => return Err(e),
             }
         }
     }
@@ -2610,7 +2627,30 @@ impl Vfs {
             .unwrap_or_else(|| s.default_value())
     }
 
-    async fn read_once(&self, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
+    /// A control read on a silent but still open socket can take the
+    /// full RPC timeout. Check the peer after one lease. Keep waiting for
+    /// slow storage if it answers, without replaying the read.
+    async fn control_read(&self, peer: NodeId, req: &DataReq) -> Option<NestResult<DataResp>> {
+        let lease = self.d.lease();
+        let mut read = std::pin::pin!(self.call(peer, req));
+        let reply = match tokio::time::timeout(lease, &mut read).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                if !self.read_peers.probe(self.rpc(), peer, lease).await {
+                    return None;
+                }
+                read.await
+            }
+        };
+        if matches!(reply, Err(NestError::Unavailable(_)))
+            && !self.read_peers.probe(self.rpc(), peer, lease).await
+        {
+            return None;
+        }
+        Some(reply)
+    }
+
+    async fn read_once(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, ReadFailure> {
         let h = self.handle(fh)?;
         let mut last = NestError::Unavailable("no copy reachable".into());
         for attempt in 0..6 {
@@ -2618,7 +2658,7 @@ impl Vfs {
                 // Our view may be behind the cluster: catch up and retry. A
                 // node cut off from the leader gives up within a lease.
                 if !self.refresh().await {
-                    return Err(last);
+                    return Err(last.into());
                 }
             }
             let a = self.raw_attr(h.file)?;
@@ -2641,7 +2681,7 @@ impl Vfs {
                                 last = NestError::Stale;
                                 continue;
                             }
-                            Err(e) => return Err(io(e)),
+                            Err(e) => return Err(io(e).into()),
                         },
                     }
                 };
@@ -2660,7 +2700,7 @@ impl Vfs {
                     }
                     self.count_read(&h, kind, b.len() as u64);
                 }
-                return r;
+                return r.map_err(Into::into);
             }
             // A stable generation's size is final: a read at or past its
             // end is answered here, with no trip to a holder.
@@ -2673,12 +2713,13 @@ impl Vfs {
                 && let Some(route) = self.route(&h, &a)
                 && let Some(fab) = self.fabric()
             {
-                let peers: Vec<crate::balance::Source> = route
-                    .sources
-                    .iter()
-                    .copied()
-                    .filter(|s| matches!(s, crate::balance::Source::Peer(_)))
-                    .collect();
+                // Let the fallback path probe a cold host before
+                // committing a reply slot to RDMA link setup.
+                let mut peers = route.sources;
+                peers.retain(|s| {
+                    matches!(s, crate::balance::Source::Peer(n)
+                    if fab.link_protocol(*n).is_some() || self.rpc().connected(*n))
+                });
                 if !peers.is_empty() {
                     let ticket = self
                         .balancer
@@ -2714,7 +2755,18 @@ impl Vfs {
                 last = NestError::Unavailable("no live copy of this file is known".into());
                 continue;
             }
+            let mut remaining = sources.len();
+            let first = sources[0];
             for s in sources {
+                if (self.read_peers.down(s)
+                    || (!self.rpc().connected(s)
+                        && !self.fabric().is_some_and(|f| f.link_protocol(s).is_some())
+                        && !self.lanes().is_some_and(|l| l.connected(s) > 0)))
+                    && !self.read_peers.probe(self.rpc(), s, self.d.lease()).await
+                {
+                    remaining -= 1;
+                    continue;
+                }
                 if let Some(bulk) = self.bulk_to(s) {
                     let r = bulk_exact(&bulk, s, h.file, a.generation, offset, size).await;
                     match r {
@@ -2737,8 +2789,8 @@ impl Vfs {
                         }
                     }
                 }
-                match self
-                    .call(
+                let Some(reply) = self
+                    .control_read(
                         s,
                         &DataReq::Read {
                             file: h.file,
@@ -2748,7 +2800,11 @@ impl Vfs {
                         },
                     )
                     .await
-                {
+                else {
+                    remaining -= 1;
+                    continue;
+                };
+                match reply {
                     Ok(DataResp::Data(b)) => {
                         self.count_read(&h, crate::usage::Source::Remote, b.len() as u64);
                         return Ok(b);
@@ -2761,6 +2817,9 @@ impl Vfs {
                     Err(e) => last = e,
                 }
             }
+            if remaining == 0 {
+                last = NestError::Unavailable(format!("node {first} unreachable"));
+            }
             // Every live holder failed: a local archive copy still serves.
             if !matches!(last, NestError::Stale)
                 && let Some(src) = self.local_source(&a)
@@ -2772,10 +2831,13 @@ impl Vfs {
                 if let Ok(b) = &r {
                     self.count_read(&h, crate::usage::Source::Archive, b.len() as u64);
                 }
-                return r;
+                return r.map_err(Into::into);
+            }
+            if remaining == 0 && self.d.lease_valid() {
+                return Err(ReadFailure::Offline(first));
             }
         }
-        Err(last)
+        Err(last.into())
     }
 
     /// One uncached fabric read of exactly `[offset, offset+size)`.

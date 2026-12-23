@@ -9,9 +9,11 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use nest_rpc::{Handler, RpcError, service};
 use nest_types::{Epoch, FileId, Generation, NestError, NodeId, Timestamp};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::Weak;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 /// A writer handle anywhere in the cluster.
 pub type Writer = (NodeId, u64);
@@ -127,5 +129,70 @@ pub(crate) async fn call(
     match nest_rpc::decode::<DataResp>(&resp).map_err(|e| NestError::Io(e.to_string()))? {
         DataResp::Err(e) => Err(e),
         ok => Ok(ok),
+    }
+}
+
+/// Reachability for mount reads only. Keep failed hosts out of the cached
+/// fabric route too, without changing the route or any replica state.
+#[derive(Default)]
+pub(crate) struct ReadPeers {
+    peers: Mutex<HashMap<NodeId, ReadPeer>>,
+}
+
+#[derive(Default)]
+struct ReadPeer {
+    retry: Option<Instant>,
+    probe: Arc<tokio::sync::Mutex<Option<bool>>>,
+}
+
+impl ReadPeers {
+    pub(crate) fn down(&self, peer: NodeId) -> bool {
+        self.peers
+            .lock()
+            .get(&peer)
+            .is_some_and(|p| p.retry.is_some())
+    }
+
+    /// Verify a cold connection or a failed read. A slow disk or a peer
+    /// refusing a generation can still answer Ping. Cold readers share the
+    /// dial, but once down, only one reader per lease may wait on a probe.
+    pub(crate) async fn probe(&self, rpc: &nest_rpc::Rpc, peer: NodeId, lease: Duration) -> bool {
+        let (gate, retry) = {
+            let mut peers = self.peers.lock();
+            let p = peers.entry(peer).or_default();
+            (p.probe.clone(), p.retry)
+        };
+        let mut result = match retry {
+            Some(at) if Instant::now() < at => return false,
+            Some(_) => match gate.try_lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            },
+            None => gate.lock().await,
+        };
+        if let Some(ok) = *result {
+            return ok;
+        }
+        let ok = matches!(
+            call(rpc, peer, &DataReq::Ping, lease).await,
+            Ok(DataResp::Done)
+        );
+        *result = Some(ok);
+        let mut peers = self.peers.lock();
+        if ok {
+            peers.remove(&peer);
+        } else {
+            // One immediate recheck on the next read (a path switch or
+            // short partition may already have healed), then back off.
+            let now = Instant::now();
+            peers.insert(
+                peer,
+                ReadPeer {
+                    retry: Some(if retry.is_none() { now } else { now + lease }),
+                    ..Default::default()
+                },
+            );
+        }
+        ok
     }
 }

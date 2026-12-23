@@ -3,6 +3,14 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-23 — An offline holder no longer ties up the mount (ADR-099)
+
+A three-node test with the sole holder stopped timed out behind two reads
+before the fix. Now 32 reads fail within the test's two-second budget
+alongside listings, stat and healthy reads, including through a temporary
+FUSE mount. A second test keeps a connection open but silent and checks
+that other handles skip the slow probe. Both read again after recovery.
+
 ## 2026-12-19 — A pin on deleted files failed every plan (ADR-098)
 
 Placing Ling-3.2-flash from the UI failed with "/hf-home/hub/blobs/0c/…

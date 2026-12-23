@@ -3616,3 +3616,25 @@ management socket: `rm` dry run removes no rule, removing a file and then
 its folder remove the rules on each (the folder's rule survives the
 first), and a file deleted another way leaves its rule listed `gone`.
 `hf rm` and `hf prune` call the same sweep around the `hf` program.
+
+## ADR-099 — Bound the cost of reading from an offline holder (2026-12-23)
+
+**Context.** A mount stopped answering listings while readers waited on
+shards held only by a powered-off node. An async read holds one of just two
+FUSE io_uring entries on the issuing CPU until reply. Six rounds of holder
+selection and refresh could each spend a full RPC timeout before the
+ADR-056 recovery wait even started. Two such reads can stall unrelated
+requests on that queue even with idle executor threads.
+
+**Decision.** Mount reads share a DATA ping per peer on cold connections
+and after unavailability. A control read still waiting after one lease
+also checks the peer, keeping the original read if the peer answers.
+A ping gets one lease. After failure just one reader may recheck immediately
+(to catch a short partition or path switch), then one per lease after
+each failed recheck. Other reads skip that host, including on cached
+fabric routes. The next successful probe restores it. Probes run on demand.
+
+If all known holders are unreachable, no local archive can serve and this
+reader has a valid lease, reply with EIO without retrying the whole route.
+Keep ADR-056 for lease loss and reachable peers unable to serve. Replica
+state, generation checks, writes and copy retries are unchanged.

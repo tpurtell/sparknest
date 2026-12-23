@@ -172,3 +172,131 @@ async fn a_copy_waits_out_a_source_that_cannot_serve() {
     let (_, copies) = v3.copies(f).unwrap();
     assert!(copies.iter().any(|c| c.store == "n3"), "{copies:?}");
 }
+
+/// One CPU's FUSE ring has two slots, held until reply. Queue a listing
+/// behind reads of the only copy on a stopped host, on that same budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_holder_does_not_starve_the_mount() {
+    let mut c = ready(3).await;
+    let reader = c.wait_leader().await;
+    let offline = reader % 3 + 1;
+    let healthy = offline % 3 + 1;
+    let shard = file(&c, offline, "shard", b"remote").await;
+    let other = file(&c, healthy, "other", b"healthy").await;
+    let shared = file(&c, offline, "shared", b"two copies").await;
+    c.node(healthy)
+        .vfs
+        .replicate_into(shared, NodeId(healthy).live_store())
+        .await
+        .unwrap();
+    c.converge().await;
+
+    let v = c.node(reader).vfs.clone();
+    let (fh, _) = v.open(shard, 0).await.unwrap();
+    let (good, _) = v.open(other, 0).await.unwrap();
+    let (both, _) = v.open(shared, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.stop(offline).await;
+
+    let slots = tokio::sync::Semaphore::new(2);
+    let blocked = futures::future::join_all((0..32).map(|_| async {
+        let _slot = slots.acquire().await.unwrap();
+        assert!(matches!(
+            v.read(fh, 0, 64).await,
+            Err(NestError::Unavailable(_))
+        ));
+    }));
+    let unrelated = async {
+        let _slot = slots.acquire().await.unwrap();
+        let list = v.readdir_plus(FileId::ROOT, 0, 32).unwrap();
+        assert!(list.iter().any(|e| e.attr.id == shard));
+        assert_eq!(v.lookup(FileId::ROOT, b"other").await.unwrap().id, other);
+        assert_eq!(v.getattr(shard).await.unwrap().size, 6);
+        assert_eq!(v.read(good, 0, 64).await.unwrap(), b"healthy");
+        assert_eq!(v.read(both, 0, 64).await.unwrap(), b"two copies");
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; blocked, unrelated);
+    })
+    .await
+    .expect("offline reads held the reply slots");
+    assert_eq!(v.read(fh, 6, 64).await.unwrap(), b"");
+
+    // Also exercise the actual kernel path where the test host has FUSE.
+    if let Some(dir) = c.mount(reader) {
+        let joined = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                std::thread::scope(|scope| {
+                    for _ in 0..32 {
+                        scope.spawn(|| {
+                            let error = std::fs::read(dir.join("shard")).unwrap_err();
+                            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+                        });
+                    }
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+                    assert_eq!(std::fs::metadata(dir.join("shard")).unwrap().len(), 6);
+                    assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"healthy");
+                });
+            }),
+        )
+        .await;
+        c.node(reader).unmount();
+        joined.expect("FUSE mount stalled").unwrap();
+    }
+
+    c.restart(offline).await;
+    c.eventually("holder serving", Duration::from_secs(8), |c| {
+        c.node(offline).data.caught_up()
+    })
+    .await;
+    tokio::time::sleep(c.tuning.lease).await;
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    for handle in [fh, good, both] {
+        v.release(handle, None).await;
+    }
+}
+
+/// A black hole looks connected. Once detected, exactly one read may
+/// wait on the recheck. Other handles must not queue behind that probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_holder_gets_only_one_slow_recheck() {
+    let c = ready(3).await;
+    let healthy = c.wait_leader().await;
+    let reader = healthy % 3 + 1;
+    let quiet = reader % 3 + 1;
+    let f = file(&c, quiet, "shard", b"remote").await;
+    let other = file(&c, healthy, "other", b"healthy").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    let (second, _) = v.open(f, 0).await.unwrap();
+    let (good, _) = v.open(other, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.node(reader).rpc.filter().mute(NodeId(quiet));
+    let lease = c.tuning.lease;
+    let first = tokio::time::timeout(3 * lease, v.read(fh, 0, 64))
+        .await
+        .unwrap();
+    assert!(matches!(first, Err(NestError::Unavailable(_))));
+    let mut probe = std::pin::pin!(v.read(fh, 0, 64));
+    assert!(futures::poll!(&mut probe).is_pending());
+    tokio::time::timeout(lease / 2, async {
+        let reads = futures::future::join_all((0..32).map(|_| v.read(second, 0, 64)));
+        let (results, bytes) = tokio::join!(reads, v.read(good, 0, 64));
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(NestError::Unavailable(_))))
+        );
+        assert_eq!(bytes.unwrap(), b"healthy");
+    })
+    .await
+    .expect("other reads queued behind the probe");
+    assert!(matches!(probe.await, Err(NestError::Unavailable(_))));
+    c.heal();
+    tokio::time::sleep(lease).await;
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    for handle in [fh, second, good] {
+        v.release(handle, None).await;
+    }
+}
