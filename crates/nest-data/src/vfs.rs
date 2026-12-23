@@ -648,13 +648,11 @@ impl Vfs {
     }
 
     /// Recheck skipped hosts even when another copy keeps serving.
-    fn skip_peer(&self, peer: NodeId) -> bool {
-        let down = self.read_peers.down(self.rpc(), peer);
-        if down && let Some(rt) = &self.rt {
+    fn recover_peer(&self, peer: NodeId) {
+        if let Some(rt) = &self.rt {
             self.read_peers
                 .recover(rt, self.rpc(), peer, self.d.lease());
         }
-        down
     }
 
     /// The handle's route for `a`'s generation, deciding it on first use.
@@ -671,13 +669,23 @@ impl Vfs {
         drop(r);
         // Reachability can change within a generation. Filter the copy
         // for this read, leaving the handle's cached route intact.
-        let multiple = route.sources.len() > 1;
+        let mut skipped = Vec::new();
         route.sources.retain(|s| match *s {
-            crate::balance::Source::Peer(n) if multiple => !self.skip_peer(n),
-            crate::balance::Source::Peer(n) => !self.read_peers.down(self.rpc(), n),
+            crate::balance::Source::Peer(n) if self.read_peers.down(self.rpc(), n) => {
+                skipped.push(n);
+                false
+            }
+            crate::balance::Source::Peer(_) => true,
             crate::balance::Source::Local => false,
         });
-        (!route.sources.is_empty()).then_some(route)
+        // With no alternative, leave the probe to the foreground read.
+        if route.sources.is_empty() {
+            return None;
+        }
+        for peer in skipped {
+            self.recover_peer(peer);
+        }
+        Some(route)
     }
 
     /// Move a handle's byte counters into the usage table's pending batch.
@@ -1088,7 +1096,8 @@ impl Vfs {
         let Some(owner) = a.owner else {
             return;
         };
-        if self.skip_peer(owner) {
+        if self.read_peers.down(self.rpc(), owner) {
+            self.recover_peer(owner);
             return;
         }
         let r = remote::call(
@@ -2598,7 +2607,7 @@ impl Vfs {
         let mut deadline = None;
         let mut pause = Duration::from_millis(50);
         loop {
-            match self.read_once(fh, offset, size).await {
+            match self.read_once(fh, offset, size, deadline.is_some()).await {
                 Err(ReadFailure::Offline(peer)) => {
                     return Err(NestError::Unavailable(format!("node {peer} unreachable")));
                 }
@@ -2691,13 +2700,21 @@ impl Vfs {
         .await
     }
 
-    async fn read_once(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, ReadFailure> {
+    async fn read_once(
+        &self,
+        fh: u64,
+        offset: u64,
+        size: u32,
+        recovering: bool,
+    ) -> Result<Vec<u8>, ReadFailure> {
         let h = self.handle(fh)?;
         let mut last = NestError::Unavailable("no copy reachable".into());
         for attempt in 0..6 {
-            if attempt > 0 {
-                // Our view may be behind the cluster: catch up and retry. A
-                // node cut off from the leader gives up within a lease.
+            let refreshed = attempt > 0 || recovering;
+            let reconfirm = recovering || (refreshed && !self.d.lease_valid());
+            if refreshed {
+                // On ADR-056 retries re-establish quorum first. Repeated
+                // probes while isolated would extend every peer's backoff.
                 if !self.refresh().await {
                     return Err(last.into());
                 }
@@ -2748,18 +2765,19 @@ impl Vfs {
             if a.gen_state == GenState::Stable && offset >= a.size {
                 return Ok(Vec::new());
             }
+            let mut probed_offline = None;
             // No local copy: each read exactly as asked (the kernel reads
             // ahead, ADR-065), from whichever copy is least busy.
             if a.gen_state == GenState::Stable
                 && let Some(route) = self.route(&h, &a)
                 && let Some(fab) = self.fabric()
             {
-                // Let the fallback path probe a cold host before
-                // committing a reply slot to RDMA link setup.
+                // Cold and recovered peers must be able to pair again
+                // even if another holder already has a working link.
                 let mut peers = route.sources;
                 peers.retain(|s| {
                     matches!(s, crate::balance::Source::Peer(n)
-                    if fab.link_protocol(*n).is_some())
+                    if !fab.link_failed(*n))
                 });
                 if !peers.is_empty() {
                     let ticket = self
@@ -2768,9 +2786,21 @@ impl Vfs {
                     let crate::balance::Source::Peer(node) = ticket.source() else {
                         unreachable!("peers only")
                     };
-                    let _t = self.track(h.file);
-                    let read = Self::fabric_exact(fab, node, h.file, a.generation, offset, size);
-                    match self.checked_read(node, read).await {
+                    let result = if fab.link_protocol(node).is_none()
+                        && !self.rpc().connected(node)
+                        && !self
+                            .read_peers
+                            .probe(self.rpc(), node, self.d.lease())
+                            .await
+                    {
+                        None
+                    } else {
+                        let _t = self.track(h.file);
+                        let read =
+                            Self::fabric_exact(fab, node, h.file, a.generation, offset, size);
+                        self.checked_read(node, read).await
+                    };
+                    match result {
                         Some(Ok(b)) => {
                             ticket.finish(b.len() as u64);
                             self.count_read(&h, crate::usage::Source::Remote, b.len() as u64);
@@ -2781,7 +2811,10 @@ impl Vfs {
                             ticket.fail();
                             last = e;
                         }
-                        None => ticket.fail(),
+                        None => {
+                            probed_offline = Some(node);
+                            ticket.fail();
+                        }
                     }
                 }
             }
@@ -2797,17 +2830,35 @@ impl Vfs {
             }
             let mut sources = sources;
             if sources.len() > 1 {
-                // Keep rotation and tier order within each group. Snapshot
-                // once: the background ping can finish during the sort.
-                sources.sort_by_cached_key(|&peer| self.skip_peer(peer));
+                // Keep rotation and tier order within each group. Start
+                // background probes only if another holder can serve.
+                let mut skipped = Vec::new();
+                sources.sort_by_cached_key(|&peer| {
+                    let down = self.read_peers.down(self.rpc(), peer);
+                    if down {
+                        skipped.push(peer);
+                    }
+                    down
+                });
+                if skipped.len() < sources.len() {
+                    for peer in skipped {
+                        if Some(peer) != probed_offline {
+                            self.recover_peer(peer);
+                        }
+                    }
+                }
             }
             let mut remaining = sources.len();
             let first = sources[0];
             for s in sources {
                 // A refresh must not spend the next read's single retry.
-                if attempt > 0
-                    && self.read_peers.down(self.rpc(), s)
-                    && !self.read_peers.confirm(self.rpc(), s, self.d.lease()).await
+                if probed_offline == Some(s)
+                    || (refreshed
+                        && self.read_peers.down(self.rpc(), s)
+                        && !self
+                            .read_peers
+                            .confirm(self.rpc(), s, self.d.lease(), reconfirm)
+                            .await)
                 {
                     remaining -= 1;
                     continue;
@@ -2894,7 +2945,7 @@ impl Vfs {
             // A valid lease can predate a partition or a new replica.
             // Only a second pass, after refresh() got a quorum read index
             // and applied it, can rule out a different generation/holder.
-            if remaining == 0 && attempt > 0 {
+            if remaining == 0 && refreshed {
                 return Err(ReadFailure::Offline(first));
             }
         }
@@ -4100,7 +4151,9 @@ async fn sweep_serve_files(vfs: std::sync::Weak<Vfs>) {
         // Probe only stalled callbacks, on the same lease budget.
         if let Some(fab) = v.fabric() {
             let lease = v.d.lease();
-            let before = Instant::now() - lease;
+            let Some(before) = Instant::now().checked_sub(lease) else {
+                continue;
+            };
             for peer in fab.slow_read_peers(before) {
                 let (v, fab) = (v.clone(), fab.clone());
                 tokio::spawn(async move {

@@ -9,8 +9,9 @@ A three-node test with the sole holder stopped timed out behind two reads
 before the fix. Now 32 reads fail within the test's two-second budget
 alongside listings, stat and healthy reads, including through a temporary
 FUSE mount. Recovery tests cover a partition before lease expiry, a missed
-replica and truncate, a silent first choice rejoining the rotation, and
-late answers over TCP and both RDMA read paths.
+replica and truncate, a long blackout, all replicas returning together,
+a dropped RDMA link rejoining the rotation, and late answers over TCP
+and both RDMA read paths.
 
 ## 2026-12-19 — A pin on deleted files failed every plan (ADR-098)
 

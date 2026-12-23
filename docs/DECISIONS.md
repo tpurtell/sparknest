@@ -3638,11 +3638,14 @@ Prefer answering holders, preserving replica order within each group.
 Recheck a failed host once immediately to catch a short partition or
 path switch, then back off for one, two and at most four leases. Only
 one reader may probe it. When a healthy copy can serve, the probe runs
-in the background so a recovered host can rejoin the rotation. Skip
-live stat overlays for unreachable owners.
+in the background so a recovered host can rejoin the rotation, even
+if it needs a new RDMA link. With every holder down the foreground
+reader keeps the probe. Skip live stat overlays for unreachable owners.
 
 If every holder is unreachable and no local archive can serve, refresh
 through a quorum read index and route again before replying with EIO.
 A lease can predate a partition, a new replica or a new generation.
 Keep ADR-056 when the refresh fails or a reachable peer cannot serve.
-Replica state, generation checks, writes and copy retries are unchanged.
+During recovery restore quorum before probing. Readers then share a
+fresh probe, ignoring backoff accumulated while isolated. Replica state,
+generation checks, writes and copy retries are unchanged.

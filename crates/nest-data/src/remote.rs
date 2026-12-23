@@ -162,23 +162,36 @@ impl ReadPeers {
         p.retry.is_some()
     }
 
-    /// After a quorum barrier even a cold dial may work again. This
-    /// confirmation belongs to the original read, not a second failure.
-    pub(crate) async fn confirm(&self, rpc: &nest_rpc::Rpc, peer: NodeId, lease: Duration) -> bool {
+    /// A quorum outage can make every holder look down. When metadata
+    /// recovers, share one fresh check even if the old socket stayed
+    /// open or its retry timer has not expired. Ordinary reads must not
+    /// queue for an offline peer.
+    pub(crate) async fn confirm(
+        &self,
+        rpc: &nest_rpc::Rpc,
+        peer: NodeId,
+        lease: Duration,
+        recovering: bool,
+    ) -> bool {
         let gate = {
             let peers = self.peers.lock();
             let Some(p) = peers.get(&peer) else {
                 return true;
             };
-            if !p.disconnected || p.retry.is_some_and(|at| at > Instant::now()) {
+            if !recovering && (!p.disconnected || p.retry.is_some_and(|at| at > Instant::now())) {
                 return false;
             }
-            let Ok(g) = p.probe.clone().try_lock_owned() else {
+            p.probe.clone()
+        };
+        let guard = if recovering {
+            gate.lock_owned().await
+        } else {
+            let Ok(g) = gate.try_lock_owned() else {
                 return false;
             };
             g
         };
-        self.check(rpc, peer, lease, gate, false).await
+        self.check(rpc, peer, lease, guard, false).await
     }
 
     /// A healthy replica may keep answering every read. Give a skipped

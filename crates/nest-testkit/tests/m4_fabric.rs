@@ -615,3 +615,60 @@ async fn remote_reads_run_no_metadata_queries() {
     check(offsets[3], &b);
     v2.release(rfh, None).await;
 }
+
+/// One RDMA link stays warm. Losing the link selected for this region
+/// must not exclude its peer from the asynchronous route forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn replicated_scattered_reads_reconnect_a_cold_link() {
+    let Some(c) = fabric_cluster(3).await else {
+        return;
+    };
+    let writer = &c.node(1).vfs;
+    let (a, fh, _) = writer
+        .create(FileId::ROOT, b"table", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    writer.write(fh, 0, b"table".to_vec()).await.unwrap();
+    writer.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(5), |c| {
+        c.attr(2, a.id)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    c.node(2)
+        .vfs
+        .replicate_into(a.id, NodeId(2).live_store())
+        .await
+        .unwrap();
+    c.converge().await;
+    let v = &c.node(3).vfs;
+    let (fh, _) = v.open(a.id, 0).await.unwrap();
+    let fab = v.fabric().unwrap();
+    let generation = c.attr(3, a.id).unwrap().generation;
+    let warm = async |n| {
+        assert_eq!(
+            fab.read(n, a.id, generation, 0, 5)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"table"
+        );
+    };
+    warm(NodeId(1)).await;
+    warm(NodeId(2)).await;
+    assert!(v.prepare_remote(fh, 0, 5).is_some());
+    fab.drop_link(NodeId(1));
+    let selected = if v.prepare_remote(fh, 0, 5).is_none() {
+        NodeId(1)
+    } else {
+        warm(NodeId(1)).await;
+        fab.drop_link(NodeId(2));
+        NodeId(2)
+    };
+    assert!(fab.link_protocol(selected).is_none());
+    assert!(v.prepare_remote(fh, 0, 5).is_none());
+    assert_eq!(v.read(fh, 0, 5).await.unwrap(), b"table");
+    assert!(fab.link_protocol(selected).is_some());
+    assert!(v.prepare_remote(fh, 0, 5).is_some());
+    v.release(fh, None).await;
+}

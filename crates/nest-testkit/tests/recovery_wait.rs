@@ -550,3 +550,90 @@ async fn replicated_reads_skip_then_restore_a_silent_first_choice() {
     v.release(fh, None).await;
     v.release(shared, None).await;
 }
+
+/// A learner retains its TCP sockets while the switch stops delivering
+/// frames. Concurrent reads outlive the lease, lose quorum, then recover
+/// while the previous peer probe is still in backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_remote_reads_recover_after_a_long_blackout() {
+    let mut c = ready(3).await;
+    c.add_offgrid(4).await;
+    c.eventually("learner ready", Duration::from_secs(8), |c| {
+        c.node(4).data.caught_up()
+    })
+    .await;
+    let v = &c.node(4).vfs;
+    v.swap_transports(None, None);
+    let f = file(&c, 2, "remote", b"back").await;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"back");
+    for host in 1..=3 {
+        c.node(4).rpc.filter().mute(NodeId(host));
+    }
+    let reads = futures::future::join_all((0..8).map(|_| v.read(fh, 0, 64)));
+    let heal = async {
+        tokio::time::sleep(7 * c.tuning.lease / 2).await;
+        assert!(!c.node(4).data.lease_valid());
+        c.heal();
+    };
+    let (results, ()) = tokio::join!(reads, heal);
+    for r in results {
+        assert_eq!(r.unwrap(), b"back");
+    }
+    v.release(fh, None).await;
+}
+
+/// There is no healthy alternative to serve during a background probe.
+/// Let the foreground read own the first check when both peers return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn all_replicas_down_then_the_first_read_after_healing() {
+    let c = ready(4).await;
+    let reader = c.wait_leader().await % 4 + 1;
+    let a = reader % 4 + 1;
+    let b = a % 4 + 1;
+    let both = file(&c, a, "both", b"replicated").await;
+    c.node(b)
+        .vfs
+        .replicate_into(both, NodeId(b).live_store())
+        .await
+        .unwrap();
+    let fa = file(&c, a, "a", b"a").await;
+    let fb = file(&c, b, "b", b"b").await;
+    let v = &c.node(reader).vfs;
+    let (ha, _) = v.open(fa, 0).await.unwrap();
+    let (hb, _) = v.open(fb, 0).await.unwrap();
+    let (shared, _) = v.open(both, 0).await.unwrap();
+    for (holder, fh) in [(a, ha), (b, hb)] {
+        v.read(fh, 0, 1).await.unwrap();
+        c.node(reader).rpc.filter().mute(NodeId(holder));
+    }
+    let (ra, rb) = tokio::join!(v.read(ha, 0, 1), v.read(hb, 0, 1));
+    for r in [ra, rb] {
+        assert!(matches!(r, Err(NestError::Unavailable(_))));
+    }
+    // Make DATA replies slower than a quorum barrier. A reader which
+    // skips both probes while they are in flight will return EIO.
+    for node in [a, b] {
+        use std::sync::{Arc, OnceLock};
+        let prior = Arc::new(OnceLock::<Arc<dyn nest_rpc::Handler>>::new());
+        let inner = prior.clone();
+        let wrapped = Arc::new(move |peer, body| {
+            let next = inner.get().unwrap().clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                next.call(peer, body).await
+            }) as futures::future::BoxFuture<'static, Result<bytes::Bytes, String>>
+        });
+        let original = c
+            .node(node)
+            .rpc
+            .register(nest_rpc::service::DATA, wrapped)
+            .unwrap();
+        assert!(prior.set(original).is_ok());
+    }
+    c.heal();
+    assert_eq!(v.read(shared, 0, 64).await.unwrap(), b"replicated");
+    for handle in [ha, hb, shared] {
+        v.release(handle, None).await;
+    }
+}
