@@ -1,8 +1,9 @@
 use nest_types::NodeId;
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Reachability control used by tests to simulate partitions. A blocked
 /// peer is unreachable in both directions from this node's point of view:
@@ -22,6 +23,8 @@ pub struct Filter {
     cut: Arc<RwLock<HashSet<NodeId>>>,
     muted: Arc<RwLock<HashSet<NodeId>>>,
     lan_muted: Arc<RwLock<HashSet<NodeId>>>,
+    slow: Arc<RwLock<HashMap<(NodeId, u8), Duration>>>,
+    accept_delay: Arc<RwLock<Option<Duration>>>,
 }
 
 impl Filter {
@@ -31,13 +34,30 @@ impl Filter {
     pub fn unblock(&self, peer: NodeId) {
         self.blocked.write().remove(&peer);
     }
-    /// Clear every block, cut and mute.
+    /// Clear every block, cut, mute and slowness.
     pub fn unblock_all(&self) {
         self.blocked.write().clear();
         self.refused.write().clear();
         self.cut.write().clear();
         self.muted.write().clear();
         self.lan_muted.write().clear();
+        self.slow.write().clear();
+        *self.accept_delay.write() = None;
+    }
+    /// Take `by` longer to answer each request of `peer` to `service`: a
+    /// busy host.
+    pub fn slow(&self, peer: NodeId, service: u8, by: Duration) {
+        self.slow.write().insert((peer, service), by);
+    }
+    pub fn slowness(&self, peer: NodeId, service: u8) -> Option<Duration> {
+        self.slow.read().get(&(peer, service)).copied()
+    }
+    /// Take `by` longer to begin the handshake on each connection accepted.
+    pub fn delay_accept(&self, by: Option<Duration>) {
+        *self.accept_delay.write() = by;
+    }
+    pub fn accept_delay(&self) -> Option<Duration> {
+        *self.accept_delay.read()
     }
     pub fn is_blocked(&self, peer: NodeId) -> bool {
         self.blocked.read().contains(&peer)

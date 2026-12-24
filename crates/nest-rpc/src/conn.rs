@@ -209,8 +209,8 @@ impl Conn {
             ),
         )
         .await
-        .map_err(|_| unreachable("handshake timeout".into()))?
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|_| unreachable(format!("{} timeout", crate::HANDSHAKE)))?
+        .map_err(|e| unreachable(format!("{}: {e}", crate::HANDSHAKE)))?;
         if who != peer {
             return Err(unreachable(format!(
                 "{addr} is node {who}, expected {peer}"
@@ -414,7 +414,7 @@ impl Conn {
                 .is_err()
         {
             self.pending.lock().remove(&id);
-            return Err(RpcError::Unreachable(self.peer, "connection closed".into()));
+            return Err(RpcError::Unreachable(self.peer, crate::CLOSED.into()));
         }
         rx.await
             .unwrap_or_else(|_| Err(RpcError::Lost(self.peer, "connection dropped".into())))
@@ -429,6 +429,9 @@ fn answer(inner: &Arc<Inner>, peer: NodeId, tx: &mpsc::Sender<Frame>, f: Frame) 
     let handler = inner.handlers.read().get(&f.service).cloned();
     let (tx, inner) = (tx.clone(), inner.clone());
     tokio::spawn(async move {
+        if let Some(by) = inner.filter.slowness(peer, f.service) {
+            tokio::time::sleep(by).await;
+        }
         let (kind, service, body) = match handler {
             None => (KIND_ERR, f.service, Bytes::new()),
             Some(h) => match h.call(peer, f.body).await {
@@ -720,9 +723,9 @@ impl Rpc {
         {
             return Ok(c.clone());
         }
-        let addr = self.peer_addr(peer).ok_or_else(|| {
-            RpcError::Unreachable(peer, "no address, and it has not connected here".into())
-        })?;
+        let addr = self
+            .peer_addr(peer)
+            .ok_or_else(|| RpcError::Unreachable(peer, crate::NOT_DIALLED_IN.into()))?;
         let c = Conn::open(&self.inner, peer, addr, false).await?;
         *slot = Some(c.clone());
         Ok(c)
@@ -775,6 +778,9 @@ async fn serve(inner: Arc<Inner>, mut s: TcpStream) {
     s.set_nodelay(true).ok();
     crate::sockopt::set_rto_min(&s, crate::sockopt::RTO_MIN);
     crate::sockopt::tune(&s, crate::sockopt::Traffic::Control);
+    if let Some(by) = inner.filter.accept_delay() {
+        tokio::time::sleep(by).await;
+    }
     let hs = tokio::time::timeout(
         inner.cfg.connect_timeout,
         auth::server(

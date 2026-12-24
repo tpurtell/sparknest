@@ -3,6 +3,17 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-25 — Push loads plan around hosts that are off (ADR-101)
+
+With rhea off, a push could still choose it for every file it had a copy of,
+also with a healthy copy elsewhere, and then failed as a whole (CuteAFD
+#583). The hub now asks the holders at Start and takes the nearest copies
+that answer, off-grid ones included; a slow answer counts (up to 10 s, 20 s
+more for the only holder). The stall clock runs only while a load streams,
+and the engine hears from the hub while it plans. A source lost during the
+load still ends it, by name. Eight new tests. Not yet run between real
+hosts. Only the hub needs it.
+
 ## 2026-12-25 — A push slot that arrives twice counts once (ADR-100)
 
 A slot that arrived twice (its RDMA acknowledgement was lost, so the source

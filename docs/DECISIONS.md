@@ -3692,3 +3692,54 @@ device; compares every byte; fails on 0.10.0) and
 `an_old_copy_never_writes_over_the_slots_next_fill` (the test plays the
 source and repeats old slots with other bytes while the slot is granted
 again and while the engine reads it).
+
+## ADR-101 — A push load reads only from hosts that answer (2026-12-25; amends ADR-063 and ADR-066)
+
+**Context.** A replica stays recorded while its host is off. The hub planned
+a load from the record alone: the nearest kind of holder, balanced by disk
+rate. With rhea off (2026-12-24) it chose rhea for files that healthy hosts
+held too, and one unreachable source failed the whole group; a file only
+rhea and an off-grid host held was never tried at the off-grid host (CuteAFD
+#583).
+
+**Decision.**
+- **Plan with hosts that answer.** At `Start` the hub pings every host
+  holding a copy of any file, all at once. Sources are the nearest copies
+  among those that answered, so an archive or an off-grid host serves when
+  every fabric holder is off.
+- **Slow is not off.** A host counts as off only if two pings, half a second
+  apart, find nothing at its address (no route, refused, no answer to the
+  connect), or none is answered within 10 s. Any other failure, such as a
+  handshake that took too long or an off-grid host that has not dialled in,
+  is asked again until then. The holders of a file none of which answered
+  are asked again in the same way, for 20 s. Only then is the load refused,
+  naming the file and its holders. The price: with a holder switched off,
+  each load starts about 5 s later, and 10 s with an off-grid one, which has
+  no address to find empty.
+- **Limits of their own.** Planning may take 60 s, then the ranks 60 s to
+  join. The stall clock (30 s) starts when the sources are told to stream;
+  it used to run from Create, so a late Start or slow planning could count
+  as a stall. Until Planned the hub sends its engine a Progress every 5 s:
+  clients skip it, but it renews their wait (CuteAFD gives up on 30 s of
+  silence).
+- **A source lost during the load ends it**, as before; the reason now names
+  the source. The engine starts again, and the new plan leaves that host
+  out.
+
+**Known limit.** A host that is not an archive store's gateway plans with
+the store's first gateway only. If that one is off and another is up, a file
+only the archive holds is refused. No store has two gateways today.
+
+**Compatibility.** No message changes. Only the hub needs the new version.
+
+**Alternatives.** Replacing a lost source during the load from another copy:
+built and set aside, as a replay that suppresses slots already landed has to
+prove every byte range, and hosts rarely die in mid-load. Taking the last
+seen state of a host from the metadata: it lags, and a wrong "off" would
+refuse a load that works.
+
+**Tests.** `crates/nest-testkit/tests/push_sources.rs`: a holder that is off
+beside a live one, only an off-grid copy left, no copy left, a holder that
+takes 4 s to answer (used before a farther copy), 12 s (the only one: used)
+or cannot finish a handshake while loaded, a late Start with a holder that
+answers the second time only, and a source lost during the load.

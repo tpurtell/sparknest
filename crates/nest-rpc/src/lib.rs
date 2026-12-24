@@ -63,10 +63,28 @@ pub enum RpcError {
     Codec(String),
 }
 
+/// Reasons in `RpcError::Unreachable` that say nothing about the host.
+pub(crate) const HANDSHAKE: &str = "handshake";
+pub(crate) const NOT_DIALLED_IN: &str = "no address, and it has not connected here";
+pub(crate) const CLOSED: &str = "connection closed";
+
 impl RpcError {
     /// True when the request certainly did not execute on the peer.
     pub fn not_delivered(&self) -> bool {
         matches!(self, RpcError::Unreachable(..) | RpcError::NoService(_))
+    }
+
+    /// False when nothing is at the peer's address: no route, refused, or
+    /// no answer to the connect, which its kernel gives however busy the
+    /// host is. True for all else: a handshake cut short or too slow, a
+    /// dropped connection, a peer that dials in and has not yet.
+    pub fn may_be_up(&self) -> bool {
+        match self {
+            RpcError::Unreachable(_, why) => {
+                why.starts_with(HANDSHAKE) || why == NOT_DIALLED_IN || why == CLOSED
+            }
+            _ => true,
+        }
     }
 }
 

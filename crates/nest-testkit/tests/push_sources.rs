@@ -1,0 +1,501 @@
+//! Where a push load reads from when a host with a copy is off (ADR-101). Every rank here also refuses a byte it
+//! already has, as CuteAFD's host arenas do.
+
+use nest_data::vfs::oflags;
+use nest_push::client::{Coordinator, JoinArgs, Rank};
+use nest_push::plan::{Dim, Entry, Pattern, Steps};
+use nest_push::proto::{Event, Forecast, RankSpec};
+use nest_push::slot;
+use nest_testkit::TestCluster;
+use nest_types::{FileId, GenState, NodeId};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const RUN: usize = 4096;
+const SLOTS: u32 = 16;
+const SLOT_BYTES: u32 = 64 << 10;
+
+/// Three fabric hosts, by what each does in a test. The source is never
+/// the metadata leader, so cutting it off starts no election.
+struct Roles {
+    hub: u64,
+    rank: u64,
+    source: u64,
+}
+
+/// A cluster of three fabric hosts and off-grid host 4.
+async fn ready() -> (TestCluster, Roles) {
+    let mut c = TestCluster::start(3).await;
+    let serving = |n: u64| {
+        move |c: &TestCluster| {
+            (1..=n).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+        }
+    };
+    c.eventually("serving", Duration::from_secs(15), serving(3))
+        .await;
+    c.add_offgrid(4).await;
+    c.eventually("off-grid host serving", Duration::from_secs(15), serving(4))
+        .await;
+    c.eventually("names registered", Duration::from_secs(15), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|n| n.len() == 4 && n.iter().all(|h| !h.name.starts_with("node")))
+    })
+    .await;
+    let hub = c.wait_leader().await;
+    let mut rest = (1..=3).filter(|i| *i != hub);
+    let roles = Roles {
+        hub,
+        rank: rest.next().unwrap(),
+        source: rest.next().unwrap(),
+    };
+    (c, roles)
+}
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed * 977) >> 11) as u8)
+        .collect()
+}
+
+/// A sealed file written on `on`, then copied to `also`.
+async fn sealed(c: &TestCluster, on: u64, also: &[u64], name: &str, data: &[u8]) -> FileId {
+    let v = &c.node(on).vfs;
+    let (a, fh, _) = v
+        .create(FileId::ROOT, name.as_bytes(), 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    let mut off = 0;
+    for chunk in data.chunks(1 << 20) {
+        v.write(fh, off, chunk.to_vec()).await.unwrap();
+        off += chunk.len() as u64;
+    }
+    v.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(5), |c| {
+        c.attr(on, a.id).unwrap().gen_state == GenState::Stable
+    })
+    .await;
+    v.seal(a.id, true).await.unwrap();
+    c.converge().await;
+    if !also.is_empty() {
+        let p = c.node(on).placer.clone();
+        let sel = nest_place::Selector::parse(&format!("/{name}"), "/hub").unwrap();
+        let to = also.iter().map(|n| format!("n{n}")).collect();
+        let job = p.replicate(sel, to, 4).await.unwrap();
+        c.eventually("copied", Duration::from_secs(20), |_| {
+            p.job(job).is_some_and(|j| j.finished)
+        })
+        .await;
+        let j = p.job(job).unwrap();
+        assert!(
+            j.error.is_none() && j.hosts.values().all(|h| h.failed.is_empty()),
+            "{j:?}"
+        );
+    }
+    c.eventually("every host sees every copy", Duration::from_secs(10), |c| {
+        c.running().iter().all(|n| {
+            let r = c.node(*n).meta.open_reader().unwrap();
+            nest_meta::query::replicas(&r, a.id).unwrap().len() == 1 + also.len()
+        })
+    })
+    .await;
+    a.id
+}
+
+fn memfd(len: usize) -> OwnedFd {
+    let fd = nix::sys::memfd::memfd_create(c"push-ring", nix::sys::memfd::MFdFlags::MFD_CLOEXEC)
+        .unwrap();
+    nix::unistd::ftruncate(&fd, len as i64).unwrap();
+    fd
+}
+
+/// An engine rank that takes `pause` over each slot and counts them.
+fn consume(
+    r: Rank,
+    ring: OwnedFd,
+    arena: usize,
+    pause: Duration,
+    seen: &AtomicU64,
+) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::from(ring);
+    let (mut out, mut have) = (vec![0u8; arena], vec![false; arena]);
+    loop {
+        match r.next().map_err(|e| e.to_string())? {
+            Some(Event::Filled { slot: i, .. }) => {
+                let mut buf = vec![0u8; SLOT_BYTES as usize];
+                file.read_exact_at(&mut buf, i as u64 * SLOT_BYTES as u64)
+                    .unwrap();
+                let p = slot::parse(&buf, arena as u64).map_err(|e| e.to_string())?;
+                let mut at = 0usize;
+                for (dst, n) in slot::Fragments::new(&buf, p) {
+                    let to = dst as usize..dst as usize + n as usize;
+                    if have[to.clone()].iter().any(|h| *h) {
+                        return Err(format!("overlapping delivery at {dst}+{n}"));
+                    }
+                    have[to.clone()].fill(true);
+                    out[to].copy_from_slice(&buf[at..at + n as usize]);
+                    at += n as usize;
+                }
+                std::thread::sleep(pause);
+                r.release(i).map_err(|e| e.to_string())?;
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(Event::Progress { .. }) => {}
+            Some(Event::Done) => {
+                return if have.iter().all(|h| *h) {
+                    Ok(out)
+                } else {
+                    Err("Done with bytes missing".into())
+                };
+            }
+            Some(Event::Failed { reason, .. }) => return Err(reason),
+            Some(other) => return Err(format!("unexpected {other:?}")),
+            None => return Err("socket closed".into()),
+        }
+    }
+}
+
+type Loaded = Result<(Forecast, Vec<Vec<u8>>), String>;
+
+/// How the engine's coordinator waits: how long before it says Start, and
+/// how long it accepts silence on its socket.
+#[derive(Clone, Copy)]
+struct Engine {
+    start_after: Duration,
+    silence: Duration,
+}
+
+/// Push `files` (name, length) into one rank per host of `ranks`, each
+/// rank taking every N-th run; run on a thread, slots counted in `seen`.
+fn push(
+    c: &TestCluster,
+    hub: u64,
+    ranks: &[u64],
+    files: &[(&str, usize)],
+    pause: Duration,
+    seen: &Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<Loaded> {
+    let engine = Engine {
+        start_after: Duration::ZERO,
+        silence: Duration::from_secs(90),
+    };
+    push_as(engine, c, hub, ranks, files, pause, seen)
+}
+
+fn push_as(
+    engine: Engine,
+    c: &TestCluster,
+    hub: u64,
+    ranks: &[u64],
+    files: &[(&str, usize)],
+    pause: Duration,
+    seen: &Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<Loaded> {
+    let n = ranks.len();
+    let rows: Vec<usize> = files.iter().map(|(_, l)| l / (n * RUN)).collect();
+    let arena = rows.iter().sum::<usize>() * RUN;
+    let sock = c.push_socket(hub);
+    let specs: Vec<RankSpec> = ranks
+        .iter()
+        .enumerate()
+        .map(|(r, h)| RankSpec {
+            rank: r as u32,
+            host: format!("n{h}"),
+            arena_bytes: arena as u64,
+        })
+        .collect();
+    let socks: Vec<String> = ranks.iter().map(|h| c.push_socket(*h)).collect();
+    let names: Vec<String> = files.iter().map(|(f, _)| format!("/{f}")).collect();
+    let patterns = rows
+        .iter()
+        .map(|rows| Pattern {
+            run: RUN as u32,
+            dims: vec![Dim {
+                steps: Steps::Count(*rows as u32),
+                src_stride: (n * RUN) as u64,
+                dst_stride: RUN as u64,
+            }],
+        })
+        .collect();
+    let mut entries = Vec::new();
+    let mut base = 0;
+    for (f, rows) in rows.iter().enumerate() {
+        for r in 0..n {
+            entries.push(Entry {
+                file: f as u32,
+                pattern: f as u32,
+                src_base: (r * RUN) as u64,
+                dst_base: base as u64,
+                rank: r as u32,
+            });
+        }
+        base += rows * RUN;
+    }
+    let seen = seen.clone();
+    tokio::task::spawn_blocking(move || {
+        let wait = Some(Duration::from_secs(90));
+        let g = Coordinator::create(&sock, specs, names, Some(engine.silence))
+            .map_err(|e| format!("create: {e}"))?;
+        g.patterns(patterns).unwrap();
+        g.entries(entries).unwrap();
+        let (group, token) = (g.group, g.token);
+        let ranks: Vec<_> = socks
+            .into_iter()
+            .enumerate()
+            .map(|(r, sock)| {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let ring = memfd((SLOTS * SLOT_BYTES) as usize);
+                    let args = JoinArgs {
+                        group,
+                        token,
+                        rank: r as u32,
+                        ring_fd: ring.as_raw_fd(),
+                        slots: SLOTS,
+                        slot_bytes: SLOT_BYTES,
+                    };
+                    let k = Rank::join(&sock, args, wait).map_err(|e| e.to_string())?;
+                    consume(k, ring, arena, pause, &seen)
+                })
+            })
+            .collect();
+        std::thread::sleep(engine.start_after);
+        let forecast = g.start().map_err(|e| format!("start: {e}"))?;
+        let out = ranks
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((forecast, out))
+    })
+}
+
+/// What rank `r` of `n` should hold.
+fn share(files: &[&[u8]], n: usize, r: usize) -> Vec<u8> {
+    files
+        .iter()
+        .flat_map(|d| {
+            (0..d.len() / (n * RUN)).flat_map(move |k| {
+                let at = (k * n + r) * RUN;
+                d[at..at + RUN].iter().copied()
+            })
+        })
+        .collect()
+}
+
+fn stores(f: &Forecast) -> Vec<String> {
+    let mut s: Vec<String> = f.streams.iter().map(|s| s.store.clone()).collect();
+    s.sort();
+    s
+}
+
+/// Two hosts hold both files and one is off: everything streams from the
+/// other, although the metadata still lists both copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_push_leaves_out_a_holder_that_is_off() {
+    let (c, h) = ready().await;
+    let (a, b) = (pattern(2 << 20, 1), pattern(2 << 20, 2));
+    sealed(&c, h.source, &[h.rank], "a.bin", &a).await;
+    sealed(&c, h.source, &[h.rank], "b.bin", &b).await;
+    c.partition(&[h.source], &[h.hub, h.rank, 4]);
+    let files = [("a.bin", a.len()), ("b.bin", b.len())];
+    let got = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let (forecast, out) = got.unwrap();
+    assert_eq!(stores(&forecast), vec![format!("n{}", h.rank)]);
+    assert!(out[0] == share(&[&a, &b], 1, 0));
+}
+
+/// The only fabric copy is on a host that is off: the off-grid copy is
+/// read, although a fabric copy would come first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_push_reads_the_offgrid_copy_when_the_fabric_one_is_off() {
+    let (c, h) = ready().await;
+    let a = pattern(2 << 20, 3);
+    sealed(&c, h.source, &[4], "a.bin", &a).await;
+    let files = [("a.bin", a.len())];
+    let run = |c: &TestCluster| {
+        push(
+            c,
+            h.hub,
+            &[h.rank],
+            &files,
+            Duration::ZERO,
+            &Default::default(),
+        )
+    };
+    let (forecast, out) = run(&c).await.unwrap().unwrap();
+    assert_eq!(stores(&forecast), vec![format!("n{}", h.source)]);
+    assert!(out[0] == a);
+    c.partition(&[h.source], &[h.hub, h.rank, 4]);
+    let (forecast, out) = run(&c).await.unwrap().unwrap();
+    assert_eq!(stores(&forecast), vec!["n4"]);
+    assert!(out[0] == a);
+}
+
+/// The source takes `by` to answer each request of the hub, as a loaded
+/// host may; the off-grid copy is at hand.
+async fn from_a_slow_source(by: Duration, also: &[u64]) -> Vec<String> {
+    let (c, h) = ready().await;
+    let a = pattern(2 << 20, 9);
+    sealed(&c, h.source, also, "a.bin", &a).await;
+    c.node(h.source)
+        .rpc
+        .filter()
+        .slow(NodeId(h.hub), nest_rpc::service::DATA, by);
+    let got = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let (forecast, out) = got.unwrap();
+    assert!(out[0] == a);
+    stores(&forecast)
+}
+
+/// A host that answers after seconds is slow, not off: it is waited for,
+/// and still comes before a copy that is farther away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_holder_is_not_taken_for_one_that_is_off() {
+    let from = from_a_slow_source(Duration::from_secs(4), &[4]).await;
+    assert_ne!(from, vec!["n4"]);
+}
+
+/// A loaded host may accept a connection and then not finish the handshake
+/// in time, over and over: it is still not off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_holder_slow_to_set_up_a_connection_is_not_off() {
+    let (c, h) = ready().await;
+    // Not the leader: only this pair's connection matters.
+    let hub = h.rank;
+    let a = pattern(2 << 20, 11);
+    sealed(&c, h.source, &[4], "a.bin", &a).await;
+    let source = NodeId(h.source);
+    let accept = c.node(h.source).rpc.filter().clone();
+    accept.delay_accept(Some(Duration::from_secs(1)));
+    c.node(hub).rpc.filter().cut(source);
+    c.eventually("connection gone", Duration::from_secs(10), |c| {
+        !c.node(hub).rpc.connected(source)
+    })
+    .await;
+    c.node(hub).rpc.filter().uncut(source);
+    let load = push(
+        &c,
+        hub,
+        &[hub],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    accept.delay_accept(None);
+    let (forecast, out) = load.await.unwrap().unwrap();
+    assert!(out[0] == a);
+    assert_eq!(stores(&forecast), vec![format!("n{}", h.source)]);
+}
+
+/// The only holder takes longer than the first limit: it is asked again,
+/// not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_only_holder_is_asked_again_before_a_refusal() {
+    from_a_slow_source(Duration::from_secs(12), &[]).await;
+}
+
+/// No host with a copy answers: refused at Start, naming the file and the
+/// holder, well before any stall limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_push_with_no_living_copy_is_refused_by_name() {
+    let (c, h) = ready().await;
+    let a = pattern(1 << 20, 4);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    c.partition(&[h.source], &[h.hub, h.rank, 4]);
+    let t = Instant::now();
+    let files = [("a.bin", a.len())];
+    let got = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let e = got.unwrap_err();
+    assert!(
+        e.contains("/a.bin: no host with a copy answers") && e.contains(&format!("n{}", h.source)),
+        "{e}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+}
+
+/// Planning has limits of its own: a group opened long before its Start,
+/// whose only holder answers the second time it is asked, is neither
+/// stalled for the hub nor silent for its engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn slow_planning_is_no_stall_and_no_silence() {
+    let (c, h) = ready().await;
+    let a = pattern(2 << 20, 12);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let by = Duration::from_secs(14);
+    let filter = c.node(h.source).rpc.filter().clone();
+    filter.slow(NodeId(h.hub), nest_rpc::service::DATA, by);
+    let engine = Engine {
+        // Past the 30 s after which a silent stream counts as stalled.
+        start_after: Duration::from_secs(32),
+        // Less than planning takes here (10 s, then 14 s).
+        silence: Duration::from_secs(12),
+    };
+    let load = push_as(
+        engine,
+        &c,
+        h.hub,
+        &[h.rank],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    );
+    let (_, out) = load.await.unwrap().unwrap();
+    assert!(out[0] == a);
+}
+
+/// A source that goes away during the load ends it, soon and by name: the
+/// engine starts again, and the next plan leaves that host out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_source_lost_during_the_load_fails_it_by_name() {
+    let (c, h) = ready().await;
+    let a = pattern(16 << 20, 13);
+    sealed(&c, h.source, &[4], "a.bin", &a).await;
+    let seen: Arc<AtomicU64> = Default::default();
+    let files = [("a.bin", a.len())];
+    let slow = Duration::from_millis(30);
+    let load = push(&c, h.hub, &[h.rank], &files, slow, &seen);
+    c.eventually("slots landed", Duration::from_secs(10), |_| {
+        seen.load(Ordering::SeqCst) >= 8
+    })
+    .await;
+    let t = std::time::Instant::now();
+    c.partition(&[h.source], &[h.hub, h.rank, 4]);
+    let e = load.await.unwrap().unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(e.contains(&format!("source n{}", h.source)), "{e}");
+    let again = push(&c, h.hub, &[h.rank], &files, Duration::ZERO, &seen);
+    let (_, out) = again.await.unwrap().unwrap();
+    assert!(out[0] == a);
+}

@@ -51,8 +51,23 @@ const STALL_NOTE: Duration = Duration::from_secs(5);
 const PROGRESS_LOG: Duration = Duration::from_secs(30);
 /// How long `Start` waits for every rank to join.
 const JOIN_WAIT: Duration = Duration::from_secs(60);
+
+/// How long planning may take, `PING` and `PING_AGAIN` included. Planning
+/// and the wait for joins have these limits of their own; `STALL` is for
+/// streaming, and its clock starts there (ADR-101).
+const PLAN_WAIT: Duration = Duration::from_secs(60);
+
+/// How often the coordinator hears that its `Start` is being worked on:
+/// an engine gives up on a socket that stays silent (CuteAFD after 30 s).
+const STARTING: Duration = Duration::from_secs(5);
 /// RPC deadline between hosts.
 const RPC: Duration = Duration::from_secs(30);
+/// How long a holder has to answer the hub before it counts as off; and
+/// again, when a file has no other (`Vfs::answering`, ADR-101). Generous:
+/// a loaded host may take seconds, and a wait costs less than a load
+/// refused, or read from a slower copy, for nothing.
+const PING: Duration = Duration::from_secs(10);
+const PING_AGAIN: Duration = Duration::from_secs(20);
 /// Rank hosts report delivered bytes to the hub this often (bytes).
 const REPORT_EVERY: u64 = 256 << 20;
 /// Full slots a source sets aside while their rank has no credit, packing
@@ -274,6 +289,8 @@ struct HubGroup {
     complete: Vec<bool>,
     progress_at: tokio::time::Instant,
     started: bool,
+    /// Its sources are told to stream: from here on it can stall.
+    streams: bool,
     /// When streaming started, and each source's last report (bytes per
     /// rank) for the record.
     t0: tokio::time::Instant,
@@ -545,6 +562,15 @@ struct GrantId {
     seq: u64,
 }
 
+/// Stops `Push::keep_waiting` when dropped.
+struct KeepWaiting(tokio::task::JoinHandle<()>);
+
+impl Drop for KeepWaiting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// How a filled slot reaches its rank host.
 enum Arrival<'a> {
     /// The source's NIC wrote it; the landing brings the grant's token.
@@ -608,9 +634,26 @@ struct Resolved {
     file: FileId,
     generation: Generation,
     size: u64,
-    /// The copies to read it from: those of the nearest kind there is
-    /// (fabric hosts, else archives, else off-grid hosts; ADR-063).
+    /// Every live copy, and how far it is (`Vfs::push_holders`).
+    copies: Vec<(Src, u8)>,
+    /// The copies to read it from: of those whose host answers, the ones of
+    /// the nearest kind (fabric hosts, else archives, else off-grid hosts;
+    /// ADR-063, ADR-101). Empty until `reachable` ran.
     holders: Vec<Src>,
+}
+
+impl Resolved {
+    /// Keep as sources the nearest copies among hosts in `up`; whether
+    /// there is one.
+    fn reachable(&mut self, up: &std::collections::HashSet<NodeId>) -> bool {
+        let live = || self.copies.iter().filter(|(s, _)| up.contains(&s.host));
+        let nearest = live().map(|c| c.1).min();
+        self.holders = live()
+            .filter(|c| Some(c.1) == nearest)
+            .map(|c| c.0)
+            .collect();
+        !self.holders.is_empty()
+    }
 }
 
 /// Give each file to one holder so the holders finish together: largest
@@ -1060,6 +1103,7 @@ impl Push {
                 complete: vec![false; n],
                 progress_at: tokio::time::Instant::now(),
                 started: false,
+                streams: false,
                 t0: tokio::time::Instant::now(),
                 last_sent: HashMap::new(),
                 rings: HashMap::new(),
@@ -1132,27 +1176,98 @@ impl Push {
                 if !a.sealed || a.gen_state != nest_types::GenState::Stable {
                     return Err(invalid(format!("{p}: not sealed")));
                 }
-                let copies = v.push_holders(&a)?;
-                let Some(nearest) = copies.iter().map(|c| c.2).min() else {
-                    return Err(invalid(format!("{p}: no live copy")));
-                };
-                let holders = copies
-                    .iter()
-                    .filter(|c| c.2 == nearest)
-                    .map(|&(store, host, _)| Src { store, host })
+                let copies: Vec<(Src, u8)> = v
+                    .push_holders(&a)?
+                    .into_iter()
+                    .map(|(store, host, far)| (Src { store, host }, far))
                     .collect();
+                if copies.is_empty() {
+                    return Err(invalid(format!("{p}: no live copy")));
+                }
                 Ok(Resolved {
                     file: id,
                     generation: a.generation,
                     size: a.size,
-                    holders,
+                    copies,
+                    holders: Vec::new(),
                 })
             })
             .collect()
     }
 
+    /// Settle which copies the sources read: only those of hosts that
+    /// answer (ADR-101). A replica stays recorded while its host is off, so
+    /// the metadata alone would plan a stream from a host that cannot send
+    /// it. The holders of a file none of which answered are asked again,
+    /// for longer, before the load is refused.
+    async fn reach(&self, files: &[String], resolved: &mut [Resolved]) -> NestResult<()> {
+        let v = self.vfs()?;
+        let hosts = |rs: &[Resolved]| -> std::collections::BTreeSet<NodeId> {
+            rs.iter()
+                .flat_map(|r| r.copies.iter().map(|c| c.0.host))
+                .collect()
+        };
+        let all = hosts(resolved);
+        let mut up = v.answering(all.iter().copied(), PING).await;
+        let mut stuck = Vec::new();
+        for (i, r) in resolved.iter_mut().enumerate() {
+            if !r.reachable(&up) {
+                stuck.push(i);
+            }
+        }
+        if !stuck.is_empty() {
+            let again: std::collections::BTreeSet<NodeId> = stuck
+                .iter()
+                .flat_map(|i| resolved[*i].copies.iter().map(|c| c.0.host))
+                .collect();
+            up.extend(v.answering(again, PING_AGAIN).await);
+            for i in stuck {
+                let r = &mut resolved[i];
+                if !r.reachable(&up) {
+                    let mut names: Vec<String> =
+                        r.copies.iter().map(|c| self.src_name(c.0)).collect();
+                    names.sort();
+                    return Err(NestError::Unavailable(format!(
+                        "{}: no host with a copy answers ({})",
+                        files[i],
+                        names.join(", ")
+                    )));
+                }
+            }
+        }
+        let down: Vec<String> = all
+            .iter()
+            .filter(|h| !up.contains(h))
+            .map(|h| self.name_of(*h))
+            .collect();
+        if !down.is_empty() {
+            tracing::warn!(hosts = ?down, "push plans around hosts that do not answer");
+        }
+        Ok(())
+    }
+
     /// `Start`: check the plan, tell rank hosts what to expect, wait for
     /// every rank to join, then start the sources.
+    /// Tell `group`'s coordinator every `STARTING` that its load is still
+    /// being prepared, until the returned guard is dropped. Clients skip
+    /// Progress before Planned, but it renews their wait.
+    fn keep_waiting(self: &Arc<Self>, group: u64) -> KeepWaiting {
+        let push = Arc::downgrade(self);
+        KeepWaiting(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(STARTING).await;
+                let Some(p) = push.upgrade() else { return };
+                let st = p.state.lock();
+                match st.hub.get(&group) {
+                    Some(g) if !g.streams => {
+                        let _ = g.engine.send(Event::Progress { done: 0, total: 0 });
+                    }
+                    _ => return,
+                }
+            }
+        }))
+    }
+
     async fn start(self: &Arc<Self>, group: u64) -> NestResult<()> {
         let me = self.me()?;
         let (plan, ranks, rank_hosts, notify) = {
@@ -1177,7 +1292,9 @@ impl Push {
                 g.joined_notify.clone(),
             )
         };
-        let resolved = {
+        let planned_by = tokio::time::Instant::now() + PLAN_WAIT;
+        let starting = self.keep_waiting(group);
+        let mut resolved = {
             let me2 = self.clone();
             let files = plan.files.clone();
             tokio::task::spawn_blocking(move || me2.resolve(&files))
@@ -1189,6 +1306,12 @@ impl Push {
         let totals = plan
             .check(&sizes, &arenas)
             .map_err(|e| invalid(format!("plan: {e}")))?;
+        tokio::time::timeout_at(planned_by, self.reach(&plan.files, &mut resolved))
+            .await
+            .map_err(|_| {
+                let s = PLAN_WAIT.as_secs();
+                NestError::Unavailable(format!("the load was not planned within {s} s"))
+            })??;
         let rates = self
             .vfs()
             .map(|v| v.balancer().store_rates())
@@ -1316,7 +1439,9 @@ impl Push {
             g.streaming = by_source.keys().copied().collect();
             g.sources = g.streaming.clone();
             g.progress_at = tokio::time::Instant::now();
+            g.streams = true;
             g.t0 = tokio::time::Instant::now();
+            drop(starting);
             // Planned goes out before any source is told to stream: once
             // one is, Progress (or Done, for an empty plan) can follow.
             let _ = g.engine.send(Event::Planned(forecast));
@@ -1776,7 +1901,7 @@ impl Push {
             let st = self.state.lock();
             st.hub
                 .iter()
-                .filter(|(_, g)| g.started && g.progress_at.elapsed() > STALL)
+                .filter(|(_, g)| g.streams && g.progress_at.elapsed() > STALL)
                 .map(|(id, g)| {
                     let why = g.stall_reason().map_or(String::new(), |w| format!(": {w}"));
                     (*id, format!("no progress for {} s{why}", STALL.as_secs()))
@@ -2098,7 +2223,8 @@ impl Push {
                     )
                     .await
                 {
-                    me.end_rank(group, rank, format!("credit to a source: {e}"));
+                    let from = me.src_name(src);
+                    me.end_rank(group, rank, format!("credit to source {from}: {e}"));
                 }
             });
         }
@@ -2684,7 +2810,7 @@ impl Push {
                 let st = self.state.lock();
                 st.hub
                     .get(&g)
-                    .filter(|h| h.started && h.progress_at.elapsed() > STALL_NOTE)
+                    .filter(|h| h.streams && h.progress_at.elapsed() > STALL_NOTE)
                     .and_then(|h| {
                         h.stall_reason().map(|w| {
                             format!(
@@ -3501,6 +3627,7 @@ mod tests {
                 file: FileId(i as u64 + 1),
                 generation: Generation(1),
                 size,
+                copies: Vec::new(),
                 holders: holders.iter().map(|h| Src::host(NodeId(*h))).collect(),
             })
             .collect()

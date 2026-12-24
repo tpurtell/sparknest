@@ -1656,6 +1656,59 @@ impl Vfs {
         Ok(out)
     }
 
+    /// Which of `hosts` answer (ADR-101), asked all at once. This host does.
+    /// Another counts as off once two pings found nothing at its address
+    /// (no route, refused, no answer to the connect), or when `limit` is
+    /// over: until then every other failure is asked again, for a loaded
+    /// host may take seconds, or drop a connection it was slow to set up.
+    pub(crate) async fn answering(
+        &self,
+        hosts: impl IntoIterator<Item = NodeId>,
+        limit: Duration,
+    ) -> std::collections::HashSet<NodeId> {
+        /// Between a ping that failed and the next.
+        const PAUSE: Duration = Duration::from_millis(500);
+        let me = self.me();
+        let ping: bytes::Bytes = nest_rpc::encode(&DataReq::Ping)
+            .expect("a ping encodes")
+            .into();
+        futures::future::join_all(hosts.into_iter().map(|h| {
+            let ping = ping.clone();
+            async move {
+                if h == me {
+                    return Some(h);
+                }
+                let until = tokio::time::Instant::now() + limit;
+                let mut nothing_there = 0;
+                loop {
+                    let left = until.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    let r = self
+                        .rpc()
+                        .call(h, nest_rpc::service::DATA, ping.clone(), left)
+                        .await;
+                    match r {
+                        Ok(b) if matches!(nest_rpc::decode(&b), Ok(DataResp::Done)) => {
+                            return Some(h);
+                        }
+                        Err(e) if !e.may_be_up() => nothing_there += 1,
+                        _ => {}
+                    }
+                    if nothing_there == 2 {
+                        return None;
+                    }
+                    tokio::time::sleep(PAUSE.min(left)).await;
+                }
+            }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// Open `generation` of `file` from store `store` of this host (its own,
     /// or an archive it is a gateway of) for a push source; as `push_open`.
     pub fn push_open_from(
