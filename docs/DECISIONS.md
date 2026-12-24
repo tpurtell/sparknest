@@ -3649,3 +3649,46 @@ Keep ADR-056 when the refresh fails or a reachable peer cannot serve.
 During recovery restore quorum before probing. Readers then share a
 fresh probe, ignoring backoff accumulated while isolated. Replica state,
 generation checks, writes and copy retries are unchanged.
+
+## ADR-100 — A filled push slot counts only for the grant it was sent for (2026-12-25; amends ADR-063)
+
+**Context.** One grant can be filled twice: a source whose RDMA write
+reports failure sends the slot again by RPC, but the write may have landed
+and only its acknowledgement been lost. ADR-063 gave grants a number (`seq`)
+to tell a repeat apart, and the RPC path compared it before writing, but
+both paths then booked the arrival by ring slot alone: an RDMA landing
+brought only rank and slot, and the RPC path booked after giving up the
+lock. If the slot had been released and granted again meanwhile, the late
+booking took the new grant. Its own bytes, landing later, found no grant and
+were dropped, or landed while the engine read the slot, and the count of
+slots still came out right: `Done` with bytes missing. In the testkit on
+0.10.0, with 100 acknowledgements lost and landings handed on 12 ms late,
+two of four loads ended so. An engine that checks its coverage at `Done`, as
+CuteAFD does, refuses such a load.
+
+**Decision.**
+- Every grant with an RDMA target has a landing token of its own (31 bits,
+  chosen by the rank host, returned by the source's write as before), which
+  names group, rank, slot and `seq`. Tokens are kept until their write lands
+  or their rank leaves.
+- An arrival, by RDMA or RPC, is one step under one lock: compare its grant
+  with the one the slot has now, write the bytes (RPC), book it, tell the
+  engine. An arrival whose grant is over changes nothing.
+- A slot is not granted again while an RPC copy is written into it (same
+  lock). For RDMA this rests, as before, on the source putting its queue
+  pair into the error state before it falls back to RPC.
+
+**Compatibility.** No message changes: a source only returns the token. Only
+rank hosts need the new version, and old and new hosts mix.
+
+**Alternatives.** Packing part of `seq` beside the slot into the old token:
+12 bits for the slot leave too few to be sure, as a grant parked at a slow
+source can be thousands of grants old. Waiting for the landing before the
+RPC copy counts: it may never come.
+
+**Tests.** `a_late_landing_is_not_taken_for_the_slots_next_grant` (over
+RDMA: lost acknowledgements, late landings, payloads copied late as by a
+device; compares every byte; fails on 0.10.0) and
+`an_old_copy_never_writes_over_the_slots_next_fill` (the test plays the
+source and repeats old slots with other bytes while the slot is granted
+again and while the engine reads it).

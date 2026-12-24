@@ -78,6 +78,18 @@ fn run_rank(
     slot_bytes: u32,
     arena: usize,
 ) -> Result<Vec<u8>, String> {
+    run_rank_late(r, ring, slots, slot_bytes, arena, Duration::ZERO)
+}
+
+/// `run_rank`, copying each payload only `copy_after` its table was read.
+fn run_rank_late(
+    r: Rank,
+    ring: OwnedFd,
+    slots: u32,
+    slot_bytes: u32,
+    arena: usize,
+    copy_after: Duration,
+) -> Result<Vec<u8>, String> {
     let file = std::fs::File::from(ring);
     let mut out = vec![0u8; arena];
     loop {
@@ -89,8 +101,15 @@ fn run_rank(
                 file.read_exact_at(&mut buf, i as u64 * slot_bytes as u64)
                     .unwrap();
                 let p = slot::parse(&buf, arena as u64).map_err(|e| e.to_string())?;
+                let frags: Vec<(u64, u32)> = slot::Fragments::new(&buf, p).collect();
+                if !copy_after.is_zero() {
+                    // As an engine whose device copies the payload later.
+                    std::thread::sleep(copy_after);
+                    file.read_exact_at(&mut buf, i as u64 * slot_bytes as u64)
+                        .unwrap();
+                }
                 let mut at = 0usize;
-                for (dst, n) in slot::Fragments::new(&buf, p) {
+                for (dst, n) in frags {
                     out[dst as usize..dst as usize + n as usize]
                         .copy_from_slice(&buf[at..at + n as usize]);
                     at += n as usize;
@@ -658,7 +677,7 @@ async fn a_coordinator_that_leaves_cancels_the_ranks() {
 /// WRITE_WITH_IMM into the rank's registered ring, none by RPC.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn over_rdma_slots_land_by_nic_writes() {
-    over_rdma(0).await;
+    over_rdma(0, Duration::ZERO, Duration::ZERO, 64).await;
 }
 
 /// A write that landed but whose completion was lost (the lane failed
@@ -666,10 +685,179 @@ async fn over_rdma_slots_land_by_nic_writes() {
 /// completes with every byte right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_landed_slot_sent_again_by_rpc_is_dropped() {
-    over_rdma(5).await;
+    over_rdma(5, Duration::ZERO, Duration::ZERO, 64).await;
 }
 
-async fn over_rdma(lost_acks: u64) {
+/// The same with the rank hosts' landings handed on late: the copy by RPC
+/// fills the grant first, the engine releases the slot, and it is granted
+/// again before the landing of the first fill is looked at (ADR-100). That
+/// landing must not count as the new grant's, whose own bytes would then be
+/// dropped; compared by bytes, copied some time after `Filled` as a device
+/// does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_late_landing_is_not_taken_for_the_slots_next_grant() {
+    for (landings, copy) in [(3, 0), (6, 0), (12, 0), (6, 1), (12, 1)] {
+        let ms = Duration::from_millis;
+        over_rdma(100, ms(landings), ms(copy), 256).await;
+    }
+}
+
+/// The source, played by the test, sends old copies of a slot at the worst
+/// moments: once the slot is granted again, and while the engine reads its
+/// next fill. Neither the ring's bytes nor the count may change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_old_copy_never_writes_over_the_slots_next_fill() {
+    use futures::FutureExt;
+    use std::os::unix::fs::FileExt;
+    use v082::PushMsg;
+    const SLOT: usize = 64 << 10;
+    let payload = SLOT - slot::FOOTER - slot::FRAG;
+    let c = ready(2).await;
+    let data: Vec<u8> = (0..3 * payload).map(|i| (i / payload) as u8 + 1).collect();
+    sealed(&c, 2, "f.bin", data.clone()).await;
+    let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+    c.node(2).rpc.register(
+        nest_rpc::service::PUSH,
+        std::sync::Arc::new(move |_, body: bytes::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let m = nest_rpc::decode::<PushMsg>(&body).map_err(|e| e.to_string())?;
+                let _ = tx.send(m);
+                nest_rpc::encode(&Ok::<(), String>(()))
+                    .map(bytes::Bytes::from)
+                    .map_err(|e| e.to_string())
+            }
+            .boxed()
+        }),
+    );
+    let ring = memfd(SLOT);
+    let file = std::fs::File::from(ring.try_clone().unwrap());
+    let sock = c.push_socket(1);
+    let (filled_tx, mut filled) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let len = data.len() as u64;
+    let engine = std::thread::spawn(move || {
+        let (g, group, token) = one_rank_group(&sock, len, "/f.bin");
+        let join = JoinArgs {
+            group,
+            token,
+            rank: 0,
+            ring_fd: ring.as_raw_fd(),
+            slots: 1,
+            slot_bytes: SLOT as u32,
+        };
+        let rank = Rank::join(&sock, join, Some(Duration::from_secs(20))).unwrap();
+        g.start().unwrap();
+        loop {
+            match rank.next().unwrap() {
+                Some(Event::Filled { slot, .. }) => {
+                    filled_tx.send(()).unwrap();
+                    released.recv().unwrap();
+                    rank.release(slot).unwrap();
+                }
+                Some(Event::Progress { .. }) => {}
+                Some(Event::Done) => return g,
+                other => panic!("rank got {other:?}"),
+            }
+        }
+    });
+    let send = async |m: PushMsg| -> Result<(), String> {
+        let body = nest_rpc::encode(&m).unwrap().into();
+        let to = (NodeId(1), nest_rpc::service::PUSH);
+        let r = c.node(2).rpc.call(to.0, to.1, body, Duration::from_secs(5));
+        nest_rpc::decode(&r.await.map_err(|e| e.to_string())?).unwrap()
+    };
+    // The nth slot's image: its own bytes, or others for the same place.
+    let image = |n: usize, byte: Option<u8>| {
+        let at = n * payload;
+        let own = &data[at..at + payload];
+        let mut p = slot::Packer::new(vec![0; SLOT]);
+        let sent = byte.map_or(own.to_vec(), |b| vec![b; payload]);
+        assert_eq!(p.push(at as u64, &sent), payload);
+        p.finish().0
+    };
+    let in_ring = || {
+        let mut b = vec![0; SLOT];
+        file.read_exact_at(&mut b, 0).unwrap();
+        b
+    };
+    let wait = Duration::from_secs(10);
+    let (mut group, mut me, mut seqs) = (0, None, Vec::new());
+    let slot_msg = |group, source, seq, bytes| PushMsg::Slot {
+        group,
+        rank: 0,
+        source,
+        slot: 0,
+        seq,
+        bytes,
+    };
+    for n in 0..3 {
+        // The slot's next grant.
+        let seq = loop {
+            match tokio::time::timeout(wait, told.recv()).await.unwrap() {
+                Some(PushMsg::Stream {
+                    group: g, source, ..
+                }) => (group, me) = (g, Some(source)),
+                Some(PushMsg::Credit { grants, .. }) => {
+                    assert_eq!((grants.len(), grants[0].slot), (1, 0));
+                    break grants[0].seq;
+                }
+                Some(_) => {}
+                None => panic!("no more messages"),
+            }
+        };
+        while me.is_none() {
+            if let Some(PushMsg::Stream {
+                group: g, source, ..
+            }) = tokio::time::timeout(wait, told.recv()).await.unwrap()
+            {
+                (group, me) = (g, Some(source));
+            }
+        }
+        let source = me.unwrap();
+        // Granted again, not filled yet: every earlier fill comes again.
+        let before = in_ring();
+        for (old, s) in seqs.iter().enumerate() {
+            let again = slot_msg(group, source, *s, image(old, Some(0xEE)));
+            assert_eq!(send(again).await, Ok(()), "a repeat is dropped");
+        }
+        assert!(in_ring() == before, "a repeat was written into a new grant");
+        assert!(filled.try_recv().is_err(), "a repeat was counted");
+        // The real fill, and the repeats while the engine still reads it.
+        seqs.push(seq);
+        let own = image(n, None);
+        assert_eq!(
+            send(slot_msg(group, source, seq, own.clone())).await,
+            Ok(())
+        );
+        tokio::time::timeout(wait, filled.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        for (old, s) in seqs.iter().enumerate() {
+            let again = slot_msg(group, source, *s, image(old, Some(0xEE)));
+            assert_eq!(send(again).await, Ok(()), "a repeat is dropped");
+        }
+        assert!(in_ring() == own, "a repeat was written over a fill in use");
+        assert!(filled.try_recv().is_err(), "a repeat was counted");
+        release.send(()).unwrap();
+    }
+    let source = me.unwrap();
+    let done = PushMsg::SourceDone {
+        group,
+        source,
+        slots: vec![3],
+        failed: vec![],
+    };
+    // From the source to the hub, which here is the rank's host too.
+    assert_eq!(send(done).await, Ok(()));
+    let g = tokio::task::spawn_blocking(move || engine.join().unwrap())
+        .await
+        .unwrap();
+    drop(g);
+}
+
+async fn over_rdma(lost_acks: u64, landings: Duration, copy_after: Duration, mib: usize) {
     if nest_fabric::discover(&[]).is_empty() {
         return;
     }
@@ -694,13 +882,16 @@ async fn over_rdma(lost_acks: u64) {
     let mib: usize = std::env::var("NEST_PUSH_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(mib);
     let len = mib << 20;
     let data: Vec<u8> = (0..len)
         .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
         .collect();
     sealed(&c, 2, "big.bin", data.clone()).await;
     c.node(2).push.lose_rdma_acks(lost_acks);
+    for n in [1, 3] {
+        c.node(n).push.delay_landings(landings);
+    }
     // Rank 0 on node 3 takes even 4 KiB runs, rank 1 on node 1 odd ones.
     let run = 4096u32;
     let rows = (len / (2 * run as usize)) as u32;
@@ -784,7 +975,7 @@ async fn over_rdma(lost_acks: u64) {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     };
-                    run_rank(rank, ring, slots, slot_bytes, share as usize)
+                    run_rank_late(rank, ring, slots, slot_bytes, share as usize, copy_after)
                 })
             })
             .collect();
@@ -2457,10 +2648,10 @@ mod v082 {
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub(crate) struct Grant {
-        slot: u32,
+        pub slot: u32,
         /// Which grant of the rank this is: a ring slot is granted again once
         /// filled, so a late duplicate of an earlier fill is told apart.
-        seq: u64,
+        pub seq: u64,
         /// Where to RDMA-write it (the ring is registered with the rank
         /// host's fabric).
         target: Option<nest_fabric::push::PushTarget>,

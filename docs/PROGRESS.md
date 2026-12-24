@@ -3,6 +3,19 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-25 — A push slot that arrives twice counts once (ADR-100)
+
+A slot that arrived twice (its RDMA acknowledgement was lost, so the source
+sent it again by RPC) was booked by slot number alone. Booked late, the
+second arrival could count for the slot's next grant: that grant's own bytes
+were dropped, and a push could report Done with bytes missing. Found in
+review and forced in the testkit on 0.10.0. CuteAFD checks every range it
+receives and refuses such a load. Now each RDMA grant has its own landing
+token, and an arrival is checked, written and booked under one lock. The
+wire format is unchanged. Real 0.10.0 and new daemons on one machine, in all
+eight mixes of hub, source and rank host: 40 of 40 loads right in every
+byte, all by RDMA. Only rank hosts need it.
+
 ## 2026-12-23 — Count preferred LAN moves in `nest net` (ADR-068)
 
 The default move onto the LAN went uncounted, so switching control back

@@ -353,8 +353,6 @@ struct RankSlot {
     next_seq: u64,
     /// The ring registered with this host's fabric (RDMA delivery).
     rdma: Option<Arc<nest_fabric::push::PushRing>>,
-    /// This rank's token prefix: landing tokens are `id << 12 | slot`.
-    token_id: u32,
     /// Sources owing this rank slots.
     sources: Vec<Src>,
     /// What each source last said of its demand (`Want`), with its seq.
@@ -526,6 +524,33 @@ impl State {
         let budgeted = r.granted.len() - r.floor.len();
         self.granted_bytes = self.granted_bytes.saturating_sub(b * budgeted as u64);
     }
+
+    /// Take a rank out, with its grants and their tokens.
+    fn remove_rank(&mut self, group: u64, rank: u32) -> Option<RankSlot> {
+        let r = self.ranks.remove(&(group, rank))?;
+        self.release_grants(&r);
+        self.tokens
+            .retain(|_, g| (g.group, g.rank) != (group, rank));
+        Some(r)
+    }
+}
+
+/// One grant of one rank here. A ring slot is granted again and again, so
+/// the slot alone does not say whose bytes arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrantId {
+    group: u64,
+    rank: u32,
+    slot: u32,
+    seq: u64,
+}
+
+/// How a filled slot reaches its rank host.
+enum Arrival<'a> {
+    /// The source's NIC wrote it; the landing brings the grant's token.
+    Rdma(u32),
+    /// Its bytes, still to be written into the ring.
+    Rpc(GrantId, Src, &'a [u8]),
 }
 
 #[derive(Default)]
@@ -539,8 +564,10 @@ struct State {
     early: HashMap<(u64, StoreId, u32), Vec<Grant>>,
     /// Loads this host was the hub of, for status (`push_record`).
     history: crate::push_record::History,
-    /// Landing tokens' rank ids → the rank they belong to.
-    tokens: HashMap<u32, (u64, u32)>,
+    /// Which grant each RDMA landing token names: every grant with a target
+    /// has a token of its own (ADR-100). Kept until its write lands or its
+    /// rank leaves, so a token whose grant is over names nothing current.
+    tokens: HashMap<u32, GrantId>,
     next_token: u32,
     /// Bytes granted to sources and not yet landed, over every rank on this
     /// host: kept within the incast budget, as reads are (ADR-032). Six
@@ -901,7 +928,15 @@ impl Push {
                     slot,
                     seq,
                     bytes,
-                } => me.slot_rpc(group, rank, source, slot, seq, &bytes),
+                } => {
+                    let id = GrantId {
+                        group,
+                        rank,
+                        slot,
+                        seq,
+                    };
+                    me.arrive(Arrival::Rpc(id, source, &bytes))
+                }
                 PushMsg::SourceDone {
                     group,
                     source,
@@ -1824,7 +1859,6 @@ impl Push {
                 budget: 64 << 20,
                 next_seq: 0,
                 rdma: None,
-                token_id: 0,
                 sources: Vec::new(),
                 wants: HashMap::new(),
                 landed_from: HashMap::new(),
@@ -1884,15 +1918,6 @@ impl Push {
             r.joined_at = Some(tokio::time::Instant::now());
             (r.hub, b)
         };
-        {
-            let mut st = self.state.lock();
-            st.next_token = (st.next_token + 1) % (1 << 19);
-            let id = st.next_token;
-            st.tokens.insert(id, (group, rank));
-            if let Some(r) = st.ranks.get_mut(&(group, rank)) {
-                r.token_id = id;
-            }
-        }
         self.send(
             hub,
             PushMsg::Joined {
@@ -1975,8 +2000,15 @@ impl Push {
         let mut out: Vec<(Src, Vec<Grant>)> = Vec::new();
         {
             let mut st = self.state.lock();
-            let mut granted = st.granted_bytes;
-            let Some(r) = st.ranks.get_mut(&(group, rank)) else {
+            let State {
+                ranks,
+                tokens,
+                next_token,
+                granted_bytes,
+                ..
+            } = &mut *st;
+            let mut granted = *granted_bytes;
+            let Some(r) = ranks.get_mut(&(group, rank)) else {
                 return;
             };
             let (budget, floor_n) = (r.budget, r.floor_n);
@@ -2023,10 +2055,23 @@ impl Push {
                 if is_floor {
                     r.floor.insert(slot);
                 }
-                let target = r
-                    .rdma
-                    .as_ref()
-                    .map(|ring| ring.target(slot as u64 * slot_bytes, r.token_id << 12 | slot));
+                let target = r.rdma.as_ref().map(|ring| {
+                    // 31 bits; one still named by a live rank is skipped.
+                    let token = loop {
+                        *next_token = (*next_token + 1) & (u32::MAX >> 1);
+                        if !tokens.contains_key(next_token) {
+                            break *next_token;
+                        }
+                    };
+                    let id = GrantId {
+                        group,
+                        rank,
+                        slot,
+                        seq,
+                    };
+                    tokens.insert(token, id);
+                    ring.target(slot as u64 * slot_bytes, token)
+                });
                 let g = Grant { slot, seq, target };
                 match out.iter_mut().find(|(n, _)| *n == s) {
                     Some((_, v)) => v.push(g),
@@ -2036,7 +2081,7 @@ impl Push {
                     granted += slot_bytes;
                 }
             }
-            st.granted_bytes = granted;
+            *granted_bytes = granted;
         }
         for (src, grants) in out {
             let me = self.clone();
@@ -2059,54 +2104,58 @@ impl Push {
         }
     }
 
-    /// A slot sent by RPC for ring slot `slot`: written into the ring here.
-    /// A source sends by RPC when its RDMA write reported failure, but the
-    /// write may have landed all the same (the ack was lost, then the lane
-    /// failed): a fill for a grant already filled is a duplicate and is
-    /// dropped, never written over the slot's next fill.
-    fn slot_rpc(
-        self: &Arc<Self>,
-        group: u64,
-        rank: u32,
-        source: Src,
-        slot: u32,
-        seq: u64,
-        bytes: &[u8],
-    ) -> NestResult<()> {
-        {
-            let st = self.state.lock();
-            let r = st
-                .ranks
-                .get(&(group, rank))
-                .ok_or_else(|| invalid("no such rank here"))?;
-            if r.granted.get(&slot) != Some(&(source, seq)) {
-                if seq < r.next_seq {
-                    tracing::debug!(group, rank, slot, seq, "push slot already landed by RDMA");
-                    return Ok(());
-                }
-                return Err(invalid("a slot without a credit"));
-            }
-            r.ring
-                .as_ref()
-                .ok_or_else(|| invalid("rank not joined"))?
-                .write_slot(slot, bytes)?;
-        }
-        self.landed(group, rank, slot)
-    }
-
-    /// Ring slot `slot` of `rank` holds a slot (written by RPC above, or by
-    /// a source's NIC): check it, then tell the engine.
-    fn landed(self: &Arc<Self>, group: u64, rank: u32, slot: u32) -> NestResult<()> {
-        let (hub, delivered, complete, report) = {
-            let mut st = self.state.lock();
+    /// A filled slot has arrived for one grant (ADR-100): write it if it
+    /// came by RPC, check it, count it and hand it to the engine, all under
+    /// one lock. Nothing happens unless the grant it names still holds the
+    /// slot. A source sends by RPC when its RDMA write reported failure, but
+    /// the write may have landed all the same (the ack was lost, then the
+    /// lane failed), so one grant can be filled twice, in either order, and
+    /// the slot may be granted again before the second arrives. Its bytes
+    /// must then not be written over the next fill, nor counted as it.
+    fn arrive(self: &Arc<Self>, arrival: Arrival) -> NestResult<()> {
+        let (group, rank, hub, delivered, complete, report) = {
+            let mut guard = self.state.lock();
+            let st = &mut *guard;
+            let (id, sent) = match arrival {
+                Arrival::Rdma(token) => match st.tokens.remove(&token) {
+                    Some(id) => (id, None),
+                    None => {
+                        tracing::debug!(token, "push landing for a rank that left");
+                        return Ok(());
+                    }
+                },
+                Arrival::Rpc(id, source, bytes) => (id, Some((source, bytes))),
+            };
+            let GrantId {
+                group,
+                rank,
+                slot,
+                seq,
+            } = id;
             let r = st
                 .ranks
                 .get_mut(&(group, rank))
                 .ok_or_else(|| invalid("no such rank here"))?;
             let ring = r.ring.clone().ok_or_else(|| invalid("rank not joined"))?;
-            let Some((from, _)) = r.granted.remove(&slot) else {
-                return Err(invalid("a slot without a credit"));
+            let from = match r.granted.get(&slot) {
+                Some(&(from, s)) if s == seq && sent.is_none_or(|(by, _)| by == from) => from,
+                _ if seq < r.next_seq => {
+                    tracing::debug!(
+                        group,
+                        rank,
+                        slot,
+                        seq,
+                        rdma = sent.is_none(),
+                        "push slot arrived again; dropped"
+                    );
+                    return Ok(());
+                }
+                _ => return Err(invalid("a slot without a credit")),
             };
+            if let Some((_, bytes)) = sent {
+                ring.write_slot(slot, bytes)?;
+            }
+            r.granted.remove(&slot);
             *r.landed_from.entry(from).or_default() += 1;
             // The slot is no longer in flight: its budget is free (a floor
             // grant never took any).
@@ -2114,7 +2163,6 @@ impl Push {
                 let b = ring.slot_bytes as u64;
                 st.granted_bytes = st.granted_bytes.saturating_sub(b);
             }
-            let r = st.ranks.get_mut(&(group, rank)).expect("present");
             let p = match slot::parse(ring.slot(slot), r.arena) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2142,7 +2190,7 @@ impl Push {
             if report {
                 r.reported = r.bytes;
             }
-            (r.hub, r.bytes, complete, report)
+            (group, rank, r.hub, r.bytes, complete, report)
         };
         if report {
             self.report(group, rank, hub, delivered, complete);
@@ -2277,10 +2325,7 @@ impl Push {
 
     fn end_rank(&self, group: u64, rank: u32, reason: String) {
         let mut st = self.state.lock();
-        let removed = st.ranks.remove(&(group, rank));
-        if let Some(r) = &removed {
-            st.release_grants(r);
-        }
+        let removed = st.remove_rank(group, rank);
         drop(st);
         if let Some(r) = removed
             && let Some(e) = r.engine
@@ -2304,10 +2349,7 @@ impl Push {
             .copied()
             .collect();
         for k in ranks {
-            let removed = st.ranks.remove(&k);
-            if let Some(r) = &removed {
-                st.release_grants(r);
-            }
+            let removed = st.remove_rank(k.0, k.1);
             if let Some(r) = removed
                 && let Some(e) = r.engine
                 && !r.done_sent
@@ -2665,10 +2707,7 @@ impl Push {
         if let Some((g, r)) = owns_rank {
             let unfinished = {
                 let mut st = self.state.lock();
-                let rs = st.ranks.remove(&(g, r));
-                if let Some(rs) = &rs {
-                    st.release_grants(rs);
-                }
+                let rs = st.remove_rank(g, r);
                 rs.and_then(|rs| (!rs.done_sent).then_some(rs.hub))
             };
             if let Some(hub) = unfinished {
@@ -3151,19 +3190,15 @@ pub(crate) struct Landings(std::sync::Weak<Push>, tokio::runtime::Handle);
 impl nest_fabric::push::PushSink for Landings {
     fn landed(&self, token: u32, _len: u32) {
         let Some(p) = self.0.upgrade() else { return };
-        let Some((group, rank)) = p.state.lock().tokens.get(&(token >> 12)).copied() else {
-            tracing::debug!(token, "push landing for an unknown rank");
-            return;
-        };
-        tracing::trace!(token, group, rank, "push landed");
+        tracing::trace!(token, "push landed");
         // Off the completion thread: checking takes locks and may send.
         self.1.spawn(async move {
             let delay = p.landing_delay_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-            if let Err(e) = p.landed(group, rank, token & 0xfff) {
-                tracing::warn!(error = %e, group, rank, "bad push slot");
+            if let Err(e) = p.arrive(Arrival::Rdma(token)) {
+                tracing::warn!(error = %e, token, "bad push slot");
             }
         });
     }
@@ -3267,7 +3302,6 @@ mod tests {
             budget: 64 << 20,
             next_seq: 0,
             rdma: None,
-            token_id: 0,
             sources: Vec::new(),
             wants: HashMap::new(),
             landed_from: HashMap::new(),
