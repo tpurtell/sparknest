@@ -499,3 +499,86 @@ async fn a_source_lost_during_the_load_fails_it_by_name() {
     let (_, out) = again.await.unwrap().unwrap();
     assert!(out[0] == a);
 }
+
+/// A host that answers only when asked again, for a file nobody else has,
+/// is a source for the others too, before a copy that is farther away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_holder_that_answers_late_serves_every_file_it_has() {
+    let (c, h) = ready().await;
+    let (a, b) = (pattern(2 << 20, 14), pattern(2 << 20, 15));
+    sealed(&c, h.source, &[4], "a.bin", &a).await;
+    sealed(&c, h.source, &[], "b.bin", &b).await;
+    let by = Duration::from_secs(12);
+    let filter = c.node(h.source).rpc.filter().clone();
+    filter.slow(NodeId(h.hub), nest_rpc::service::DATA, by);
+    let files = [("a.bin", a.len()), ("b.bin", b.len())];
+    let load = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    );
+    let (forecast, out) = load.await.unwrap().unwrap();
+    assert_eq!(stores(&forecast), vec![format!("n{}", h.source)]);
+    assert!(out[0] == share(&[&a, &b], 1, 0));
+}
+
+/// Nothing before the streaming may hang: a step of planning that does not
+/// come back ends the load in time, on the hub and for the ranks, although
+/// the engine is told all the while that it is being prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn planning_that_hangs_ends_the_load() {
+    let (c, h) = ready().await;
+    let a = pattern(2 << 20, 16);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let files = [("a.bin", a.len())];
+    let (none, hangs) = (Duration::ZERO, Duration::from_secs(12));
+    // Files are ordered only with a lookahead.
+    let ahead = nest_types::Setting::PushReorderLookahead;
+    let set = nest_meta::Command::SetSetting {
+        name: ahead.name().into(),
+        value: Some(8),
+    };
+    c.node(h.hub).meta.propose(set).await.unwrap();
+    c.eventually("the lookahead applies", Duration::from_secs(5), |c| {
+        c.node(h.hub).vfs.setting(ahead) == 8
+    })
+    .await;
+    let hub = c.node(h.hub).push.clone();
+    let load = || {
+        push(
+            &c,
+            h.hub,
+            &[h.rank],
+            &files,
+            Duration::ZERO,
+            &Default::default(),
+        )
+    };
+    for (resolve, reorder) in [(hangs, none), (none, hangs)] {
+        hub.slow_plans(Some(nest_data::push::SlowPlans {
+            resolve,
+            reorder,
+            limit: Duration::from_secs(2),
+        }));
+        let t = std::time::Instant::now();
+        let e = load().await.unwrap().unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+        assert!(e.contains("not planned in time"), "{e}");
+        c.eventually(
+            "the group is gone everywhere",
+            Duration::from_secs(5),
+            |c| {
+                c.running()
+                    .iter()
+                    .all(|n| c.node(*n).push.groups().is_empty())
+            },
+        )
+        .await;
+    }
+    hub.slow_plans(None);
+    let (_, out) = load().await.unwrap().unwrap();
+    assert!(out[0] == a);
+}

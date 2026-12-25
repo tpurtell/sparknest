@@ -10,9 +10,9 @@ also with a healthy copy elsewhere, and then failed as a whole (CuteAFD
 #583). The hub now asks the holders at Start and takes the nearest copies
 that answer, off-grid ones included; a slow answer counts (up to 10 s, 20 s
 more for the only holder). The stall clock runs only while a load streams,
-and the engine hears from the hub while it plans. A source lost during the
-load still ends it, by name. Eight new tests. Not yet run between real
-hosts. Only the hub needs it.
+the engine hears from the hub while it plans, and planning that hangs ends
+the load. A source lost during the load still ends it, by name. Ten new
+tests. Not yet run between real hosts. Only the hub needs it.
 
 ## 2026-12-25 — A push slot that arrives twice counts once (ADR-100)
 

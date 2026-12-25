@@ -3675,8 +3675,19 @@ CuteAFD does, refuses such a load.
   with the one the slot has now, write the bytes (RPC), book it, tell the
   engine. An arrival whose grant is over changes nothing.
 - A slot is not granted again while an RPC copy is written into it (same
-  lock). For RDMA this rests, as before, on the source putting its queue
-  pair into the error state before it falls back to RPC.
+  lock).
+
+**Scope: late notifications, not late writes.** This settles whose bytes an
+arrival counts for when the news of it comes late or twice. It does not stop
+a write still on its way. A source whose write got no completion in 30 s
+sends the slot by RPC once the lane has failed, and that is not yet proof
+that its NIC is done: another failure of the same lane may have marked it
+dead without having put the queue pair into the error state yet, and that
+call's result is not checked. Such a write could still change a slot after
+it was granted again, without any arrival to refuse. The risk is older than
+this decision and lies with the source, so it stays with every source on any
+version up to this one. It has a ticket of its own (CuteAFD #1276): an
+uncertain end of a posted write is to fail the load.
 
 **Compatibility.** No message changes: a source only returns the token. Only
 rank hosts need the new version, and old and new hosts mix.
@@ -3713,15 +3724,17 @@ rhea and an off-grid host held was never tried at the off-grid host (CuteAFD
   handshake that took too long or an off-grid host that has not dialled in,
   is asked again until then. The holders of a file none of which answered
   are asked again in the same way, for 20 s. Only then is the load refused,
-  naming the file and its holders. The price: with a holder switched off,
-  each load starts about 5 s later, and 10 s with an off-grid one, which has
-  no address to find empty.
-- **Limits of their own.** Planning may take 60 s, then the ranks 60 s to
-  join. The stall clock (30 s) starts when the sources are told to stream;
-  it used to run from Create, so a late Start or slow planning could count
-  as a stall. Until Planned the hub sends its engine a Progress every 5 s:
-  clients skip it, but it renews their wait (CuteAFD gives up on 30 s of
-  silence).
+  naming the file and its holders. A host that answers only then serves
+  every file it holds, not just that one. The price: with a holder switched
+  off, each load starts about 5 s later, and 10 s with an off-grid one,
+  which has no address to find empty.
+- **Limits of their own.** Resolving the files and asking their holders may
+  take 60 s together, then the ranks 60 s to join, then ordering the files
+  60 s; a step that takes longer ends the load, also when it hangs. The
+  stall clock (30 s) starts when the sources are told to stream; it used to
+  run from Create, so a late Start or slow planning could count as a stall.
+  Until Planned the hub sends its engine a Progress every 5 s: clients skip
+  it, but it renews their wait (CuteAFD gives up on 30 s of silence).
 - **A source lost during the load ends it**, as before; the reason now names
   the source. The engine starts again, and the new plan leaves that host
   out.
@@ -3742,4 +3755,5 @@ refuse a load that works.
 beside a live one, only an off-grid copy left, no copy left, a holder that
 takes 4 s to answer (used before a farther copy), 12 s (the only one: used)
 or cannot finish a handshake while loaded, a late Start with a holder that
-answers the second time only, and a source lost during the load.
+answers the second time only, the same holder with files that also have a
+farther copy, planning that hangs, and a source lost during the load.

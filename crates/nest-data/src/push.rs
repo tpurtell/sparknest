@@ -52,9 +52,10 @@ const PROGRESS_LOG: Duration = Duration::from_secs(30);
 /// How long `Start` waits for every rank to join.
 const JOIN_WAIT: Duration = Duration::from_secs(60);
 
-/// How long planning may take, `PING` and `PING_AGAIN` included. Planning
-/// and the wait for joins have these limits of their own; `STALL` is for
-/// streaming, and its clock starts there (ADR-101).
+/// How long planning may take: resolving the files and asking their holders
+/// (`PING` and `PING_AGAIN` included), and again, once every rank joined,
+/// ordering them. With `JOIN_WAIT` that bounds all there is before the
+/// streaming, where `STALL` takes over (ADR-101).
 const PLAN_WAIT: Duration = Duration::from_secs(60);
 
 /// How often the coordinator hears that its `Start` is being worked on:
@@ -562,6 +563,10 @@ struct GrantId {
     seq: u64,
 }
 
+fn not_planned() -> NestError {
+    NestError::Unavailable("the load was not planned in time".into())
+}
+
 /// Stops `Push::keep_waiting` when dropped.
 struct KeepWaiting(tokio::task::JoinHandle<()>);
 
@@ -626,6 +631,17 @@ pub struct Push {
     /// Tests: hold each RDMA landing this many milliseconds before it is
     /// handed on, as when the completion thread falls behind.
     landing_delay_ms: AtomicU64,
+    /// Tests: how long resolving and ordering a plan take longer, and what
+    /// `PLAN_WAIT` is instead.
+    slow_plans: Mutex<Option<SlowPlans>>,
+}
+
+/// See `Push::slow_plans`.
+#[derive(Clone, Copy, Debug)]
+pub struct SlowPlans {
+    pub resolve: Duration,
+    pub reorder: Duration,
+    pub limit: Duration,
 }
 
 /// A file resolved at start: its current sealed generation, pinned for the
@@ -787,6 +803,7 @@ impl Push {
             rpc_slots: AtomicU64::new(0),
             lose_acks: AtomicU64::new(0),
             landing_delay_ms: AtomicU64::new(0),
+            slow_plans: Default::default(),
         });
         vfs.rpc().register(
             nest_rpc::service::PUSH,
@@ -819,6 +836,31 @@ impl Push {
     /// although they landed (each is then sent again by RPC).
     pub fn lose_rdma_acks(&self, n: u64) {
         self.lose_acks.store(n, Ordering::Relaxed);
+    }
+
+    /// Tests: plan slowly, under another limit.
+    pub fn slow_plans(&self, s: Option<SlowPlans>) {
+        *self.slow_plans.lock() = s;
+    }
+
+    /// Run a blocking step of planning, for at most until `by`. A step that
+    /// is late goes on by itself and nobody waits for it: it only reads.
+    async fn plan_step<T: Send + 'static>(
+        &self,
+        by: tokio::time::Instant,
+        slower: Option<Duration>,
+        step: impl FnOnce() -> T + Send + 'static,
+    ) -> NestResult<T> {
+        let task = tokio::task::spawn_blocking(move || {
+            if let Some(d) = slower {
+                std::thread::sleep(d);
+            }
+            step()
+        });
+        tokio::time::timeout_at(by, task)
+            .await
+            .map_err(|_| not_planned())?
+            .map_err(|e| NestError::Io(e.to_string()))
     }
 
     /// Tests: hand each RDMA landing on only after `d`.
@@ -1209,20 +1251,17 @@ impl Push {
         };
         let all = hosts(resolved);
         let mut up = v.answering(all.iter().copied(), PING).await;
-        let mut stuck = Vec::new();
-        for (i, r) in resolved.iter_mut().enumerate() {
+        let mut again = std::collections::BTreeSet::new();
+        for r in resolved.iter_mut() {
             if !r.reachable(&up) {
-                stuck.push(i);
+                again.extend(r.copies.iter().map(|c| c.0.host));
             }
         }
-        if !stuck.is_empty() {
-            let again: std::collections::BTreeSet<NodeId> = stuck
-                .iter()
-                .flat_map(|i| resolved[*i].copies.iter().map(|c| c.0.host))
-                .collect();
+        if !again.is_empty() {
             up.extend(v.answering(again, PING_AGAIN).await);
-            for i in stuck {
-                let r = &mut resolved[i];
+            // Every file: a host that answered only now may also hold a
+            // nearer copy of one that had to make do without it.
+            for (i, r) in resolved.iter_mut().enumerate() {
                 if !r.reachable(&up) {
                     let mut names: Vec<String> =
                         r.copies.iter().map(|c| self.src_name(c.0)).collect();
@@ -1292,14 +1331,16 @@ impl Push {
                 g.joined_notify.clone(),
             )
         };
-        let planned_by = tokio::time::Instant::now() + PLAN_WAIT;
+        let slow = *self.slow_plans.lock();
+        let plan_wait = slow.map_or(PLAN_WAIT, |s| s.limit);
+        let planned_by = tokio::time::Instant::now() + plan_wait;
         let starting = self.keep_waiting(group);
         let mut resolved = {
             let me2 = self.clone();
             let files = plan.files.clone();
-            tokio::task::spawn_blocking(move || me2.resolve(&files))
-                .await
-                .map_err(|e| NestError::Io(e.to_string()))??
+            let slower = slow.map(|s| s.resolve);
+            self.plan_step(planned_by, slower, move || me2.resolve(&files))
+                .await??
         };
         let sizes: Vec<u64> = resolved.iter().map(|r| r.size).collect();
         let arenas: Vec<u64> = ranks.iter().map(|r| r.arena_bytes).collect();
@@ -1308,10 +1349,7 @@ impl Push {
             .map_err(|e| invalid(format!("plan: {e}")))?;
         tokio::time::timeout_at(planned_by, self.reach(&plan.files, &mut resolved))
             .await
-            .map_err(|_| {
-                let s = PLAN_WAIT.as_secs();
-                NestError::Unavailable(format!("the load was not planned within {s} s"))
-            })??;
+            .map_err(|_| not_planned())??;
         let rates = self
             .vfs()
             .map(|v| v.balancer().store_rates())
@@ -1383,12 +1421,13 @@ impl Push {
                 .map(|fs| fs.iter().map(|f| f.index as usize).collect())
                 .collect();
             let (frb, n, sz) = (totals.file_rank_bytes.clone(), ranks.len(), sizes.clone());
-            let order = tokio::task::spawn_blocking(move || {
-                reorder(&mut order, &frb, n, &sz, &src_rates, lookahead);
-                order
-            })
-            .await
-            .map_err(|e| NestError::Io(e.to_string()))?;
+            let ordered_by = tokio::time::Instant::now() + plan_wait;
+            let order = self
+                .plan_step(ordered_by, slow.map(|s| s.reorder), move || {
+                    reorder(&mut order, &frb, n, &sz, &src_rates, lookahead);
+                    order
+                })
+                .await?;
             for (s, ord) in srcs.iter().zip(order) {
                 let fs = by_source.get_mut(s).expect("a source");
                 let mut by_index: HashMap<u32, SourceFile> =
