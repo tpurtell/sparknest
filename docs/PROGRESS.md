@@ -3,6 +3,67 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Version 0.10.2: release notes
+
+The Hugging Face hub's small files are on every fabric host, and copies,
+backups and archives no longer get in each other's way. The metadata and
+Raft formats are those of 0.10.0: hosts can be upgraded one at a time from
+0.10.0 or 0.10.1, and can go back.
+
+### Small files (ADR-103)
+
+- Files of the hub up to 32 MiB (tokenizers, templates, configs) get a copy
+  on every fabric host by themselves, 10 s after they settle or a host comes
+  back. Plans, evictions and offloads leave these copies alone.
+- `nest small-files` lists the files lacking copies, `--repair` makes them
+  now. Read errors and `nest where` name the hosts to bring back.
+- The leader makes the copies, and only onto hosts on its own version or
+  later. The size is the setting `small-file-mib` (0: off).
+
+### Copies and writes
+
+- `nest replicate` to several hosts finishes every host's part and reports
+  the ones that failed. One host failing to start no longer ends the job
+  while the others copy on unwatched.
+- A file whose only copy is on another host's extra disk can be written:
+  that host first moves the copy to its primary disk. It needs the new
+  version.
+- Only one operation at a time installs, replaces or deletes an unlisted
+  object (ADR-103).
+- `nest hf import` and `nest import` take another revision whose blobs are
+  in the hub's shared store. Jobs with failed files end as failed.
+- A push ends at once and names the source when a posted RDMA write fails
+  (ADR-102). Every source needs the new version.
+
+### Backups and archives
+
+- Deleting a backup no longer removes objects of a backup being written to
+  the same archive. One backup, restore or deletion runs per archive; a
+  second one is refused as busy, to be tried again later. The archive's
+  filesystem must support file locks.
+- An archive with several gateways no longer loses a copy that one gateway
+  lists again while another retires it (ADR-104). All its gateways need the
+  new version: until then, no copies into it and no deletions from it.
+- `nest fsck` on a gateway reports claims older than an hour that a crash
+  may have left. It never removes them.
+
+### Hosts on different versions
+
+- New on the wire is one request, `PrepareOwner`. A host on 0.10.0 or 0.10.1
+  answers it with an error and changes nothing: the write fails, as such
+  writes could before. Nothing new is stored in the metadata or the log
+  except `small-file-mib`, once somebody sets it.
+- While a host is older, or down, the newer ones refuse to change a cluster
+  setting, `small-file-mib` included. Its default applies meanwhile.
+
+Known limits:
+
+- While a host restarts, reads on other hosts of files only it holds fail at
+  once (EIO) instead of waiting for it (ADR-099, since 0.10.1). Restart a
+  host when nothing reads, on any host.
+- `nest disk add` can report that the path is not usable as a disk if the
+  host has not yet applied the registration. Run it again.
+
 ## 2026-12-26 — Archive claim diagnostics (ADR-104)
 
 On a gateway, `nest fsck` reports old claims even when no new copy
