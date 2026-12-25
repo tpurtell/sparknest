@@ -14,6 +14,7 @@
 //!   owner-routed writes and whole-file transfers.
 
 pub mod balance;
+mod claim;
 pub mod diskprobe;
 pub mod fsck;
 mod local;
@@ -27,6 +28,7 @@ mod session;
 pub mod usage;
 pub mod vfs;
 
+pub use claim::{Claim, Found};
 pub use local::{
     ARCHIVE_STORE_BASE, Archive, ArchiveConfig, DISK_TRANSFERS, DataNode, DataOptions, DiskConfig,
     HOLD_FILE, HOST_MARKER, ReconcileReport, ReleaseReport, is_archive,

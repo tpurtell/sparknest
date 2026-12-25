@@ -13,7 +13,7 @@
 //! (file, generation) is exact without hashing (ADR-008). Later writes and
 //! deletes in the live namespace never touch any of this.
 
-use nest_data::Vfs;
+use nest_data::{Claim, Vfs};
 use nest_meta::{Command, Reply, query};
 use nest_store::{ObjectKey, ObjectStore};
 use nest_types::{
@@ -458,18 +458,26 @@ pub async fn restore(
                     ObjectKey::new(e.file, e.generation),
                     ObjectKey::new(first, Generation(1)),
                 );
-                let (src, dstore) = (area.objects.clone(), vfs.data().store().clone());
-                let copied = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                let d = vfs.data();
+                let claim = d
+                    .try_claim(me.live_store(), d.store(), to)
+                    .expect("a new file id");
+                let src = area.objects.clone();
+                let copied = tokio::task::spawn_blocking(move || -> std::io::Result<Claim> {
                     let r = src.open_read(from)?;
-                    let st = dstore.begin_staging(to)?;
+                    let st = claim.dest().begin_staging(to)?;
                     std::io::copy(&mut &r, &mut st.file())?;
-                    dstore.commit_staging(st).map(|_| ())
+                    claim.dest().commit_staging(st)?;
+                    claim.installed();
+                    Ok(claim)
                 })
                 .await
                 .expect("blocking task");
                 let r = match copied {
-                    Ok(()) => meta
-                        .propose(Command::Import {
+                    // Refused, the object goes; without an answer it stays,
+                    // since the commit may still come.
+                    Ok(claim) => {
+                        let import = Command::Import {
                             parent,
                             name: name.as_bytes().to_vec(),
                             file: first,
@@ -479,9 +487,11 @@ pub async fn restore(
                             node: me,
                             sealed: e.sealed,
                             now: Timestamp::now(),
-                        })
-                        .await
-                        .map(|_| ()),
+                        };
+                        d.publish(vec![(Arc::new(claim), import)])
+                            .await
+                            .and_then(|mut r| r.pop().expect("an answer per file"))
+                    }
                     Err(err) => Err(io(err)),
                 };
                 let mut p = progress.lock();
@@ -490,7 +500,6 @@ pub async fn restore(
                     p.done_bytes += e.size;
                 }
                 if let Err(err) = r {
-                    let _ = vfs.data().store().delete(to);
                     p.failed.push((e.file, format!("{}: {err}", e.path)));
                 }
             }

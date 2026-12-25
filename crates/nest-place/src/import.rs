@@ -19,7 +19,7 @@
 //! committed together with the archive's copy and without one here.
 
 use crate::selector;
-use nest_data::{Archive, Vfs};
+use nest_data::{Archive, Claim, Found, Vfs};
 use nest_meta::{Command, Reply, SealPolicy, query};
 use nest_store::ObjectKey;
 use nest_types::{FileId, FileKind, NestError, NestResult, StoreId, Timestamp};
@@ -556,13 +556,22 @@ async fn flush(
     };
     let srcs: Vec<PathBuf> = batch.iter().map(|p| p.src.clone()).collect();
     let pr = progress.clone();
-    let sts = stores.clone();
-    let linked: Vec<Result<(usize, bool), String>> = tokio::task::spawn_blocking(move || {
+    let (sts, d, on) = (stores, vfs.data().clone(), ids.clone());
+    type Linked = Result<(usize, bool, Arc<Claim>), String>;
+    let linked: Vec<Linked> = tokio::task::spawn_blocking(move || {
         srcs.iter()
             .enumerate()
             .map(|(i, s)| {
                 let key = ObjectKey::new(FileId(first.0 + i as u64), nest_types::Generation(1));
-                place_any(&sts, copy_into, s, key, copy, &pr)
+                let mut claims: Vec<Claim> = on
+                    .iter()
+                    .zip(&sts)
+                    .map(|(id, st)| d.try_claim(*id, st, key).expect("a new file id"))
+                    .collect();
+                let (into, copied) = place_any(&sts, copy_into, s, key, copy, &pr)?;
+                let claim = claims.swap_remove(into);
+                claim.installed();
+                Ok((into, copied, Arc::new(claim)))
             })
             .collect()
     })
@@ -573,7 +582,7 @@ async fn flush(
     let mut idx = Vec::new();
     for (i, (p, l)) in batch.iter().zip(&linked).enumerate() {
         match l {
-            Ok((into, _)) => {
+            Ok((into, _, claim)) => {
                 let file = FileId(first.0 + i as u64);
                 let into = ids[*into];
                 let import = Command::Import {
@@ -587,7 +596,7 @@ async fn flush(
                     sealed: p.seal,
                     now,
                 };
-                cmds.push(if into == me.live_store() {
+                let cmd = if into == me.live_store() {
                     import
                 } else {
                     // Import records a copy on this host's primary; in the
@@ -610,7 +619,8 @@ async fn flush(
                             allow_last: false,
                         },
                     ])
-                });
+                };
+                cmds.push((claim.clone(), cmd));
                 idx.push(i);
             }
             Err(e) => progress.lock().errors.push(e.clone()),
@@ -619,30 +629,15 @@ async fn flush(
     if cmds.is_empty() {
         return Ok(());
     }
-    let results = match meta.propose(Command::Batch(cmds)).await? {
-        // A nested batch fails as a whole on its first failure (it is one
-        // command): report that failure.
-        Reply::Batch(r) => r
-            .into_iter()
-            .map(|r| match r {
-                Ok(Reply::Batch(inner)) => inner
-                    .into_iter()
-                    .find(Result::is_err)
-                    .unwrap_or(Ok(Reply::Done)),
-                other => other,
-            })
-            .collect::<Vec<_>>(),
-        other => return Err(NestError::Io(format!("unexpected {other:?}"))),
-    };
+    // Refused ones are deleted; without an answer all stay, since the
+    // commit may still come.
+    let results = vfs.data().publish(cmds).await?;
     let mut to_unlink = Vec::new();
-    let mut to_drop = Vec::new();
     {
         let mut pr = progress.lock();
         for (r, i) in results.into_iter().zip(idx) {
             let p = &batch[i];
-            let key = ObjectKey::new(FileId(first.0 + i as u64), nest_types::Generation(1));
-            let copied = matches!(linked[i], Ok((_, true)));
-            let into = linked[i].as_ref().map_or(0, |(x, _)| *x);
+            let copied = matches!(linked[i], Ok((_, true, _)));
             match r {
                 Ok(_) => {
                     pr.files += 1;
@@ -654,21 +649,12 @@ async fn flush(
                         to_unlink.push(p.src.clone());
                     }
                 }
-                Err(NestError::Exists) => {
-                    pr.skipped += 1;
-                    to_drop.push((into, key));
-                }
-                Err(e) => {
-                    pr.errors.push(format!("{}: {e}", p.src.display()));
-                    to_drop.push((into, key));
-                }
+                Err(NestError::Exists) => pr.skipped += 1,
+                Err(e) => pr.errors.push(format!("{}: {e}", p.src.display())),
             }
         }
     }
     tokio::task::spawn_blocking(move || {
-        for (into, k) in to_drop {
-            let _ = stores[into].delete(k);
-        }
         for s in to_unlink {
             let _ = std::fs::remove_file(s);
         }
@@ -680,7 +666,8 @@ async fn flush(
 
 /// `adopt_local` for an archive: `src` becomes the archive's copy of
 /// `file` (linked from the archive's filesystem, else copied with `copy`).
-/// Ok(false) when the archive already has it.
+/// Ok(false) when the archive already has it. An object left there by an
+/// earlier run is replaced, unless another gateway may have written it.
 async fn adopt_archive(
     vfs: &Vfs,
     a: &Arc<Archive>,
@@ -705,23 +692,24 @@ async fn adopt_archive(
             size, attr.size
         )));
     }
-    let held = vfs
-        .data()
-        .with_reader(|c| query::has_live_replica(c, file, attr.generation, a.id))
-        .map_err(sql)?;
-    if held {
-        return Ok(false);
-    }
     let key = ObjectKey::new(file, attr.generation);
-    let (store, src, pr) = (a.store.clone(), src.to_path_buf(), progress.clone());
-    tokio::task::spawn_blocking(move || {
-        let _ = store.delete(key);
-        place(&store, &src, key, copy, &pr)
-    })
-    .await
-    .map_err(|e| NestError::Io(e.to_string()))?
-    .map_err(NestError::Io)?;
-    vfs.publish_object(&attr, a.id, a.store.clone()).await?;
+    let claim = Arc::new(vfs.data().claim(a.id, &a.store, key).await);
+    match vfs.data().look(&claim, true).await? {
+        Found::Listed => return Ok(false),
+        Found::Unanswered => {}
+        Found::Nothing => {
+            let (c, src, pr) = (claim.clone(), src.to_path_buf(), progress.clone());
+            tokio::task::spawn_blocking(move || {
+                place(c.dest(), &src, key, copy, &pr)?;
+                c.installed();
+                Ok(())
+            })
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?
+            .map_err(NestError::Io)?;
+        }
+    }
+    vfs.data().publish_copy(claim).await?;
     Ok(true)
 }
 

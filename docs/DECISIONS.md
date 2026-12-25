@@ -3820,17 +3820,26 @@ model by size leaves each small file on one host like any other.
    reason; offloads and spread imports leave them on the fabric hosts.
 5. **Replicating small files groups the commits**: up to 256 files or
    256 MiB are copied, then listed by one `Batch` of `PublishReplica`, for
-   every replicate job. A file two jobs want on one host is copied by the
-   first; the other looks again afterwards. Files over 32 MiB are listed
+   every replicate job. Files over 32 MiB are listed
    one by one, as before. A file that has another size by then than in the
    plan is refused and left to the next pass: the room and the group were
    reckoned without it.
-   A copy's bytes are deleted only when the state machine refuses it. When
-   the commit's answer is lost (ADR-013) they stay, since the commit may
-   still come; the next try publishes them, and what is never listed goes
-   at the host's next start like any unlisted object (an archive store has
-   no such sweep). This now holds for single copies and adopted files too.
-   A copy abandoned before that takes its object with it.
+   **An unlisted object has one owner** (`claim.rs`): its key says which
+   bytes it holds, not who put it there. In a daemon one claim per store
+   and object lasts from before the object is put in place until it is
+   listed, refused or gone. Copies alone and in groups, adopted files,
+   imports, backup restores, the sweeps, evictions and `nest fsck` all take
+   it, and only its holder installs, replaces or deletes. A thread still
+   finishing an abandoned copy keeps the claim, then takes its object along.
+   Whoever finds a claim waits, then looks again; sweeps and fsck pass on.
+   When the commit's answer is lost (ADR-013) the object stays, since the
+   commit may still come: it is only ever published again. What is never
+   listed goes at the host's next start like any unlisted object.
+   An archive has no such sweep: its only gateway replaces what an earlier
+   run left there. In an archive with several gateways an unlisted object
+   may be another gateway's, so it is deleted or replaced only after a
+   refusal; a copy that meets one fails, naming the archive, the object's
+   path and what to check before removing it by hand.
 6. **Older hosts get no copies from the rule**: they would commit one entry
    per file. They get them once upgraded. No message, persisted type or
    schema changes.

@@ -18,6 +18,7 @@
 //! - a file this host was writing when the previous run ended is finalized
 //!   with the size found on disk (startup only).
 
+use crate::claim::Claim;
 use crate::vfs::Vfs;
 use nest_meta::{Command, Reply, query};
 use nest_store::ObjectKey;
@@ -411,11 +412,13 @@ impl Vfs {
             if fresh {
                 continue;
             }
+            // Someone is putting it in place, or its publishing got no
+            // answer. Its age does not tell: a linked file keeps its own.
+            let Some(claim) = d.try_claim(live, &store, key).filter(|c| !c.unanswered()) else {
+                continue;
+            };
             // Re-check: a copy may have been published since we looked.
-            if self
-                .q(|c| query::has_live_replica(c, key.file, key.generation, live))
-                .unwrap_or(true)
-            {
+            if d.lists(live, key).unwrap_or(true) {
                 continue;
             }
             let note = self
@@ -448,7 +451,7 @@ impl Vfs {
                     },
                 },
                 (true, Orphans::Quarantine) => match self
-                    .quarantine(key, old_path(&previous, key.file), opts)
+                    .quarantine(&claim, old_path(&previous, key.file), opts)
                     .await
                 {
                     Ok(to) => Action::Quarantined { to },
@@ -539,6 +542,8 @@ impl Vfs {
                 }
                 _ => 0,
             };
+            // Once it is not listed any more, only we touch the object.
+            let claim = d.claim(live, &store, key).await;
             let action = if !opts.repair {
                 Action::Reported
             } else if other > 0 {
@@ -558,7 +563,7 @@ impl Vfs {
                         let _ = store.delete(key);
                         Action::Lost { to: None }
                     }
-                    Ok(()) => match self.quarantine(key, Some(path.clone()), opts).await {
+                    Ok(()) => match self.quarantine(&claim, Some(path.clone()), opts).await {
                         Ok(to) => Action::Lost { to: Some(to) },
                         Err(e) => {
                             tracing::warn!(?key, error = %e, "fsck: could not keep damaged bytes");
@@ -623,13 +628,15 @@ impl Vfs {
 
     /// Move an object into `/.lost+found/<stamp>/<host>/<path>` (or
     /// `.../unknown/<file>.<generation>` when no metadata knows its path) as
-    /// a new file; returns where it went.
+    /// a new file; returns where it went. Without an answer to that it stays
+    /// at the new place, which the metadata may come to list.
     async fn quarantine(
         &self,
-        key: ObjectKey,
+        claim: &Claim,
         path: Option<String>,
         opts: &FsckOptions,
     ) -> NestResult<String> {
+        let key = claim.key();
         let tag = format!("{:016x}.{:x}", key.file.0, key.generation.0);
         let mut parts: Vec<Vec<u8>> = vec![
             b".lost+found".to_vec(),
@@ -659,16 +666,22 @@ impl Vfs {
         } else {
             name
         };
-        let store = self.data().store().clone();
+        let store = claim.dest();
         let (size, mtime) = store.stat(key).map_err(io)?;
         let first = match self.propose(Command::ReserveFileIds { count: 1 }).await? {
             Reply::FileIds(f) => f,
             other => return Err(NestError::Io(format!("unexpected {other:?}"))),
         };
         let to = ObjectKey::new(first, Generation(1));
+        let live = self.me().live_store();
+        let moved = self
+            .data()
+            .try_claim(live, store, to)
+            .expect("a new file id");
         store.move_object(key, to).map_err(io)?;
+        moved.asked();
         let r = self
-            .propose(Command::Import {
+            .propose(Command::Batch(vec![Command::Import {
                 parent: dir,
                 name: name.clone(),
                 file: first,
@@ -678,10 +691,17 @@ impl Vfs {
                 node: self.me(),
                 sealed: false,
                 now: Timestamp::now(),
-            })
-            .await;
-        if let Err(e) = r {
+            }]))
+            .await?;
+        let refused = match r {
+            Reply::Batch(r) => r.into_iter().find_map(Result::err),
+            other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+        };
+        if refused.is_some() {
             let _ = store.move_object(to, key);
+        }
+        moved.settled();
+        if let Some(e) = refused {
             return Err(e);
         }
         let shown: Vec<String> = parts

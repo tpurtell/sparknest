@@ -1,3 +1,4 @@
+use crate::claim::{Claims, Removal};
 use nest_meta::{Effect, query};
 use nest_raft::{EffectHandler, MetaNode, SmEvent};
 use nest_store::{ObjectKey, ObjectStore};
@@ -11,6 +12,9 @@ use tokio::sync::{Notify, mpsc, watch};
 /// Object operations are sharded by file id so that operations on one file
 /// run in apply order while different files proceed in parallel.
 const SHARDS: usize = 8;
+
+/// How long until a deletion that found its object claimed looks again.
+const CLAIMED_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[derive(Debug)]
 enum ObjOp {
@@ -137,6 +141,8 @@ pub struct DataNode {
     /// Workers hold operations while reconciliation runs.
     gate: watch::Sender<bool>,
     pub(crate) st: Mutex<State>,
+    /// Who is at which unlisted object.
+    pub(crate) claims: Arc<Claims>,
     ready_notify: Notify,
     pub(crate) release_notify: Notify,
     /// Woken whenever locks are released anywhere in the cluster.
@@ -250,6 +256,7 @@ impl DataNode {
             shards: senders,
             gate,
             st: Mutex::new(State::default()),
+            claims: Arc::default(),
             ready_notify: Notify::new(),
             release_notify: Notify::new(),
             lock_notify: Notify::new(),
@@ -843,6 +850,20 @@ impl DataNode {
 
     fn on_effect(&self, e: &Effect) {
         let mine = self.id.live_store();
+        if let Effect::ReplicaPublished {
+            file,
+            generation,
+            store,
+        }
+        | Effect::ReplicaInvalidated {
+            file,
+            generation,
+            store,
+        } = e
+        {
+            let key = ObjectKey::new(*file, *generation);
+            self.claims.settled(*store, key);
+        }
         match e {
             // The archive is gone; its objects now belong to a host's store
             // and stay where they are (ADR-090).
@@ -861,10 +882,19 @@ impl DataNode {
                 if primary == Some(self.id)
                     && let Some(a) = self.archive(*store)
                 {
-                    let key = ObjectKey::new(*file, *generation);
+                    let (key, weak) = (ObjectKey::new(*file, *generation), self.weak.clone());
                     std::thread::spawn(move || {
-                        if let Err(e) = a.store.delete(key) {
-                            tracing::error!(?key, store = %a.name, error = %e, "deleting stale archive copy failed");
+                        while let Some(d) = weak.upgrade() {
+                            match d.remove_unlisted(a.id, &a.store, key) {
+                                Ok(Removal::Claimed) => {}
+                                Ok(_) => return,
+                                Err(e) => {
+                                    tracing::error!(?key, store = %a.name, error = %e, "deleting stale archive copy failed");
+                                    return;
+                                }
+                            }
+                            drop(d);
+                            std::thread::sleep(CLAIMED_RETRY);
                         }
                     });
                 }
@@ -945,8 +975,22 @@ impl DataNode {
                     self.st.lock().fenced.remove(&(store, key));
                     return;
                 };
-                match st.delete(key) {
-                    Ok(_) => {
+                match self.remove_unlisted(store, &st, key) {
+                    // Somebody is putting this copy here again, or was as
+                    // it was invalidated: look again when they are done.
+                    Ok(Removal::Claimed) => {
+                        let weak = self.weak.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(CLAIMED_RETRY).await;
+                            if let Some(d) = weak.upgrade() {
+                                d.submit(ObjOp::Delete(store, key));
+                            }
+                        });
+                    }
+                    Ok(Removal::Kept) => {
+                        self.st.lock().fenced.remove(&(store, key));
+                    }
+                    Ok(Removal::Removed) => {
                         self.deletions.fetch_add(1, Ordering::Relaxed);
                         self.st.lock().fenced.remove(&(store, key));
                     }
@@ -1026,11 +1070,11 @@ impl DataNode {
     /// Make the object directory agree with committed metadata. Runs with
     /// workers held so no queued operation interleaves with the scan.
     pub async fn reconcile(&self) -> anyhow::Result<ReconcileReport> {
-        let meta = self.meta().clone();
-        let store = self.store.clone();
+        let Some(d) = self.weak.upgrade() else {
+            anyhow::bail!("shutting down");
+        };
         let me = self.id;
         let disks: Vec<Arc<Archive>> = self.disks();
-        let m2 = meta.clone();
         let held = self.held();
         // Each usable disk first (ADR-073); copies on a disk that is not
         // mounted stay listed and unread until it is back. A disk keeps the
@@ -1039,10 +1083,9 @@ impl DataNode {
         let mut disk_missing = Vec::new();
         let mut on_disks: HashMap<ObjectKey, StoreId> = HashMap::new();
         let mut disk_report = ReconcileReport::default();
-        for d in disks {
-            let (m, st, id) = (m2.clone(), d.store.clone(), d.id);
-            match tokio::task::spawn_blocking(move || reconcile_disk(&m, &st, id, me, held)).await?
-            {
+        for disk in disks {
+            let (d, st, id) = (d.clone(), disk.store.clone(), disk.id);
+            match tokio::task::spawn_blocking(move || reconcile_disk(&d, &st, id, held)).await? {
                 Ok((r, working)) => {
                     disk_report.kept += r.kept;
                     disk_report.held += r.held;
@@ -1050,14 +1093,14 @@ impl DataNode {
                     disk_missing.extend(r.missing.into_iter().map(|k| (id, k)));
                     on_disks.extend(working.into_iter().map(|k| (k, id)));
                 }
-                Err(e) => tracing::error!(disk = %d.name, error = %e, "reconciling a disk failed"),
+                Err(e) => {
+                    tracing::error!(disk = %disk.name, error = %e, "reconciling a disk failed")
+                }
             }
         }
         let elsewhere: HashSet<ObjectKey> = on_disks.keys().copied().collect();
-        let mut report = tokio::task::spawn_blocking(move || {
-            reconcile_blocking(&meta, &store, me, &elsewhere, held)
-        })
-        .await??;
+        let mut report =
+            tokio::task::spawn_blocking(move || reconcile_blocking(&d, &elsewhere, held)).await??;
         report.kept += disk_report.kept;
         report.held += disk_report.held;
         self.held_objects
@@ -1245,13 +1288,12 @@ pub fn pick_by_room(room: &[(StoreId, u64)], policy: nest_types::NewFiles, roll:
 }
 
 fn reconcile_blocking(
-    meta: &MetaNode,
-    store: &ObjectStore,
-    me: NodeId,
+    d: &DataNode,
     elsewhere: &HashSet<ObjectKey>,
     held: bool,
 ) -> anyhow::Result<ReconcileReport> {
-    let c = meta.open_reader()?;
+    let (store, me) = (&d.store, d.id);
+    let c = d.meta().open_reader()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, me.live_store())?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
@@ -1294,9 +1336,11 @@ fn reconcile_blocking(
         {
         } else if held {
             report.held += 1;
-        } else {
-            store.delete(*k)?;
+        } else if d.remove_unlisted(me.live_store(), store, *k)? == Removal::Removed {
             report.deleted.push(*k);
+        } else {
+            // Not published yet, or since this looked.
+            report.kept += 1;
         }
     }
     for k in &expected {
@@ -1314,18 +1358,17 @@ fn reconcile_blocking(
 /// remove the rest, report what is missing. Returns the working objects
 /// found too.
 fn reconcile_disk(
-    meta: &MetaNode,
-    store: &ObjectStore,
+    d: &DataNode,
+    store: &Arc<ObjectStore>,
     id: StoreId,
-    me: NodeId,
     held: bool,
 ) -> anyhow::Result<(ReconcileReport, Vec<ObjectKey>)> {
-    let c = meta.open_reader()?;
+    let c = d.meta().open_reader()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, id)?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
         .collect();
-    let owned: HashSet<ObjectKey> = query::owned_by(&c, me)?
+    let owned: HashSet<ObjectKey> = query::owned_by(&c, d.id)?
         .into_iter()
         .map(|a| ObjectKey::new(a.id, a.generation))
         .collect();
@@ -1341,9 +1384,10 @@ fn reconcile_disk(
             working.push(*k);
         } else if held {
             report.held += 1;
-        } else {
-            store.delete(*k)?;
+        } else if d.remove_unlisted(id, store, *k)? == Removal::Removed {
             report.deleted.push(*k);
+        } else {
+            report.kept += 1;
         }
     }
     report.missing = expected.difference(&disk).copied().collect();

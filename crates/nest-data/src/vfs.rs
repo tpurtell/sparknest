@@ -23,6 +23,7 @@
 //!   sealed files may use kernel passthrough or the page cache.
 
 use crate::DataNode;
+use crate::claim::{Claim, Found};
 use crate::remote::{self, DataReq, DataResp, DataService, Writer};
 use nest_meta::{Command, Effect, LockKind, RenameFlags, Reply, query};
 use nest_store::ObjectKey;
@@ -345,112 +346,32 @@ enum ReadFailure {
     Offline(NestError),
 }
 
-/// An object just put in place that nothing lists. Deleted when dropped,
-/// so a copy abandoned at any point (also while a blocking thread is still
-/// finishing it) leaves nothing behind.
-struct Installed {
-    dest: Arc<nest_store::ObjectStore>,
-    key: ObjectKey,
-    keep: bool,
-}
-
-impl Installed {
-    fn new(dest: Arc<nest_store::ObjectStore>, key: ObjectKey) -> Installed {
-        let keep = false;
-        Installed { dest, key, keep }
-    }
-}
-
-impl Drop for Installed {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = self.dest.delete(self.key);
-        }
-    }
-}
-
-/// Objects whose publishing was asked for and not answered: the metadata
-/// may list them yet, so they are kept. True: the asking has ended without
-/// an answer, and the next copy of that file into that store uses the
-/// object. Gone from here once listed; what never is goes at this host's
-/// next start, as every unlisted object does.
-type Unanswered = Mutex<HashMap<(nest_types::StoreId, ObjectKey), bool>>;
-
 /// A complete copy in one of this host's stores that the metadata does not
 /// list yet; it is served once published (`Vfs::publish`).
 struct Staged {
-    object: Installed,
+    object: Arc<Claim>,
     size: u64,
-    store: nest_types::StoreId,
-    unanswered: Arc<Unanswered>,
     /// The transfer slots, held until this is dropped.
     slots: [Option<tokio::sync::OwnedSemaphorePermit>; 2],
 }
 
-impl Staged {
-    /// From here on the metadata may come to list the object.
-    fn asked(&mut self) -> Command {
-        let key = self.object.key;
-        self.object.keep = true;
-        self.unanswered.lock().insert((self.store, key), false);
-        Command::PublishReplica {
-            file: key.file,
-            generation: key.generation,
-            store: self.store,
-        }
-    }
-
-    /// The state machine's answer: a refusal is final (the file moved on
-    /// or is gone), so the object goes.
-    fn answered(mut self, listed: bool) {
-        self.unanswered
-            .lock()
-            .remove(&(self.store, self.object.key));
-        self.object.keep = listed;
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        // Not there: never asked, or answered, or listed meanwhile.
-        if let Some(ended) = self
-            .unanswered
-            .lock()
-            .get_mut(&(self.store, self.object.key))
-        {
-            *ended = true;
-        }
-    }
-}
-
-/// Move a finished transfer of `size` bytes into place. Whoever asked may
-/// be gone by the time the thread is done; the object then goes with the
-/// result nobody takes.
+/// Move a finished transfer of `size` bytes into place, under `claim`
+/// unless nothing but the caller ever deletes there. Whoever asked may be
+/// gone by the time the thread is done; the object then goes with the claim.
 fn install(
     dest: Arc<nest_store::ObjectStore>,
     st: nest_store::Staging,
     size: u64,
-) -> tokio::task::JoinHandle<std::io::Result<Installed>> {
+    claim: Option<Arc<Claim>>,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
     tokio::task::spawn_blocking(move || {
         st.file().set_len(size)?;
-        let key = dest.commit_staging(st)?;
-        Ok(Installed::new(dest, key))
-    })
-}
-
-/// Files `Vfs::replicate_together` is copying, given up when dropped.
-struct Claims<'a> {
-    all: &'a Mutex<HashSet<(FileId, nest_types::StoreId)>>,
-    mine: Vec<(FileId, nest_types::StoreId)>,
-}
-
-impl Drop for Claims<'_> {
-    fn drop(&mut self) {
-        let mut all = self.all.lock();
-        for c in &self.mine {
-            all.remove(c);
+        dest.commit_staging(st)?;
+        if let Some(c) = claim {
+            c.installed();
         }
-    }
+        Ok(())
+    })
 }
 
 impl From<NestError> for ReadFailure {
@@ -502,9 +423,6 @@ pub struct Vfs {
     /// Transfers into each of this host's stores (`node.disk_transfers`,
     /// default `DISK_TRANSFERS`).
     disk_slots: Mutex<HashMap<nest_types::StoreId, Arc<tokio::sync::Semaphore>>>,
-    /// Files `replicate_together` is copying now, and into which store.
-    copying_together: Mutex<HashSet<(FileId, nest_types::StoreId)>>,
-    unanswered: Arc<Unanswered>,
     inflight_done: tokio::sync::Notify,
     fence_hooks: Mutex<Vec<FenceHook>>,
     fabric: Mutex<Option<Arc<nest_fabric::Fabric>>>,
@@ -639,8 +557,6 @@ impl Vfs {
             queries: AtomicU64::new(0),
             archive_slots: Mutex::new(HashMap::new()),
             disk_slots: Mutex::new(HashMap::new()),
-            copying_together: Mutex::default(),
-            unanswered: Arc::default(),
             inflight_done: tokio::sync::Notify::new(),
             fence_hooks: Mutex::new(Vec::new()),
             fabric: Mutex::new(None),
@@ -1031,21 +947,6 @@ impl Vfs {
                 | Effect::FileDeleted { .. }
         ) {
             self.replica_epoch.fetch_add(1, Ordering::SeqCst);
-        }
-        if let Effect::ReplicaPublished {
-            file,
-            generation,
-            store,
-        }
-        | Effect::ReplicaInvalidated {
-            file,
-            generation,
-            store,
-        } = e
-        {
-            // Listed after all: an object like any other from now on.
-            let key = ObjectKey::new(*file, *generation);
-            self.unanswered.lock().remove(&(*store, key));
         }
         match e {
             // Deleted, evicted or superseded by a new owner's generation:
@@ -3578,88 +3479,67 @@ impl Vfs {
         target: nest_types::StoreId,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<u64> {
-        match self.stage_copy(file, None, target, copied).await? {
-            Some(staged) => self.publish_one(staged).await,
+        let dest = self.dest(target)?;
+        let a = self.copyable(file, None)?;
+        let key = ObjectKey::new(file, a.generation);
+        let claim = self.d.claim(target, &dest, key).await;
+        match self.stage_copy(&a, claim, target, copied).await? {
+            Some(staged) => self.publish(vec![staged]).await.pop().expect("one"),
             None => Ok(0),
         }
     }
 
     /// List copies in the metadata, all in one commit. The bytes copied,
-    /// or why not, per copy. Only a copy the state machine refused is
-    /// deleted: without an answer the commit may still come (ADR-013).
-    async fn publish(&self, mut staged: Vec<Staged>) -> Vec<NestResult<u64>> {
-        // A snapshot installed since the copying removed what it did not
-        // list (`DataNode::reconcile`).
-        let there: Vec<bool> = staged
-            .iter()
-            .map(|s| s.object.dest.exists(s.object.key))
-            .collect();
-        let cmds: Vec<Command> = staged
-            .iter_mut()
-            .zip(&there)
-            .filter_map(|(s, there)| there.then(|| s.asked()))
-            .collect();
-        let n = cmds.len();
-        let answer = match n {
-            0 => Ok(Vec::new()),
-            // A batch, also of one, so that an error of `propose` is
-            // never the state machine's: those come inside the reply.
-            _ => match self.propose(Command::Batch(cmds)).await {
-                Ok(Reply::Batch(r)) if r.len() == n => Ok(r),
-                Ok(other) => Err(NestError::Io(format!("unexpected {other:?}"))),
-                Err(e) => Err(e),
-            },
-        };
-        let mut answer = answer.map(Vec::into_iter);
-        staged
-            .into_iter()
-            .zip(there)
-            .map(|(s, there)| {
-                if !there {
-                    return Err(NestError::Unavailable("the copy was swept away".into()));
-                }
-                let r = answer.as_mut().map_err(|e| e.clone())?;
-                let r = r.next().expect("an answer per copy asked for");
-                let size = s.size;
-                s.answered(r.is_ok());
-                r.map(|_| size)
-            })
-            .collect()
-    }
-
-    async fn publish_one(&self, staged: Staged) -> NestResult<u64> {
-        self.publish(vec![staged]).await.pop().expect("one")
-    }
-
-    /// List the object just put in place in `dest` (this host's `store`)
-    /// as a copy of `a`'s generation.
-    pub async fn publish_object(
-        &self,
-        a: &FileAttr,
-        store: nest_types::StoreId,
-        dest: Arc<nest_store::ObjectStore>,
-    ) -> NestResult<()> {
-        let object = Installed::new(dest, ObjectKey::new(a.id, a.generation));
-        self.publish_one(self.staged(object, a.size, store))
-            .await
-            .map(|_| ())
-    }
-
-    fn staged(&self, object: Installed, size: u64, store: nest_types::StoreId) -> Staged {
-        Staged {
-            object,
-            size,
-            store,
-            unanswered: self.unanswered.clone(),
-            slots: [None, None],
+    /// or why not, per copy.
+    async fn publish(&self, staged: Vec<Staged>) -> Vec<NestResult<u64>> {
+        let sizes: Vec<u64> = staged.iter().map(|s| s.size).collect();
+        // The slots stay until the answer.
+        let (objects, _slots): (Vec<_>, Vec<_>) =
+            staged.into_iter().map(|s| (s.object, s.slots)).unzip();
+        match self.d.publish_copies(objects).await {
+            Ok(r) => r
+                .into_iter()
+                .zip(sizes)
+                .map(|(r, n)| r.map(|()| n))
+                .collect(),
+            Err(e) => vec![Err(e); sizes.len()],
         }
+    }
+
+    /// The store copies into `target` go to, if this host reaches it.
+    fn dest(&self, target: nest_types::StoreId) -> NestResult<Arc<nest_store::ObjectStore>> {
+        self.d.store_for(target).ok_or_else(|| {
+            NestError::Unavailable(format!(
+                "store {target} is not reachable through this node (not its disk or a gateway, or its marker is missing)"
+            ))
+        })
+    }
+
+    /// `file` as it can be copied now: settled, and of the size `planned`,
+    /// if given.
+    fn copyable(&self, file: FileId, planned: Option<u64>) -> NestResult<FileAttr> {
+        let a = self.raw_attr(file)?;
+        if a.kind != FileKind::Regular {
+            return Err(NestError::Invalid(
+                "only regular files have replicas".into(),
+            ));
+        }
+        if a.gen_state != GenState::Stable {
+            return Err(NestError::Busy("file is being written".into()));
+        }
+        if planned.is_some_and(|size| size != a.size) {
+            return Err(NestError::Busy(
+                "another size than when this copy was planned".into(),
+            ));
+        }
+        Ok(a)
     }
 
     /// Replicate several (small) files into `target` with one metadata
     /// commit for all of them, copying `parallel` at a time: each with the
     /// size it was planned with, and refused if it has another by now. A
     /// result per file, in order; `None` for those `stop` came too early
-    /// for. A file another such call is copying there is left to it, then
+    /// for. A file somebody else is copying there is left to them, then
     /// looked at again.
     pub async fn replicate_together(
         &self,
@@ -3668,26 +3548,37 @@ impl Vfs {
         parallel: usize,
         stop: impl Fn() -> bool,
     ) -> Vec<Option<NestResult<u64>>> {
+        let dest = match self.dest(target) {
+            Ok(d) => d,
+            Err(e) => return vec![Some(Err(e)); files.len()],
+        };
         let mut out: Vec<Option<NestResult<u64>>> = vec![None; files.len()];
         let mut todo: Vec<usize> = (0..files.len()).collect();
         while !todo.is_empty() && !stop() {
             // Claimed all at once and given up before waiting for others,
             // so two calls never wait for each other.
-            let (mine, others): (Vec<usize>, Vec<usize>) = {
-                let mut claimed = self.copying_together.lock();
-                todo.into_iter()
-                    .partition(|i| claimed.insert((files[*i].0, target)))
-            };
+            let (mut mine, mut group, mut others) = (Vec::new(), Vec::new(), Vec::new());
+            for i in todo {
+                let (file, size, copied) = &files[i];
+                match self.copyable(*file, Some(*size)) {
+                    Err(e) => out[i] = Some(Err(e)),
+                    Ok(a) => {
+                        let key = ObjectKey::new(*file, a.generation);
+                        match self.d.try_claim(target, &dest, key) {
+                            Some(c) => {
+                                mine.push(i);
+                                group.push((a, c, copied.clone()));
+                            }
+                            None => others.push(i),
+                        }
+                    }
+                }
+            }
             todo = others;
             if mine.is_empty() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            let _claims = Claims {
-                all: &self.copying_together,
-                mine: mine.iter().map(|i| (files[*i].0, target)).collect(),
-            };
-            let group = mine.iter().map(|i| files[*i].clone()).collect();
             let done = self.copy_group(group, target, parallel, &stop).await;
             for (i, r) in mine.into_iter().zip(done) {
                 out[i] = r;
@@ -3698,14 +3589,14 @@ impl Vfs {
 
     async fn copy_group(
         &self,
-        files: Vec<(FileId, u64, Arc<AtomicU64>)>,
+        files: Vec<(FileAttr, Claim, Arc<AtomicU64>)>,
         target: nest_types::StoreId,
         parallel: usize,
         stop: &impl Fn() -> bool,
     ) -> Vec<Option<NestResult<u64>>> {
         use futures::StreamExt;
         let copied: Vec<Option<NestResult<Option<Staged>>>> = futures::stream::iter(files)
-            .map(|(f, size, copied)| async move {
+            .map(|(a, claim, copied)| async move {
                 if stop() {
                     return None;
                 }
@@ -3715,7 +3606,7 @@ impl Vfs {
                     }
                 };
                 let mut r = tokio::select! {
-                    r = self.stage_copy(f, Some(size), target, &copied) => r,
+                    r = self.stage_copy(&a, claim, target, &copied) => r,
                     _ = stopped => return None,
                 };
                 if let Ok(Some(s)) = &mut r {
@@ -3743,42 +3634,21 @@ impl Vfs {
             .collect()
     }
 
-    /// Copy `file`'s current STABLE generation into `target` without
-    /// publishing it; `None` if a live copy is there already. Refused if
-    /// `planned` is given and is not its size.
+    /// Copy `a`'s generation into `target`, where its object is claimed,
+    /// without publishing it; `None` if a live copy is there already.
     async fn stage_copy(
         &self,
-        file: FileId,
-        planned: Option<u64>,
+        a: &FileAttr,
+        claim: Claim,
         target: nest_types::StoreId,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<Option<Staged>> {
-        let dest: Arc<nest_store::ObjectStore> = match self.d.store_for(target) {
-            Some(st) => st,
-            None => {
-                return Err(NestError::Unavailable(format!(
-                    "store {target} is not reachable through this node (not its disk or a gateway, or its marker is missing)"
-                )));
-            }
-        };
-        let a = self.raw_attr(file)?;
-        if a.kind != FileKind::Regular {
-            return Err(NestError::Invalid(
-                "only regular files have replicas".into(),
-            ));
-        }
-        if a.gen_state != GenState::Stable {
-            return Err(NestError::Busy("file is being written".into()));
-        }
-        if planned.is_some_and(|size| size != a.size) {
-            return Err(NestError::Busy(
-                "another size than when this copy was planned".into(),
-            ));
-        }
-        let key = ObjectKey::new(file, a.generation);
-        if self.q(|c| query::has_live_replica(c, file, a.generation, target))? {
+        // A held host keeps what nothing lists (ADR-090).
+        let found = self.d.look(&claim, !self.d.held()).await?;
+        if found == Found::Listed {
             return Ok(None);
         }
+        let object = Arc::new(claim);
         // Into the host's own stores, one at a time per disk: transfers
         // fill the disks side by side rather than each in turn (ADR-073).
         let disk_slot = if target.host() == Some(self.me()) {
@@ -3811,33 +3681,15 @@ impl Vfs {
         } else {
             None
         };
-        let object = match self.unanswered_object(&dest, key, target) {
-            Some(o) => o,
-            None => self.fetch_counting(&a, &dest, copied).await?,
-        };
-        let mut staged = self.staged(object, a.size, target);
-        staged.slots = [disk_slot, archive_slot];
-        Ok(Some(staged))
-    }
-
-    /// The object an earlier publishing without an answer left in `dest`,
-    /// for one caller to publish again.
-    fn unanswered_object(
-        &self,
-        dest: &Arc<nest_store::ObjectStore>,
-        key: ObjectKey,
-        store: nest_types::StoreId,
-    ) -> Option<Installed> {
-        let mut m = self.unanswered.lock();
-        let ended = m.get_mut(&(store, key)).filter(|ended| **ended)?;
-        if !dest.exists(key) {
-            m.remove(&(store, key));
-            return None;
+        if found == Found::Nothing {
+            self.fetch_counting(a, object.dest(), Some(&object), copied)
+                .await?;
         }
-        *ended = false;
-        let mut o = Installed::new(dest.clone(), key);
-        o.keep = true;
-        Some(o)
+        Ok(Some(Staged {
+            object,
+            size: a.size,
+            slots: [disk_slot, archive_slot],
+        }))
     }
 
     /// Register a local file as this node's copy of `file`'s current
@@ -3877,37 +3729,36 @@ impl Vfs {
         let key = ObjectKey::new(file, a.generation);
         // Linked into whichever of this host's stores shares the source's
         // filesystem: its primary, or one of its disks (ADR-077).
-        for (id, st) in std::iter::once((self.me().live_store(), self.d.store().clone()))
-            .chain(self.d.disks().into_iter().map(|x| (x.id, x.store.clone())))
-        {
-            if let Some(o) = self.unanswered_object(&st, key, id) {
-                let staged = self.staged(o, size, id);
-                return self.publish_one(staged).await.map(|_| true);
-            }
-        }
-        let d = self.d.clone();
-        let src = src.to_path_buf();
-        let (store_id, object) = tokio::task::spawn_blocking(move || {
-            let stores = std::iter::once((d.id().live_store(), d.store().clone()))
-                .chain(d.disks().into_iter().map(|x| (x.id, x.store.clone())));
-            let mut last = std::io::Error::from_raw_os_error(libc::EXDEV);
-            for (id, st) in stores {
-                // An unpublished leftover under this key is never served.
-                let _ = st.delete(key);
-                match st.link_from(&src, key) {
-                    Ok(_) => return Ok((id, Installed::new(st, key))),
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => last = e,
-                    Err(e) => return Err(e),
+        let stores = std::iter::once((self.me().live_store(), self.d.store().clone()))
+            .chain(self.d.disks().into_iter().map(|x| (x.id, x.store.clone())));
+        let mut last = std::io::Error::from_raw_os_error(libc::EXDEV);
+        for (id, st) in stores {
+            let claim = Arc::new(self.d.claim(id, &st, key).await);
+            match self.d.look(&claim, true).await? {
+                Found::Listed => return Ok(false),
+                Found::Unanswered => {}
+                Found::Nothing => {
+                    let (c, src) = (claim.clone(), src.to_path_buf());
+                    let linked = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        c.dest().link_from(&src, key)?;
+                        c.installed();
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| NestError::Io(e.to_string()))?;
+                    match linked {
+                        Ok(()) => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                            last = e;
+                            continue;
+                        }
+                        Err(e) => return Err(NestError::Io(e.to_string())),
+                    }
                 }
             }
-            Err(last)
-        })
-        .await
-        .map_err(|e| NestError::Io(e.to_string()))?
-        .map_err(|e| NestError::Io(e.to_string()))?;
-        self.publish_one(self.staged(object, size, store_id))
-            .await
-            .map(|_| true)
+            return self.d.publish_copy(claim).await.map(|()| true);
+        }
+        Err(NestError::Io(last.to_string()))
     }
 
     /// Copy exactly `a`'s generation into `dest` (committed into its objects,
@@ -3918,9 +3769,7 @@ impl Vfs {
         a: &FileAttr,
         dest: &Arc<nest_store::ObjectStore>,
     ) -> NestResult<()> {
-        let mut object = self.fetch_counting(a, dest, &Arc::default()).await?;
-        object.keep = true;
-        Ok(())
+        self.fetch_counting(a, dest, None, &Arc::default()).await
     }
 
     /// `fetch_into`, adding each chunk's bytes to `copied` as it lands. When
@@ -3933,12 +3782,13 @@ impl Vfs {
         &self,
         a: &FileAttr,
         dest: &Arc<nest_store::ObjectStore>,
+        claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
-    ) -> NestResult<Installed> {
+    ) -> NestResult<()> {
         let mut deadline = None;
         let mut pause = Duration::from_millis(100);
         loop {
-            match self.fetch_once(a, dest, copied).await {
+            match self.fetch_once(a, dest, claim, copied).await {
                 Err(e @ NestError::Unavailable(_)) => {
                     // Copies are not waited on by a reader: they ride out
                     // longer than reads (a flood can hold leases off for
@@ -3970,8 +3820,9 @@ impl Vfs {
         &self,
         a: &FileAttr,
         dest: &Arc<nest_store::ObjectStore>,
+        claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
-    ) -> NestResult<Installed> {
+    ) -> NestResult<()> {
         dest.reserve_room(a.size).map_err(io)?;
         let holders = self.holders(a)?;
         let mut sources: Vec<Option<NodeId>> = Vec::new();
@@ -3994,12 +3845,12 @@ impl Vfs {
         for src in sources {
             copied.store(0, Ordering::Relaxed);
             let copied = match src {
-                None => self.copy_local(a, dest, copied).await,
-                Some(n) => self.copy_from(n, a, dest, copied).await,
+                None => self.copy_local(a, dest, claim, copied).await,
+                Some(n) => self.copy_from(n, a, dest, claim, copied).await,
             };
             let from = src.map_or_else(|| "local copy".to_string(), |n| self.host_name(n));
             match copied {
-                Ok(object) => return Ok(object),
+                Ok(()) => return Ok(()),
                 // Stale from one source is final only if the file really
                 // moved on; otherwise that source lost its copy (evicted,
                 // or behind on metadata) and the next one may still serve.
@@ -4032,8 +3883,9 @@ impl Vfs {
         src: NodeId,
         a: &FileAttr,
         dest: &Arc<nest_store::ObjectStore>,
+        claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
-    ) -> NestResult<Installed> {
+    ) -> NestResult<()> {
         let key = ObjectKey::new(a.id, a.generation);
         let store = dest.clone();
         let staging = tokio::task::spawn_blocking(move || store.begin_staging(key))
@@ -4127,7 +3979,7 @@ impl Vfs {
             .map_err(|_| NestError::Io("transfer still referenced".into()))?;
         let store = dest.clone();
         let size = a.size;
-        install(store, st, size)
+        install(store, st, size, claim.cloned())
             .await
             .expect("blocking task")
             .map_err(io)
@@ -4143,16 +3995,17 @@ impl Vfs {
         &self,
         a: &FileAttr,
         dest: &Arc<nest_store::ObjectStore>,
+        claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
-    ) -> NestResult<Installed> {
+    ) -> NestResult<()> {
         let key = ObjectKey::new(a.id, a.generation);
         let src = self
             .local_source(a)
             .ok_or_else(|| NestError::Unavailable("the local copy is no longer servable".into()))?;
         let dest = dest.clone();
         let size = a.size;
-        let copied = copied.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<Installed> {
+        let (claim, copied) = (claim.cloned(), copied.clone());
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::os::unix::fs::FileExt;
             const CHUNK: usize = 4 << 20;
             let from = src.open_read(key)?;
@@ -4187,8 +4040,11 @@ impl Vfs {
             nest_store::drop_cached(&from);
             st.flushed_blocking()?;
             st.file().set_len(size)?;
-            let key = dest.commit_staging(st)?;
-            Ok(Installed::new(dest, key))
+            dest.commit_staging(st)?;
+            if let Some(c) = claim {
+                c.installed();
+            }
+            Ok(())
         })
         .await
         .expect("blocking task")
@@ -4633,50 +4489,4 @@ async fn bulk_exact(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod install_tests {
-    use super::*;
-
-    /// A copy abandoned while a blocking thread is about to rename it into
-    /// place: the thread finishes, and takes the object with it.
-    #[test]
-    fn a_copy_abandoned_during_the_rename_leaves_no_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(nest_store::ObjectStore::open(dir.path()).unwrap());
-        // One blocking thread, held up, so the rename comes after the drop.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let copy = |file: u64| {
-            let st = store
-                .begin_staging(ObjectKey::new(FileId(file), Generation(1)))
-                .unwrap();
-            install(store.clone(), st, 0)
-        };
-        let (abandoned, taken) = rt.block_on(async {
-            let (go, wait) = std::sync::mpsc::channel::<()>();
-            let held = tokio::task::spawn_blocking(move || wait.recv());
-            let abandoned = copy(1);
-            drop(abandoned);
-            let taken = copy(2);
-            go.send(()).unwrap();
-            held.await.unwrap().unwrap();
-            let taken = taken.await.unwrap().unwrap();
-            (ObjectKey::new(FileId(1), Generation(1)), taken)
-        });
-        assert!(!store.exists(abandoned));
-        assert!(store.exists(taken.key));
-        let key = taken.key;
-        drop(taken);
-        assert!(!store.exists(key), "nobody published it");
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("staging"))
-                .unwrap()
-                .count(),
-            0
-        );
-    }
 }

@@ -68,6 +68,21 @@ pub struct ObjectStore {
     read_bytes: std::sync::atomic::AtomicU64,
     /// One of a host's own disks (not an archive): reads from it are local.
     own_disk: bool,
+    /// Tests: run between a copy's rename into place and its sync.
+    #[cfg(debug_assertions)]
+    pub after_rename: Hook,
+}
+
+/// Something a test runs at one point in here; not in a release build.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub struct Hook(pub std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(debug_assertions)]
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 /// Direct writes a transfer keeps in flight unless a store says otherwise.
@@ -115,6 +130,8 @@ impl ObjectStore {
             own_disk: false,
             room: std::sync::Mutex::new((std::time::Instant::now(), 0)),
             window: DEFAULT_WINDOW,
+            #[cfg(debug_assertions)]
+            after_rename: Hook::default(),
         })
     }
 
@@ -144,6 +161,8 @@ impl ObjectStore {
             own_disk: false,
             room: std::sync::Mutex::new((std::time::Instant::now(), 0)),
             window: DEFAULT_WINDOW,
+            #[cfg(debug_assertions)]
+            after_rename: Hook::default(),
         })
     }
 
@@ -294,6 +313,13 @@ impl ObjectStore {
         // object already exists): nothing is left behind in staging.
         rename_noreplace(&s.path, &self.path(s.key))?;
         drop(s.file.take());
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.after_rename.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         sync_dir(&self.path(s.key))?;
         Ok(s.key)
     }
@@ -652,9 +678,11 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         nix::fcntl::RenameFlags::RENAME_NOREPLACE,
     ) {
         Ok(()) => Ok(()),
-        // Some filesystems (CIFS, ntfs3) reject the flag. Object names are
-        // unique per (file, generation) and this node is their only writer,
-        // so check-then-rename is safe here.
+        // Some filesystems (CIFS, ntfs3) reject the flag. In one process a
+        // claim keeps others off the name between check and rename
+        // (nest-data's claim.rs). Another gateway of the same archive may
+        // come between: it brings the same complete bytes, since a name is
+        // one generation of one file.
         Err(
             nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS | nix::errno::Errno::EOPNOTSUPP,
         ) => {
