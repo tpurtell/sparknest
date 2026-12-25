@@ -146,10 +146,32 @@ pub struct BackupArea {
     pub objects: Arc<ObjectStore>,
 }
 
+// Every gateway must see the same file and support cross-host file locks.
+// Never unlink it: closing the descriptor releases ownership even on crash.
+// A fresh open per operation also excludes callers sharing one BackupArea.
+fn lock_archive(root: &Path) -> NestResult<std::fs::File> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("archive.lock"))
+        .map_err(io)?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            NestError::Busy("backup archive in use; retry later".into())
+        }
+        std::fs::TryLockError::Error(e) => io(e),
+    })?;
+    Ok(file)
+}
+
 impl BackupArea {
     pub fn open(archive_root: &Path, node: nest_types::NodeId) -> NestResult<BackupArea> {
         let root = archive_root.join("backups");
         std::fs::create_dir_all(root.join("manifests")).map_err(io)?;
+        // Opening the store discards incomplete transfers for this node.
+        let _lock = lock_archive(&root)?;
         let objects = Arc::new(
             ObjectStore::open_with_staging(&root, &format!("staging-{node}"))
                 .map_err(io)?
@@ -179,6 +201,8 @@ pub async fn create(
     progress: Arc<Mutex<JobProgress>>,
 ) -> NestResult<u64> {
     use futures::StreamExt;
+    // Even a cache hit needs protection through manifest publication.
+    let _lock = lock_archive(&area.root)?;
     let entries = vfs
         .data()
         .with_reader(|c| Ok(walk_structure(c, &root)))
@@ -344,6 +368,7 @@ pub async fn restore(
     dst: String,
     progress: Arc<Mutex<JobProgress>>,
 ) -> NestResult<()> {
+    let _lock = lock_archive(&area.root)?;
     let path = area.manifest(id);
     let (base, entries) = tokio::task::spawn_blocking(move || -> rusqlite::Result<(String, Vec<Entry>)> {
         let c = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -511,6 +536,7 @@ pub async fn restore(
 
 /// Drop backup `id` and every object no other backup in this area needs.
 pub async fn delete(vfs: Arc<Vfs>, area: Arc<BackupArea>, id: u64) -> NestResult<u64> {
+    let lock = lock_archive(&area.root)?;
     vfs.data()
         .meta()
         .propose(Command::DeleteBackup { id })
@@ -518,12 +544,12 @@ pub async fn delete(vfs: Arc<Vfs>, area: Arc<BackupArea>, id: u64) -> NestResult
     let manifest = area.manifest(id);
     let a2 = area.clone();
     tokio::task::spawn_blocking(move || -> NestResult<u64> {
+        // The sweep can outlive its caller if the request is cancelled.
+        let _lock = lock;
         let _ = std::fs::remove_file(&manifest);
         let mut keep = HashSet::new();
-        for m in std::fs::read_dir(a2.root.join("manifests"))
-            .map_err(io)?
-            .flatten()
-        {
+        for m in std::fs::read_dir(a2.root.join("manifests")).map_err(io)? {
+            let m = m.map_err(io)?;
             if !m.file_name().to_string_lossy().ends_with(".sqlite") {
                 continue;
             }

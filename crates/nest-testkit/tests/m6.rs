@@ -954,3 +954,73 @@ async fn metadata_backups_land_on_the_chosen_hosts() {
         .count();
     assert!(kept <= 14, "{kept} kept");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_during_capture_preserves_reused_object() {
+    use nest_place::backup::{self, BackupArea};
+    use std::sync::Arc;
+    let c = ready(3).await;
+    let p = &c.node(1).placer;
+    let nas = c.state_dir(1).join("shared-backups");
+    std::fs::create_dir_all(&nas).unwrap();
+    p.add_store("nas", nas.to_str().unwrap(), &["@all".into()])
+        .await
+        .unwrap();
+    let store = p.stores().await.unwrap()[0].id;
+    let v = &c.node(1).vfs;
+    let (a, fh, _) = v
+        .create(FileId::ROOT, b"f", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    v.write(fh, 0, b"saved".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(5), |c| {
+        c.attr(1, a.id)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    let area = Arc::new(BackupArea::open(&nas, NodeId(1)).unwrap());
+    let other = Arc::new(BackupArea::open(&nas, NodeId(2)).unwrap());
+    let capture = |name: &str, progress| {
+        backup::create(
+            v.clone(),
+            area.clone(),
+            store,
+            name.into(),
+            "/f".into(),
+            progress,
+        )
+    };
+    let old = capture("old", Default::default()).await.unwrap();
+
+    // Suspend the real creator after it counts the shared object and before
+    // it publishes its manifest. No timing dependency on the transfer.
+    let suspend = |name: &str| {
+        let progress = Arc::default();
+        let mut next = Box::pin(capture(name, Arc::clone(&progress)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(progress.lock().done_files, 1);
+        next
+    };
+    let cancelled = suspend("cancelled");
+    assert!(matches!(
+        BackupArea::open(&nas, NodeId(1)),
+        Err(NestError::Busy(_))
+    ));
+    drop(cancelled);
+    let next = suspend("new");
+    let delete = || backup::delete(c.node(2).vfs.clone(), other.clone(), old);
+    assert!(matches!(delete().await, Err(NestError::Busy(_))));
+    assert_eq!(p.backups().unwrap()[0].id, old);
+    let new = next.await.unwrap();
+    assert_eq!(delete().await.unwrap(), 0);
+    backup::restore(v.clone(), area, new, "/restored".into(), Default::default())
+        .await
+        .unwrap();
+    let r = c.node(1).meta.open_reader().unwrap();
+    let (id, _) = nest_place::selector::resolve_path(&r, "/restored/f").unwrap();
+    let (fh, _) = v.open(id, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 5).await.unwrap(), b"saved");
+    v.release(fh, None).await;
+}
