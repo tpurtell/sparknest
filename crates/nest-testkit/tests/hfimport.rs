@@ -686,6 +686,20 @@ async fn one_file_of_three_that_cannot_be_placed_fails_the_job() {
         copy: false,
     });
     assert_eq!(wait_job(&c, job).await.error, None);
+    // From the root, the shared path of `a` names another file of its size;
+    // only read as relative would the link lead to `a` itself.
+    let xet = sha(sha(&a).as_bytes());
+    let rooted = root.join("rooted");
+    write(&rooted.join(&xet), &vec![9u8; a.len()]);
+    let job = p.import(nest_place::import::ImportOptions {
+        src: rooted,
+        dst: format!("/blobs/{}", &xet[..2]),
+        r#move: false,
+        seal: nest_place::import::SealMode::None,
+        copy: false,
+    });
+    assert_eq!(wait_job(&c, job).await.error, None);
+    let absolute = format!("/../../blobs/{}/{xet}", &xet[..2]);
 
     let src = staged_revision(
         &root.join("2"),
@@ -696,6 +710,7 @@ async fn one_file_of_three_that_cannot_be_placed_fails_the_job() {
     for (target, why) in [
         (other.as_str(), "left alone"),
         ("../../blobs/00/gone", "not found"),
+        (absolute.as_str(), "an absolute path"),
         (
             "../../../data/a.bin",
             "not to a file in the hub's shared store",
@@ -728,7 +743,6 @@ async fn one_file_of_three_that_cannot_be_placed_fails_the_job() {
     };
     let job = wait_job(&c, p.import(tree.clone())).await;
     assert!(job.error.is_some(), "{job:?}");
-    let xet = sha(sha(&a).as_bytes());
     relink(&c, &sha(&a), &format!("../../blobs/{}/{xet}", &xet[..2])).await;
     let job = wait_job(&c, p.import(tree)).await;
     assert_eq!(job.error, None, "{job:?}");

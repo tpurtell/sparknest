@@ -189,6 +189,10 @@ fn stored_blob(vfs: &Vfs, dir: FileId, file: FileId) -> NestResult<FileId> {
                 return Ok(Ok(file));
             };
             let target = String::from_utf8_lossy(&target).into_owned();
+            // hf writes relative links only.
+            if target.starts_with('/') {
+                return Ok(Err(bad(&target, "an absolute path")));
+            }
             let dir = query::path_of(c, dir)?.unwrap_or_default();
             let dir = String::from_utf8_lossy(&dir).into_owned();
             let Ok((id, mut at)) = selector::resolve_path(c, &format!("{dir}/{target}")) else {
