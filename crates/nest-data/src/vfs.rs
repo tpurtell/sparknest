@@ -51,7 +51,17 @@ pub struct VfsConfig {
     pub rpc_timeout: Duration,
     /// When a sealed file with a local copy is handed to the kernel.
     pub passthrough: Passthrough,
+    /// A host that answered this recently may be restarting: reads of files
+    /// only it holds wait for it until then (ADR-099). Not in node.toml:
+    /// tests shorten it.
+    pub restart_wait: Duration,
 }
+
+/// Above what a restart takes (1 to 11 s measured), and the longest a host
+/// that goes off can hold up reads.
+pub const RESTART_WAIT: Duration = Duration::from_secs(15);
+/// How often a waiting read looks whether the host is back.
+const RESTART_CHECK: Duration = Duration::from_millis(100);
 
 /// When a sealed file with a local copy is served by the kernel directly
 /// (fastest for one reader, but only ever from this host's disk).
@@ -75,6 +85,7 @@ impl Default for VfsConfig {
             catch_up_wait: Duration::from_secs(10),
             rpc_timeout: Duration::from_secs(10),
             passthrough: Passthrough::Always,
+            restart_wait: RESTART_WAIT,
         }
     }
 }
@@ -342,8 +353,9 @@ struct Owned {
 
 enum ReadFailure {
     Fs(NestError),
-    /// No holder answers, and a fresh look at the metadata found no other.
-    Offline(NestError),
+    /// None of these holders answers, and a fresh look at the metadata
+    /// found no other.
+    Offline(NestError, Vec<NodeId>),
 }
 
 /// A complete copy in one of this host's stores that the metadata does not
@@ -353,6 +365,19 @@ struct Staged {
     size: u64,
     /// The transfer slots, held until this is dropped.
     slots: [Option<tokio::sync::OwnedSemaphorePermit>; 2],
+}
+
+/// Whether thread `tid` has a SIGKILL pending, as every thread of a process
+/// ended by a signal has.
+fn being_killed(tid: u32) -> bool {
+    const SIGKILL: u64 = 1 << (libc::SIGKILL - 1);
+    tid != 0
+        && std::fs::read_to_string(format!("/proc/{tid}/status")).is_ok_and(|s| {
+            s.lines()
+                .filter_map(|l| l.strip_prefix("SigPnd:").or(l.strip_prefix("ShdPnd:")))
+                .filter_map(|v| u64::from_str_radix(v.trim(), 16).ok())
+                .any(|v| v & SIGKILL != 0)
+        })
 }
 
 /// Move a finished transfer of `size` bytes into place, under `claim`
@@ -382,6 +407,7 @@ impl From<NestError> for ReadFailure {
 
 pub struct Vfs {
     read_peers: remote::ReadPeers,
+    ending: std::sync::atomic::AtomicBool,
     // prepare_remote also runs on FUSE threads outside the runtime.
     rt: Option<tokio::runtime::Handle>,
     /// Bytes read through sparknest from this host's own disk (tracked
@@ -534,6 +560,7 @@ impl Vfs {
     pub fn new(d: Arc<DataNode>, cfg: VfsConfig) -> Arc<Vfs> {
         let vfs = Arc::new_cyclic(|weak| Vfs {
             read_peers: Default::default(),
+            ending: Default::default(),
             rt: tokio::runtime::Handle::try_current().ok(),
             local_read_bytes: AtomicU64::new(0),
             d: d.clone(),
@@ -2729,13 +2756,34 @@ impl Vfs {
     /// until the cluster's read recovery wait is spent (ADR-056): a model
     /// load would rather stall through an election than fail. If a fresh
     /// quorum barrier still leaves only offline holders, free the reply
-    /// slot. FUSE over io_uring has just two per CPU (ADR-099).
+    /// slot: FUSE over io_uring has just two per CPU. Only a holder that
+    /// answered a moment ago is waited for, as it may be restarting
+    /// (ADR-099).
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
+        self.read_for(0, fh, offset, size).await
+    }
+
+    /// `read` for thread `tid` (0: unknown), which nobody waits for once it
+    /// is being killed: the kernel would keep it until the reply.
+    pub async fn read_for(&self, tid: u32, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
+        let began = Instant::now();
         let mut deadline = None;
         let mut pause = Duration::from_millis(50);
+        let mut recovering = false;
         loop {
-            match self.read_once(fh, offset, size, deadline.is_some()).await {
-                Err(ReadFailure::Offline(e)) => return Err(e),
+            let r = self.read_once(fh, offset, size, recovering).await;
+            recovering = true;
+            match r {
+                Err(ReadFailure::Offline(e, holders)) => {
+                    // A host that comes and goes holds no read for longer
+                    // than one restart.
+                    let give_up = began + self.cfg.restart_wait;
+                    if !self.wait_for_restart(tid, fh, &holders, give_up).await {
+                        return Err(e);
+                    }
+                    // Back, it may take a moment until it serves.
+                    (deadline, pause) = (None, Duration::from_millis(50));
+                }
                 Ok(bytes) => return Ok(bytes),
                 Err(ReadFailure::Fs(e @ NestError::Unavailable(_))) => {
                     let d = *deadline.get_or_insert_with(|| {
@@ -2743,7 +2791,7 @@ impl Vfs {
                             + Duration::from_millis(self.setting(Setting::ReadRecoveryWait))
                     });
                     let now = tokio::time::Instant::now();
-                    if now >= d {
+                    if now >= d || self.abandoned(tid) {
                         return Err(e);
                     }
                     tracing::debug!(fh, error = %e, "read found no servable copy; retrying");
@@ -2753,6 +2801,61 @@ impl Vfs {
                 Err(ReadFailure::Fs(e)) => return Err(e),
             }
         }
+    }
+
+    /// Wait while one of `holders`, none of which answers, may only be
+    /// restarting: until `restart_wait` after the last answer of any of
+    /// them, and no later than `give_up`. True once it is worth reading
+    /// again: one answers, or the file has other copies.
+    async fn wait_for_restart(
+        &self,
+        tid: u32,
+        fh: u64,
+        holders: &[NodeId],
+        give_up: Instant,
+    ) -> bool {
+        let copies = self.copies_of(fh);
+        loop {
+            let last = holders.iter().filter_map(|h| self.rpc().last_answer(*h));
+            let until = last.max().map(|t| (t + self.cfg.restart_wait).min(give_up));
+            let left = until.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() || self.abandoned(tid) {
+                return false;
+            }
+            tokio::time::sleep(RESTART_CHECK.min(left)).await;
+            if self.copies_of(fh) != copies {
+                return true;
+            }
+            // Waiting reads share one ping per host.
+            let limit = self.d.lease().min(left);
+            let answers = holders.iter().map(|h| {
+                let ping = self.read_peers.confirm(self.rpc(), *h, limit, true);
+                Box::pin(async move { ping.await.then_some(()).ok_or(()) })
+            });
+            if futures::future::select_ok(answers).await.is_ok() {
+                return true;
+            }
+        }
+    }
+
+    /// Who can serve the file behind `fh`, as this host knows it now.
+    fn copies_of(&self, fh: u64) -> Option<(Option<NodeId>, Vec<nest_types::StoreId>)> {
+        let a = self.raw_attr(self.handle(fh).ok()?.file).ok()?;
+        Some((a.owner, self.live_stores(&a).ok()?))
+    }
+
+    /// Whether nobody needs the answer to thread `tid`'s read any more: this
+    /// daemon is ending, which has to answer every read first, or the thread
+    /// is being killed.
+    fn abandoned(&self, tid: u32) -> bool {
+        self.ending.load(Ordering::SeqCst) || being_killed(tid)
+    }
+
+    /// The daemon is ending: reads waiting for another host give up.
+    pub fn end_waits(&self) {
+        self.ending.store(true, Ordering::SeqCst);
     }
 
     /// The file an open handle reads, if it is still open.
@@ -3088,7 +3191,7 @@ impl Vfs {
             // Only a second pass, after refresh() got a quorum read index
             // and applied it, can rule out a different generation/holder.
             if remaining == 0 && refreshed {
-                return Err(ReadFailure::Offline(last));
+                return Err(ReadFailure::Offline(last, sources));
             }
         }
         Err(last.into())

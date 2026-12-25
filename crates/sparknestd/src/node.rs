@@ -749,6 +749,7 @@ impl Node {
         if let Some(t) = self.api_task.lock().take() {
             t.abort();
         }
+        self.vfs.end_waits();
         self.unmount();
         if let Some(f) = self.fabric.lock().take() {
             f.shutdown();

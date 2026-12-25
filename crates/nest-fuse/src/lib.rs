@@ -706,7 +706,7 @@ impl Filesystem for Fs {
 
     fn read(
         &self,
-        _req: &Request,
+        req: &Request,
         _i: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -716,6 +716,7 @@ impl Filesystem for Fs {
         reply: ReplyData,
     ) {
         let eino: u64 = _i.0;
+        let tid = req.pid();
         // Local copies and readahead hits complete right here: every hand-off
         // to another thread can cost a deep-idle wake on the Sparks.
         let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -739,7 +740,7 @@ impl Filesystem for Fs {
                 Ok(b) => reply.data(b),
                 Err(_) => {
                     rt.spawn(async move {
-                        match vfs.read(fh.0, offset, size).await {
+                        match vfs.read_for(tid, fh.0, offset, size).await {
                             Ok(b) => reply.data(&b),
                             Err(e) => reply.error(errno_for("read", eino, &e)),
                         }
@@ -750,7 +751,7 @@ impl Filesystem for Fs {
         }
         let vfs = self.vfs.clone();
         self.spawn(async move {
-            match vfs.read(fh.0, offset, size).await {
+            match vfs.read_for(tid, fh.0, offset, size).await {
                 Ok(b) => reply.data(&b),
                 Err(e) => reply.error(errno_for("read", eino, &e)),
             }

@@ -3650,6 +3650,28 @@ During recovery restore quorum before probing. Readers then share a
 fresh probe, ignoring backoff accumulated while isolated. Replica state,
 generation checks, writes and copy retries are unchanged.
 
+**Addition (2026-12-26): wait for a host that may be restarting.** Failing
+at once also failed every read of files only one host holds while that host
+restarted for a second. Such a read now waits until 15 s (`RESTART_WAIT`)
+after any of the holders last answered, and gets EIO only then. A restart
+takes 1 to 11 s.
+
+- The time counts from the last answer, not from the read: anything a host
+  sends, or its kernel closing the connection as its daemon ends. Asking in
+  vain and refused connections do not count. So a host that goes off costs
+  one wait, however many reads come, and afterwards they fail at once as
+  before. A host that comes and goes costs a wait each time it answered; no
+  read waits longer than 15 s for restarts.
+- Waiting reads share one ping per host, and go on as soon as it answers or
+  the file has other copies.
+- A waiting read keeps its io_uring entry. Many of them can hold up listings
+  and other reads, but only until the same moment. A one-time wait is
+  better than failed jobs; the stall this ADR ended had no such limit.
+  More entries, or a limit on waiting reads, would have been a larger change
+  or brought the errors back.
+- Reads of a process being killed stop waiting, and so do all reads when the
+  daemon ends: unmounting has to wait for their replies.
+
 ## ADR-100 — A filled push slot counts only for the grant it was sent for (2026-12-25; amends ADR-063)
 
 **Context.** One grant can be filled twice: a source whose RDMA write

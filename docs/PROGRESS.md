@@ -35,6 +35,12 @@ Raft formats are those of 0.10.0: hosts can be upgraded one at a time from
 - A push ends at once and names the source when a posted RDMA write fails
   (ADR-102). Every source needs the new version.
 
+### Reads while a host restarts (ADR-099)
+
+- Reads of files only one host holds wait for that host until 15 s after it
+  last answered, instead of failing at once as in 0.10.1. A host that stays
+  off costs one such wait; after it, reads fail at once.
+
 ### Backups and archives
 
 - Deleting a backup no longer removes objects of a backup being written to
@@ -58,9 +64,8 @@ Raft formats are those of 0.10.0: hosts can be upgraded one at a time from
 
 Known limits:
 
-- While a host restarts, reads on other hosts of files only it holds fail at
-  once (EIO) instead of waiting for it (ADR-099, since 0.10.1). Restart a
-  host when nothing reads, on any host.
+- A host that goes off can hold up reads and listings on the others for up
+  to 15 s, once, if many reads want files only it holds.
 - `nest disk add` can report that the path is not usable as a disk if the
   host has not yet applied the registration. Run it again.
 

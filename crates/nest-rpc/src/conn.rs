@@ -75,6 +75,10 @@ pub(crate) struct Inner {
     dials: Mutex<HashMap<NodeId, SharedDial>>,
     pub(crate) filter: Filter,
     pub(crate) shutdown: watch::Sender<bool>,
+    /// When each peer last answered, in milliseconds since `started`
+    /// (`Rpc::last_answer`).
+    answered: Mutex<HashMap<NodeId, Arc<AtomicU64>>>,
+    started: Instant,
 }
 
 struct Frame {
@@ -279,6 +283,11 @@ impl Conn {
         // accepted one nobody else holds may still become a standby.
         let this = conn.clone();
         let inner = inner.clone();
+        let answered = inner.answered.lock().entry(peer).or_default().clone();
+        let answers = move |i: &Inner| {
+            answered.store(i.started.elapsed().as_millis() as u64, Ordering::Relaxed)
+        };
+        answers(&inner);
         tokio::spawn(async move {
             let reply = |id: u64| Frame {
                 id,
@@ -292,7 +301,21 @@ impl Conn {
                     _ = stop.changed() => break,
                     _ = kill.notified() => break,
                 };
-                let Ok(f) = f else { break };
+                let f = match f {
+                    Ok(f) => f,
+                    // Its kernel closed or reset the connection: the daemon
+                    // there ended just now. A timeout says nothing of the
+                    // kind.
+                    Err(e) => {
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ) {
+                            answers(&inner);
+                        }
+                        break;
+                    }
+                };
                 if f.kind == KIND_REQ && inner.filter.is_blocked(peer) {
                     continue; // partitioned: the request is lost
                 }
@@ -312,6 +335,7 @@ impl Conn {
                 // Anything at all from the peer restarts the silence clock:
                 // a slow handler on a live connection is never silence.
                 let waiting = !pending.lock().is_empty();
+                answers(&inner);
                 *quiet.lock() = Quiet {
                     since: waiting.then(Instant::now),
                     probed: false,
@@ -488,6 +512,8 @@ impl Rpc {
             dials: Default::default(),
             filter: Filter::default(),
             shutdown,
+            answered: Default::default(),
+            started: Instant::now(),
         });
         let weak = Arc::downgrade(&inner);
         let mut stop = inner.shutdown.subscribe();
@@ -624,6 +650,19 @@ impl Rpc {
     pub fn connected(&self, peer: NodeId) -> bool {
         !self.inner.filter.is_blocked(peer)
             && (self.primary_now(peer).is_some() || self.inner.paths.standby_conn(peer).is_some())
+    }
+
+    /// When `peer` last sent anything here or closed a connection, `None`
+    /// if it never did since this process started. Asking it in vain, or a
+    /// refused connection, does not count.
+    pub fn last_answer(&self, peer: NodeId) -> Option<Instant> {
+        let ms = self
+            .inner
+            .answered
+            .lock()
+            .get(&peer)?
+            .load(Ordering::Relaxed);
+        Some(self.inner.started + Duration::from_millis(ms))
     }
 
     /// Which path `peer`'s requests take, and how often they moved

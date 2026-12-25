@@ -9,7 +9,18 @@ use nest_types::*;
 use std::time::{Duration, Instant};
 
 async fn ready(n: u64) -> TestCluster {
-    let c = TestCluster::start(n).await;
+    ready_with(n, nest_testkit::fast_tuning()).await
+}
+
+/// Reads do not wait for a host that may be restarting.
+async fn ready_failing_fast(n: u64) -> TestCluster {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.restart_wait = Duration::ZERO;
+    ready_with(n, tuning).await
+}
+
+async fn ready_with(n: u64, tuning: sparknestd::Tuning) -> TestCluster {
+    let c = TestCluster::start_with(n, tuning).await;
     c.eventually(
         "all nodes serving with sessions",
         Duration::from_secs(8),
@@ -177,7 +188,7 @@ async fn a_copy_waits_out_a_source_that_cannot_serve() {
 /// behind reads of the only copy on a stopped host, on that same budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_holder_does_not_starve_the_mount() {
-    let mut c = ready(3).await;
+    let mut c = ready_failing_fast(3).await;
     let reader = c.wait_leader().await;
     let offline = reader % 3 + 1;
     let healthy = offline % 3 + 1;
@@ -261,7 +272,7 @@ async fn offline_holder_does_not_starve_the_mount() {
 /// wait on the recheck. Other handles must not queue behind that probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_holder_gets_only_one_slow_recheck() {
-    let c = ready(3).await;
+    let c = ready_failing_fast(3).await;
     let healthy = c.wait_leader().await;
     let reader = healthy % 3 + 1;
     let quiet = reader % 3 + 1;
@@ -480,7 +491,7 @@ async fn stalled_bulk(mut c: TestCluster, rdma: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_stalled_lane_releases_the_reader() {
-    stalled_bulk(ready(3).await, false).await;
+    stalled_bulk(ready_failing_fast(3).await, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -495,6 +506,7 @@ async fn stalled_rdma_releases_both_async_and_callback_readers() {
         window: 16,
         ..Default::default()
     });
+    tuning.vfs.restart_wait = Duration::ZERO;
     let c = TestCluster::start_with(3, tuning).await;
     c.eventually("serving", Duration::from_secs(8), |c| {
         (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
@@ -636,4 +648,153 @@ async fn all_replicas_down_then_the_first_read_after_healing() {
     for handle in [ha, hb, shared] {
         v.release(handle, None).await;
     }
+}
+
+/// Three hosts, one of which holds "shard" alone; reads wait for it until
+/// `wait` after its last answer (ADR-099). Returns (cluster, reader, holder,
+/// healthy host).
+async fn sole_holder(wait: Duration) -> (TestCluster, u64, u64, u64) {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.restart_wait = wait;
+    let c = ready_with(3, tuning).await;
+    let reader = c.wait_leader().await;
+    let holder = reader % 3 + 1;
+    let healthy = holder % 3 + 1;
+    file(&c, holder, "shard", b"remote").await;
+    file(&c, healthy, "other", b"healthy").await;
+    (c, reader, holder, healthy)
+}
+
+/// A restart takes seconds and must not fail the reads of files only the
+/// restarting host holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn reads_wait_out_a_restart_of_the_only_holder() {
+    let (mut c, reader, holder, _) = sole_holder(nest_data::vfs::RESTART_WAIT).await;
+    let v = c.node(reader).vfs.clone();
+    let shard = v.lookup(FileId::ROOT, b"shard").await.unwrap().id;
+    let (fh, _) = v.open(shard, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.stop(holder).await;
+    let reads: Vec<_> = (0..8)
+        .map(|_| {
+            let v = v.clone();
+            tokio::spawn(async move { v.read(fh, 0, 64).await })
+        })
+        .collect();
+    let mounted = c
+        .mount(reader)
+        .map(|dir| tokio::task::spawn_blocking(move || std::fs::read(dir.join("shard"))));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    c.restart(holder).await;
+    for r in reads {
+        assert_eq!(r.await.unwrap().unwrap(), b"remote");
+    }
+    if let Some(m) = mounted {
+        assert_eq!(m.await.unwrap().unwrap(), b"remote");
+    }
+    c.node(reader).unmount();
+    v.release(fh, None).await;
+}
+
+/// A host that stays off costs one wait, counted from its last answer: later
+/// reads do not start it again, and after it they fail at once and leave the
+/// mount alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_that_stays_off_is_waited_for_once() {
+    let wait = Duration::from_secs(4);
+    let (mut c, reader, holder, _) = sole_holder(wait).await;
+    let v = c.node(reader).vfs.clone();
+    let shard = v.lookup(FileId::ROOT, b"shard").await.unwrap().id;
+    let (fh, _) = v.open(shard, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    let stopping = Instant::now();
+    c.stop(holder).await;
+    let stopped = Instant::now();
+    let ends = futures::future::join_all([0u64, 1, 2, 3].map(|s| {
+        let v = v.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(s)).await;
+            let r = v.read(fh, 0, 64).await;
+            assert!(matches!(r, Err(NestError::Unavailable(_))), "{r:?}");
+            Instant::now()
+        }
+    }))
+    .await;
+    for (i, end) in ends.iter().enumerate() {
+        assert!(*end >= stopping + wait, "read {i} gave up early");
+        let late = end.saturating_duration_since(stopped + wait);
+        assert!(late < 2 * c.tuning.lease, "read {i} ended {late:?} late");
+    }
+
+    let Some(dir) = c.mount(reader) else { return };
+    let done = tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..64 {
+                scope.spawn(|| {
+                    let e = std::fs::read(dir.join("shard")).unwrap_err();
+                    assert_eq!(e.raw_os_error(), Some(libc::EIO));
+                });
+            }
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"healthy");
+        });
+        start.elapsed()
+    });
+    let took = tokio::time::timeout(Duration::from_secs(30), done).await;
+    c.node(reader).unmount();
+    let took = took.expect("mount stalled").unwrap();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// Reads waiting for a restarting host keep neither a killed process nor a
+/// daemon that shuts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_waiting_read_ends_with_its_process_and_with_the_daemon() {
+    let (mut c, reader, holder, _) = sole_holder(Duration::from_secs(60)).await;
+    let Some(dir) = c.mount(reader) else { return };
+    // The holder must have answered this host once.
+    let v = c.node(reader).vfs.clone();
+    let shard = v.lookup(FileId::ROOT, b"shard").await.unwrap().id;
+    let (fh, _) = v.open(shard, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    v.release(fh, None).await;
+    c.stop(holder).await;
+    let cat = |d: &std::path::Path| {
+        std::process::Command::new("cat")
+            .arg(d.join("shard"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ended = async |mut p: std::process::Child, within: Duration| {
+        let start = Instant::now();
+        loop {
+            if p.try_wait().unwrap().is_some() {
+                return;
+            }
+            assert!(start.elapsed() < within, "cat still there");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut killed = cat(&dir);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        killed.try_wait().unwrap().is_none(),
+        "the read did not wait"
+    );
+    killed.kill().unwrap();
+    ended(killed, Duration::from_secs(3)).await;
+
+    let waiting = cat(&dir);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = Instant::now();
+    c.stop(reader).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    ended(waiting, Duration::from_secs(3)).await;
 }
