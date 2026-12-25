@@ -1011,10 +1011,15 @@ impl Handler for AdminService {
                     files,
                     parallel,
                     target,
-                } => {
-                    a.start_replicate(job, files, parallel, target);
-                    AdminResp::Started
-                }
+                } => match a.vfs.data().meta().barrier().await {
+                    // The target checks for existing copies too. Another
+                    // gateway may have evicted a shared store's copy.
+                    Ok(()) => {
+                        a.start_replicate(job, files, parallel, target);
+                        AdminResp::Started
+                    }
+                    Err(e) => AdminResp::Err(e.to_string()),
+                },
                 AdminReq::InitStore { store, name, path } => {
                     let d = a.vfs.data();
                     let identity = d.store_identity(store, &name);

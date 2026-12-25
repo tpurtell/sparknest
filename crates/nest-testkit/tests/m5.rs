@@ -642,3 +642,63 @@ async fn a_cancelled_replication_finishes_while_its_target_is_down() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn replicate_after_evict_on_a_lagging_planner() {
+    let c = ready(3).await;
+    let source = c.wait_leader().await;
+    let target = source % 3 + 1;
+    let planner = target % 3 + 1;
+    let vfs = &c.node(source).vfs;
+    let (a, fh, _) = vfs
+        .create(FileId::ROOT, b"data", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    vfs.write(fh, 0, b"payload".to_vec()).await.unwrap();
+    vfs.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(8), |c| {
+        c.attr(source, a.id)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    c.node(target).vfs.replicate_here(a.id).await.unwrap();
+    c.converge().await;
+
+    // Hold the eviction out of the planner's local log until it has had
+    // time to plan. The other two nodes still have a quorum.
+    c.partition(&[planner], &[source, target]);
+    let sel = Selector::parse("/data", "/hub").unwrap();
+    let hosts = vec![format!("n{target}")];
+    let reports = c.node(target).placer.evict(&sel, &hosts).await.unwrap();
+    assert_eq!(reports[0].removed, 1, "{reports:?}");
+    let has_copy = |node| {
+        let r = c.node(node).meta.open_reader().unwrap();
+        nest_meta::query::has_live_replica(&r, a.id, a.generation, NodeId(target).live_store())
+            .unwrap()
+    };
+    assert!(has_copy(planner));
+    assert!(!has_copy(target));
+
+    let p = &c.node(planner).placer;
+    let replicate = async {
+        let id = p.replicate(sel, hosts, 1).await.unwrap();
+        c.eventually("replicated", Duration::from_secs(10), |_| {
+            p.job(id).is_some_and(|j| j.finished)
+        })
+        .await;
+        p.job(id).unwrap()
+    };
+    tokio::pin!(replicate);
+    let result = tokio::time::timeout(Duration::from_millis(100), &mut replicate).await;
+    c.heal();
+    let job = match result {
+        Ok(job) => job,
+        Err(_) => replicate.await,
+    };
+    assert!(job.error.is_none(), "{job:?}");
+    assert!(
+        has_copy(target),
+        "successful job left the target empty: {job:?}"
+    );
+}
