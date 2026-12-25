@@ -290,13 +290,16 @@ impl Placer {
         if work.copies.is_empty() {
             return Ok(Vec::new());
         }
-        let copies = futures::future::try_join_all(
-            work.copies
-                .into_iter()
-                .map(|(t, m)| self.run_replicate(job, m, vec![t], PARALLEL)),
-        );
+        // Each host's part runs to its end, whatever becomes of another's.
+        let copies = futures::future::join_all(work.copies.into_iter().map(|(t, m)| async {
+            let host = t.name.clone();
+            match self.run_replicate(job, m, vec![t], PARALLEL).await {
+                Ok(failed) => failed,
+                Err(e) => vec![format!("{host}: {e}")],
+            }
+        }));
         tokio::select! {
-            r = copies => Ok(r?.into_iter().flatten().collect()),
+            r = copies => Ok(r.into_iter().flatten().collect()),
             // A replication waits for its target to come back, and each
             // file two minutes for its source: end the pass instead. The
             // next one plans without that host.

@@ -401,6 +401,134 @@ async fn repairs_from_two_hosts_do_not_trip_over_each_other() {
     }
 }
 
+/// A small file replaced by a large one between the plan and the copy is
+/// not copied: the plan's room and the group's size did not count it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_file_that_grew_since_the_plan_is_left_alone() {
+    let c = ready(3).await;
+    let dir = hub(&c).await;
+    let f = file(&c, 3, dir, "tokenizer.json", 4096).await;
+    let other = file(&c, 3, dir, "config.json", 100).await;
+    c.small_files(None).await;
+    // n1 and n2 take the request two seconds after it was planned.
+    let by = Duration::from_secs(2);
+    for n in [1, 2] {
+        let filter = c.node(n).rpc.filter().clone();
+        filter.slow(NodeId(1), nest_rpc::service::ADMIN, by);
+    }
+    let p = &c.node(1).placer;
+    let id = p.repair_small_files();
+    c.eventually("planned", Duration::from_secs(10), |c| {
+        let j = c.node(1).placer.job(id).unwrap();
+        j.hosts.get("n2").is_some_and(|p| p.total_files == 2)
+    })
+    .await;
+    let v = &c.node(3).vfs;
+    let (fh, _) = v.open(f, oflags::WRONLY).await.unwrap();
+    v.write(fh, 0, vec![8u8; BIG]).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("grown", Duration::from_secs(2), |c| {
+        (1..=3).all(|n| {
+            let a = c.attr(n, f).unwrap();
+            a.gen_state == GenState::Stable && a.size == BIG as u64
+        })
+    })
+    .await;
+    let j = wait_job(&c, id, Duration::from_secs(30)).await;
+    // n1's own part needs no request and began at once: its copy of the
+    // old content was refused, or it saw the new size too.
+    let why = &j.hosts["n2"].failed;
+    assert!(
+        why.len() == 1 && why[0].1.contains("another size"),
+        "{why:?}"
+    );
+    assert_eq!((on(&c, f), on(&c, other)), (vec![3], vec![1, 2, 3]));
+    // The next pass plans by its new size.
+    c.heal();
+    let j = repair(&c).await;
+    assert!(j.error.is_none(), "{j:?}");
+    assert_eq!(on(&c, f), [3]);
+}
+
+/// A host whose answer to the start is lost: the other hosts' parts run to
+/// their end, the lost one is told to stop, and a pass beside what it may
+/// still be doing ends well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_start_ends_no_other_part_and_the_next_pass_works() {
+    let c = ready(4).await;
+    hub(&c).await;
+    import_many(&c, 3000).await;
+    let admin = nest_rpc::service::ADMIN;
+    let slow = |n: u64, ms| {
+        let filter = c.node(n).rpc.filter().clone();
+        filter.slow(NodeId(1), admin, Duration::from_millis(ms));
+    };
+    // Every host answers the first question after 1.5 s; the start then
+    // reaches n4 only after its caller gave up.
+    for n in [1, 2, 3, 4] {
+        slow(n, 1500);
+    }
+    c.small_files(None).await;
+    let p = &c.node(1).placer;
+    let id = p.repair_small_files();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    slow(4, 11_000);
+    let j = wait_job(&c, id, Duration::from_secs(60)).await;
+    let why = j.error.clone().unwrap();
+    assert!(why.contains("n4"), "{why}");
+    for n in ["n2", "n3"] {
+        assert_eq!(j.hosts[n].done_files, 3000, "{:?}", j.hosts);
+    }
+    // The next pass, while n4 may be at the part nobody watches.
+    for n in [1, 2, 3, 4] {
+        slow(n, 0);
+    }
+    let j = repair(&c).await;
+    assert!(j.error.is_none(), "{j:?}");
+    let r = p.small_files(0).await.unwrap();
+    assert_eq!((r.files, r.short), (3000, 0));
+    assert_eq!(c.node(4).data.store().scan().unwrap().len(), 3000);
+}
+
+/// Two parts for the same files on the same host at once, one of them
+/// watched by nobody: no failure, no file twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_pass_beside_a_forgotten_part_does_no_harm() {
+    let c = ready(3).await;
+    hub(&c).await;
+    import_many(&c, 3000).await;
+    let v = c.node(2).vfs.clone();
+    let mut files: Vec<_> = {
+        let r = c.node(1).meta.open_reader().unwrap();
+        let hub = nest_meta::query::resolve(&r, small::HUB.as_bytes()).unwrap();
+        nest_meta::query::small_files(&r, hub.unwrap(), 1 << 20)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.file, f.size, Default::default()))
+            .collect()
+    };
+    assert_eq!(files.len(), 3000);
+    let forgotten = tokio::spawn(async move {
+        let live = NodeId(2).live_store();
+        while !files.is_empty() {
+            let group = files.split_off(files.len().saturating_sub(256));
+            let r = v.replicate_together(group, live, 8, || false).await;
+            assert!(r.iter().all(|r| matches!(r, Some(Ok(_)))), "{r:?}");
+        }
+    });
+    c.small_files(None).await;
+    let j = repair(&c).await;
+    assert!(j.error.is_none(), "{j:?}");
+    forgotten.await.unwrap();
+    c.converge().await;
+    assert_eq!(p_short(&c).await, 0);
+    assert_eq!(c.node(2).data.store().scan().unwrap().len(), 3000);
+}
+
+async fn p_short(c: &TestCluster) -> u64 {
+    c.node(1).placer.small_files(1).await.unwrap().short
+}
+
 fn dir_bytes(p: std::path::PathBuf) -> u64 {
     let Ok(rd) = std::fs::read_dir(p) else {
         return 0;

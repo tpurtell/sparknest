@@ -769,7 +769,10 @@ impl Admin {
                 if progress.lock().cancelled {
                     break;
                 }
-                let files: Vec<_> = group.iter().map(|(f, _)| (*f, counter())).collect();
+                let files: Vec<_> = group
+                    .iter()
+                    .map(|(f, size)| (*f, *size, counter()))
+                    .collect();
                 let r = vfs
                     .replicate_together(files, target, parallel, || progress.lock().cancelled)
                     .await;

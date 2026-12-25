@@ -3822,7 +3822,15 @@ model by size leaves each small file on one host like any other.
    256 MiB are copied, then listed by one `Batch` of `PublishReplica`, for
    every replicate job. A file two jobs want on one host is copied by the
    first; the other looks again afterwards. Files over 32 MiB are listed
-   one by one, as before.
+   one by one, as before. A file that has another size by then than in the
+   plan is refused and left to the next pass: the room and the group were
+   reckoned without it.
+   A copy's bytes are deleted only when the state machine refuses it. When
+   the commit's answer is lost (ADR-013) they stay, since the commit may
+   still come; the next try publishes them, and what is never listed goes
+   at the host's next start like any unlisted object (an archive store has
+   no such sweep). This now holds for single copies and adopted files too.
+   A copy abandoned before that takes its object with it.
 6. **Older hosts get no copies from the rule**: they would commit one entry
    per file. They get them once upgraded. No message, persisted type or
    schema changes.

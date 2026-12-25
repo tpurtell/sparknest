@@ -1793,7 +1793,10 @@ impl Placer {
         if files.is_empty() {
             return Ok(None);
         }
-        admin::call(
+        // Known before it starts, so a cancel reaches it whatever becomes
+        // of the answer.
+        job.lock().host_jobs.push((h.node, hid));
+        let started = admin::call(
             self.rpc(),
             h.node,
             &AdminReq::StartReplicate {
@@ -1804,14 +1807,10 @@ impl Placer {
             },
             Duration::from_secs(10),
         )
-        .await?;
-        let late = {
-            let mut j = job.lock();
-            j.host_jobs.push((h.node, hid));
-            j.cancelled
-        };
-        if late {
-            // Cancelled while this host was starting: tell it too.
+        .await;
+        if started.is_err() || job.lock().cancelled {
+            // Cancelled while this host was starting: tell it too. Or no
+            // answer: it may have started all the same, watched by nobody.
             let _ = admin::call(
                 self.rpc(),
                 h.node,
@@ -1820,7 +1819,7 @@ impl Placer {
             )
             .await;
         }
-        Ok(Some(hid))
+        started.map(|_| Some(hid))
     }
 
     /// Hand files this node just imported to the hosts with the most free

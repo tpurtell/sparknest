@@ -721,19 +721,7 @@ async fn adopt_archive(
     .await
     .map_err(|e| NestError::Io(e.to_string()))?
     .map_err(NestError::Io)?;
-    let r = vfs
-        .data()
-        .meta()
-        .propose(Command::PublishReplica {
-            file,
-            generation: attr.generation,
-            store: a.id,
-        })
-        .await;
-    if let Err(e) = r {
-        let _ = a.store.delete(key);
-        return Err(e);
-    }
+    vfs.publish_object(&attr, a.id, a.store.clone()).await?;
     Ok(true)
 }
 
