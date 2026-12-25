@@ -147,6 +147,12 @@ async fn usage_is_counted_per_host_and_drives_speedup_and_tidy() {
         "{:?}",
         copies[0].why
     );
+    // A copy that does not land fails the job; applied again, it does.
+    c.node(3).data.store().set_reserve(u64::MAX / 4);
+    let job = wait_job(&c, p.apply_plan(plan.id).await.unwrap()).await;
+    assert_eq!(job.hosts["n3"].failed.len(), 1, "{job:?}");
+    assert!(job.error.is_some(), "{job:?}");
+    c.node(3).data.store().set_reserve(0);
     let job = wait_job(&c, p.apply_plan(plan.id).await.unwrap()).await;
     assert!(job.error.is_none(), "{job:?}");
     c.converge().await;

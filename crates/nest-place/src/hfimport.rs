@@ -493,6 +493,10 @@ pub async fn run(
         if let Err(e) = placed {
             out.status = "failed".into();
             out.note = format!("placing blobs: {e}");
+            progress
+                .lock()
+                .errors
+                .push(format!("{}: {}", out.repo, out.note));
             all_verified = false;
             outcomes.lock().push(out);
             continue;
@@ -574,6 +578,10 @@ pub async fn run(
                     bad.first().cloned().unwrap_or_default()
                 );
             }
+            progress
+                .lock()
+                .errors
+                .push(format!("{}: {}", out.repo, out.note));
         }
         outcomes.lock().push(out);
     }

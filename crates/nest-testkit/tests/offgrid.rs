@@ -779,6 +779,7 @@ async fn a_copy_that_fails_is_not_counted_as_done() {
     let job = wait_job(&c, id).await;
     let h = &job.hosts["n2"];
     assert_eq!(h.failed.len(), 1, "{job:?}");
+    assert!(job.error.is_some(), "{job:?}");
     assert_eq!((h.done_files, h.done_bytes), (0, 0), "{job:?}");
     assert_eq!((h.total_files, h.total_bytes), (1, 1 << 20), "{job:?}");
     assert_eq!(holders(&c, f), [1]);

@@ -3088,6 +3088,9 @@ components:
           type: boolean
         error:
           type: [string, "null"]
+          description: >-
+            Why it failed, also when only some of its files did (each is in
+            its host's `failed`); null when everything was done.
         started_ms:
           type: integer
           description: Unix milliseconds.

@@ -3,6 +3,15 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-25 — Importing another revision, and jobs that failed say so
+
+`nest hf import` and `nest import` accept a blob the repo already links into
+the hub's shared store, as they do a repo's own (same name, same size). A
+link to anything else stays an error. A job with files it did not get done
+now ends as failed, not done: imports, `nest hf share`, replicates, applied
+plans, and a `nest hf download` that could not write its ref. A plan's
+copies kept because a rule now needs them are not failures (CuteAFD #1306).
+
 ## 2026-12-25 — End a push when a posted RDMA write fails (ADR-102)
 
 A source now reports its name and ends the group if a posted slot write

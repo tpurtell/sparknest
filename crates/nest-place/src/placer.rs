@@ -99,6 +99,17 @@ pub fn disk_label(host: &str, k: u64) -> String {
 /// Hosts' stores by host name (`Placer::disks_listing`).
 pub type DisksByHost = HashMap<String, Vec<admin::DiskInfo>>;
 
+/// How a job with files it did not get done ends: failed, never done.
+fn ended(failed: &[String]) -> NestResult<()> {
+    match failed.first() {
+        Some(first) => Err(NestError::Io(format!(
+            "{} not done (e.g. {first})",
+            failed.len()
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn cancelled(job: &Mutex<ClusterJob>) -> NestResult<()> {
     if job.lock().cancelled {
         return Err(NestError::Io(
@@ -1584,6 +1595,7 @@ impl Placer {
         let me = self.clone();
         tokio::spawn(async move {
             let r = me.run_replicate(&job, m, hosts, parallel).await;
+            let r = r.and_then(|failed| ended(&failed));
             let mut j = job.lock();
             j.finished = true;
             j.finished_ms = Some(now_ms());
@@ -1592,13 +1604,15 @@ impl Placer {
         Ok(id)
     }
 
+    /// Copy `m` onto `hosts` as (part of) `job`; the files that were not
+    /// copied, and why.
     async fn run_replicate(
         &self,
         job: &Mutex<ClusterJob>,
         m: Manifest,
         hosts: Vec<Target>,
         parallel: usize,
-    ) -> NestResult<()> {
+    ) -> NestResult<Vec<String>> {
         job.lock().pending = m.entries.iter().filter(|e| !e.stable).count() as u64;
         let mut started = Vec::new();
         for h in &hosts {
@@ -1613,7 +1627,7 @@ impl Placer {
             if job.lock().cancelled {
                 // The cancel reached the hosts' parts already (or reaches a
                 // part started meanwhile, in start_host_part): stop polling.
-                return Ok(());
+                return Ok(vec![]);
             }
             let mut all_done = true;
             for (h, hid, restarts) in started.iter_mut() {
@@ -1668,7 +1682,12 @@ impl Placer {
             }
             started.retain(|(_, hid, _)| *hid != 0);
             if all_done {
-                return Ok(());
+                let j = job.lock();
+                return Ok(hosts
+                    .iter()
+                    .filter_map(|h| j.hosts.get(&h.name))
+                    .flat_map(|p| p.failed.iter().map(|(_, why)| why.clone()))
+                    .collect());
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -2615,6 +2634,8 @@ impl Placer {
             // old commit stays named and nothing is replaced (ADR-095).
             let mut update_notes = Vec::new();
             let mut replace_old = None;
+            // Why the branch does not name the new commit, if it should.
+            let mut unnamed = None;
             if let Some(r) = ref_path.clone() {
                 let sha = plan.sha.clone();
                 let snap = snap.clone();
@@ -2631,17 +2652,18 @@ impl Placer {
                     let mut notes = Vec::new();
                     let mut replace = None;
                     if !snap.is_dir() {
-                        return (notes, replace);
+                        return (notes, replace, None);
                     }
                     if let Some((u, old)) = &previous {
                         let whole = !cancelled
                             && !failed
                             && names.iter().all(|n| std::fs::metadata(snap.join(n)).is_ok());
                         if !whole {
-                            notes.push(format!(
+                            let why = format!(
                                 "refs/{b} still names {old:.7}: the new commit is not whole, so nothing was replaced; run it again to finish"
-                            ));
-                            return (notes, replace);
+                            );
+                            notes.push(why.clone());
+                            return (notes, replace, Some(why));
                         }
                         // A ref naming a commit with no snapshot (a plain
                         // hf download that failed) keeps nothing: hf
@@ -2666,10 +2688,11 @@ impl Placer {
                                     crate::hfimport::keep_ref(&b, old)
                                 )),
                                 Err(e) => {
-                                    notes.push(format!(
+                                    let why = format!(
                                         "could not keep {old:.7} ({e}); refs/{b} left on it"
-                                    ));
-                                    return (notes, replace);
+                                    );
+                                    notes.push(why.clone());
+                                    return (notes, replace, Some(why));
                                 }
                             }
                         }
@@ -2678,8 +2701,9 @@ impl Placer {
                         let _ = std::fs::create_dir_all(d);
                     }
                     if let Err(e) = std::fs::write(&r, &sha) {
-                        notes.push(format!("writing refs/{b}: {e}"));
-                        return (notes, replace);
+                        let why = format!("writing refs/{b}: {e}");
+                        notes.push(why.clone());
+                        return (notes, replace, Some(why));
                     }
                     if let (Some((Previous::Replace, old)), Some(refs)) = (&previous, &refs_dir)
                         && snap.parent().is_some_and(|d| d.join(old).is_dir())
@@ -2697,12 +2721,13 @@ impl Placer {
                             ));
                         }
                     }
-                    (notes, replace)
+                    (notes, replace, None)
                 })
                 .await;
-                if let Ok((n, rep)) = res {
+                if let Ok((n, rep, why)) = res {
                     update_notes = n;
                     replace_old = rep;
+                    unnamed = why;
                 }
             }
             if let Some(old) = replace_old {
@@ -2757,6 +2782,9 @@ impl Placer {
                     failed.len(),
                     failed[0]
                 ));
+            }
+            if j.error.is_none() && !j.cancelled {
+                j.error = unnamed;
             }
             j.finished = true;
             j.finished_ms = Some(now_ms());
@@ -3061,13 +3089,20 @@ impl Placer {
                 if let Some(b) = branch {
                     let ref_path = mount_hub.join(&repo_dir).join("refs").join(b);
                     let sha = plan.sha.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Some(d) = ref_path.parent() {
+                    let at = ref_path.clone();
+                    let written = tokio::task::spawn_blocking(move || {
+                        if let Some(d) = at.parent() {
                             let _ = std::fs::create_dir_all(d);
                         }
-                        std::fs::write(&ref_path, &sha)
+                        std::fs::write(&at, &sha)
                     })
-                    .await;
+                    .await
+                    .map_err(std::io::Error::other)
+                    .flatten();
+                    if let Err(e) = written {
+                        let e = format!("writing {}: {e}", ref_path.display());
+                        progress.lock().errors.push(e);
+                    }
                 }
                 if !failed.is_empty() {
                     return Err(NestError::Io(format!(
@@ -3270,6 +3305,7 @@ impl Placer {
         let fut = work(vfs, progress.clone(), notes);
         tokio::spawn(async move {
             let r = fut.await;
+            let r = r.and_then(|()| ended(&progress.lock().errors));
             progress.lock().finished = true;
             ticker.abort();
             mirror();
@@ -3509,13 +3545,13 @@ impl Placer {
         let me = self.clone();
         tokio::spawn(async move {
             let r = async {
-                me.run_replicate(&job, m.clone(), targets, parallel).await?;
+                let failed = me.run_replicate(&job, m.clone(), targets, parallel).await?;
                 // Never drop live copies for an offload that did not finish.
                 cancelled(&job)?;
-                let failed: usize = job.lock().hosts.values().map(|p| p.failed.len()).sum();
-                if failed > 0 {
+                if !failed.is_empty() {
                     return Err(NestError::Io(format!(
-                        "{failed} files failed to reach the archive; live copies kept"
+                        "{} files failed to reach the archive; live copies kept",
+                        failed.len()
                     )));
                 }
                 let files: Vec<FileId> = m
@@ -3831,8 +3867,11 @@ impl Placer {
                     };
                     Some(me.run_replicate(&job, m, vec![target], 8))
                 });
+                // Files not done, and why; the steps after go on without
+                // them. A copy kept because a rule now needs it is not one.
+                let mut failed = Vec::new();
                 for r in futures::future::join_all(adds).await {
-                    r?;
+                    failed.append(&mut r?);
                 }
                 for step in &plan.steps {
                     cancelled(&job)?;
@@ -3894,7 +3933,7 @@ impl Placer {
                                 .collect(),
                             dangling: vec![],
                         };
-                        me.run_replicate(&job, m, targets, 8).await?;
+                        failed.append(&mut me.run_replicate(&job, m, targets, 8).await?);
                         cancelled(&job)?;
                     }
                     // Moving: only what the keeping host now holds.
@@ -3916,10 +3955,10 @@ impl Placer {
                             let p = j.hosts.entry(host.clone()).or_default();
                             p.total_files += skip.len() as u64;
                             for x in skip {
-                                p.failed.push((
-                                    x.file,
-                                    format!("{}: kept, the target host has no copy yet", x.label()),
-                                ));
+                                let why =
+                                    format!("{}: kept, the target host has no copy yet", x.label());
+                                failed.push(why.clone());
+                                p.failed.push((x.file, why));
                             }
                         }
                         keep
@@ -3947,12 +3986,13 @@ impl Placer {
                             let p = j.hosts.entry(host.clone()).or_default();
                             p.done_files += removed;
                             p.total_files += copies.len() as u64;
+                            failed.extend(refused.iter().map(|(_, why)| why.clone()));
                             p.failed.extend(refused);
                         }
                         other => return Err(NestError::Io(format!("unexpected {other:?}"))),
                     }
                 }
-                Ok(())
+                ended(&failed)
             }
             .await;
             let mut j = job.lock();

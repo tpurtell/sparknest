@@ -18,10 +18,11 @@
 //! (ADR-055): the object goes into the archive's objects, and the entry is
 //! committed together with the archive's copy and without one here.
 
+use crate::selector;
 use nest_data::{Archive, Vfs};
 use nest_meta::{Command, Reply, SealPolicy, query};
 use nest_store::ObjectKey;
-use nest_types::{FileId, NestError, NestResult, StoreId, Timestamp};
+use nest_types::{FileId, FileKind, NestError, NestResult, StoreId, Timestamp};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::os::unix::ffi::OsStrExt;
@@ -174,6 +175,46 @@ async fn ensure_dir(vfs: &Vfs, parent: FileId, name: &[u8]) -> NestResult<(FileI
     }
 }
 
+/// The file that `file`, a repo's blob in directory `dir`, stands for:
+/// itself, or the one in the hub's shared store when it is a link as
+/// huggingface_hub ≥ 1.32 leaves them (`<hub>/<repo>/blobs/<etag>` →
+/// `<hub>/blobs/xx/<xet>`, ADR-010). A link to anything else is an error.
+fn stored_blob(vfs: &Vfs, dir: FileId, file: FileId) -> NestResult<FileId> {
+    let bad = |target: &str, why: &str| {
+        NestError::Invalid(format!("its blob in the hub is a link to {target}, {why}"))
+    };
+    vfs.data()
+        .with_reader(|c| {
+            let Some(target) = query::readlink(c, file)? else {
+                return Ok(Ok(file));
+            };
+            let target = String::from_utf8_lossy(&target).into_owned();
+            let dir = query::path_of(c, dir)?.unwrap_or_default();
+            let dir = String::from_utf8_lossy(&dir).into_owned();
+            let Ok((id, mut at)) = selector::resolve_path(c, &format!("{dir}/{target}")) else {
+                return Ok(Err(bad(&target, "which is not found")));
+            };
+            let shared = dir
+                .strip_suffix("/blobs")
+                .and_then(|repo| repo.rsplit_once('/'))
+                .and_then(|(hub, _)| selector::resolve_path(c, &format!("{hub}/blobs")).ok())
+                .map(|(id, _)| id);
+            let is_file = query::getattr(c, id)?.is_some_and(|a| a.kind == FileKind::Regular);
+            while is_file && Some(at) != shared {
+                match query::dir_parent(c, at)? {
+                    Some(up) if up != at => at = up,
+                    _ => break,
+                }
+            }
+            Ok(if is_file && Some(at) == shared {
+                Ok(id)
+            } else {
+                Err(bad(&target, "not to a file in the hub's shared store"))
+            })
+        })
+        .map_err(sql)?
+}
+
 pub async fn run(
     vfs: Arc<Vfs>,
     opts: ImportOptions,
@@ -286,7 +327,11 @@ pub async fn run(
                         .with_reader(|c| query::lookup(c, id, &name))
                         .map_err(sql)?;
                     if let Some(file) = existing {
-                        match vfs.adopt_local(file, &path, md.len()).await {
+                        let r = match stored_blob(&vfs, id, file) {
+                            Ok(file) => vfs.adopt_local(file, &path, md.len()).await,
+                            Err(e) => Err(e),
+                        };
+                        match r {
                             Ok(adopted) => {
                                 let mut p = progress.lock();
                                 if adopted {
@@ -753,17 +798,19 @@ pub async fn import_entries(
             // Content-addressed blobs the cluster already has: this host's
             // (or the archive's) file becomes its copy (a hard link,
             // nothing transferred).
-            let r = match (e.seal, archive) {
-                (false, _) => Ok(false),
-                (true, None) => vfs.adopt_local(file, &real, md.len()).await,
-                (true, Some(a)) => {
+            let r = match (e.seal, stored_blob(vfs, parent, file), archive) {
+                (false, ..) => Ok(false),
+                (true, Err(e), _) => Err(e),
+                (true, Ok(file), None) => vfs.adopt_local(file, &real, md.len()).await,
+                (true, Ok(file), Some(a)) => {
                     adopt_archive(vfs, a, file, &real, md.len(), copy, progress).await
                 }
             };
             let mut p = progress.lock();
             match r {
                 Ok(true) => p.adopted += 1,
-                // Same name, other size: not the same blob; a person decides.
+                // Same name, other size (or a link to something else): not
+                // the same blob; a person decides.
                 Err(NestError::Invalid(m)) => p.errors.push(format!("{}: {m}", e.src.display())),
                 // Already a copy here, or another filesystem: nothing to do.
                 _ => p.skipped += 1,

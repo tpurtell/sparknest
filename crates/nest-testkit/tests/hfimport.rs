@@ -240,6 +240,7 @@ async fn another_filesystem_is_copied() {
         "without copy, another filesystem fails: {:?}",
         job.notes
     );
+    assert!(job.error.is_some(), "{job:?}");
     let job = wait_job(&c, p.hf_import(opts(src.clone(), false, None))).await;
     assert!(job.error.is_none(), "{job:?}");
     assert!(
@@ -463,4 +464,290 @@ async fn import_into_an_archive_copies_from_another_filesystem() {
         vec![5u8; 1 << 20]
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The name the Hub gives a large file's blob: its SHA-256.
+fn sha(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A staged cache of `org/m` holding one revision, as an upload leaves it:
+/// blobs named by SHA-256, one snapshot, one ref.
+fn staged_revision(root: &Path, commit: &str, branch: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let m = root.join("models--org--m");
+    std::fs::create_dir_all(m.join("snapshots").join(commit)).unwrap();
+    for (name, body) in files {
+        let blob = sha(body);
+        write(&m.join("blobs").join(&blob), body);
+        symlink(
+            format!("../../blobs/{blob}"),
+            m.join("snapshots").join(commit).join(name),
+        )
+        .unwrap();
+    }
+    write(&m.join("refs").join(branch), commit.as_bytes());
+    m
+}
+
+/// `nest hf import --offline --no-copy`.
+fn offline(src: PathBuf) -> HfImportOptions {
+    HfImportOptions {
+        copy: false,
+        ..opts(src, false, None)
+    }
+}
+
+fn lookup(c: &TestCluster, path: &str) -> Option<FileAttr> {
+    let conn = c.node(1).meta.open_reader().unwrap();
+    let (id, _) = nest_place::selector::resolve_path(&conn, path).ok()?;
+    nest_meta::query::getattr(&conn, id).unwrap()
+}
+
+async fn dir_id(c: &TestCluster, path: &str) -> FileId {
+    let mut id = FileId::ROOT;
+    let mut at = String::new();
+    for comp in path.split('/').filter(|x| !x.is_empty()) {
+        at = format!("{at}/{comp}");
+        id = match lookup(c, &at) {
+            Some(a) => a.id,
+            None => {
+                let v = &c.node(1).vfs;
+                v.mkdir(id, comp.as_bytes(), 0o755).await.unwrap().id
+            }
+        };
+    }
+    id
+}
+
+/// Point `org/m`'s blob `name` at `target`, replacing what is there.
+async fn relink(c: &TestCluster, name: &str, target: &str) {
+    let v = &c.node(1).vfs;
+    let blobs = dir_id(c, "/hub/models--org--m/blobs").await;
+    if lookup(c, &format!("/hub/models--org--m/blobs/{name}")).is_some() {
+        v.unlink(blobs, name.as_bytes()).await.unwrap();
+    }
+    v.symlink(blobs, name.as_bytes(), target.as_bytes())
+        .await
+        .unwrap();
+}
+
+/// Move `org/m`'s blob of `body` into the hub's shared store and leave a
+/// link, as huggingface_hub ≥ 1.32 (and an import's last step) does.
+/// Returns the shared path.
+async fn share_blob(c: &TestCluster, body: &[u8]) -> String {
+    let name = sha(body);
+    // Its Xet hash: any other 64 hex digits.
+    let xet = sha(name.as_bytes());
+    let blobs = dir_id(c, "/hub/models--org--m/blobs").await;
+    let shared = dir_id(c, &format!("/hub/blobs/{}", &xet[..2])).await;
+    c.node(1)
+        .vfs
+        .rename(
+            blobs,
+            name.as_bytes(),
+            shared,
+            xet.as_bytes(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    relink(c, &name, &format!("../../blobs/{}/{xet}", &xet[..2])).await;
+    format!("/hub/blobs/{}/{xet}", &xet[..2])
+}
+
+/// The first revision of `org/m` imported, its weights in the shared store.
+async fn first_revision(c: &TestCluster, root: &Path, a: &[u8], b: &[u8]) {
+    let src = staged_revision(root, "c1", "main", &[("a.bin", a), ("b.bin", b)]);
+    let job = wait_job(c, c.node(1).placer.hf_import(offline(src))).await;
+    assert_eq!(job.error, None, "{job:?}");
+    share_blob(c, a).await;
+    share_blob(c, b).await;
+}
+
+/// A second revision (#1306): files it shares with the first are links into
+/// the hub's shared store by then and count as there; so does everything
+/// when the same revision comes again, and nothing of a revision that
+/// shares no file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_later_revision_imports_beside_blobs_in_the_shared_store() {
+    let c = ready(2).await;
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("stage");
+    let (a, b, d, e) = (
+        vec![1u8; 2 << 20],
+        vec![2u8; 1 << 20],
+        vec![4u8; 1 << 20],
+        vec![5u8; 1 << 20],
+    );
+    first_revision(&c, &root.join("1"), &a, &b).await;
+    let base = "/hub/models--org--m";
+
+    let second = staged_revision(
+        &root.join("2"),
+        "c2",
+        "low",
+        &[("a.bin", &a), ("b.bin", &b), ("d.bin", &d)],
+    );
+    let job = wait_job(&c, p.hf_import(offline(second.clone()))).await;
+    assert_eq!(job.error, None, "{job:?}");
+    let ip = p.import_progress(job.id).unwrap();
+    assert_eq!((ip.files, ip.skipped), (1, 2), "{ip:?}");
+    for (name, body) in [("a.bin", &a), ("b.bin", &b), ("d.bin", &d)] {
+        assert_eq!(
+            &read_path(&c, &format!("{base}/snapshots/c2/{name}")).await,
+            body
+        );
+    }
+    assert_eq!(read_path(&c, &format!("{base}/refs/low")).await, b"c2");
+    let kept = lookup(&c, &format!("{base}/blobs/{}", sha(&a))).unwrap();
+    assert_eq!(kept.kind, FileKind::Symlink, "the link stays as it was");
+
+    let job = wait_job(&c, p.hf_import(offline(second))).await;
+    assert_eq!(job.error, None, "{job:?}");
+    let ip = p.import_progress(job.id).unwrap();
+    assert_eq!((ip.files, ip.skipped), (0, 3), "{ip:?}");
+
+    let third = staged_revision(&root.join("3"), "c3", "other", &[("e.bin", &e)]);
+    let job = wait_job(&c, p.hf_import(offline(third))).await;
+    assert_eq!(job.error, None, "{job:?}");
+    let ip = p.import_progress(job.id).unwrap();
+    assert_eq!((ip.files, ip.skipped), (1, 0), "{ip:?}");
+    assert_eq!(
+        read_path(&c, &format!("{base}/snapshots/c3/e.bin")).await,
+        e
+    );
+    assert_eq!(read_path(&c, &format!("{base}/refs/other")).await, b"c3");
+}
+
+/// A shared blob only another host holds gains this host's copy, and an
+/// archive's, as a repo's own blob does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_shared_blob_is_adopted_like_a_repos_own() {
+    let c = ready(2).await;
+    let root = c.state_dir(1).parent().unwrap().join("stage");
+    let a = vec![1u8; 2 << 20];
+    let src = staged_revision(&root, "c1", "main", &[("a.bin", &a)]);
+    let job = c.node(2).placer.hf_import(offline(src.clone()));
+    c.eventually("n2's import", Duration::from_secs(30), |c| {
+        c.node(2).placer.job(job).is_some_and(|j| j.finished)
+    })
+    .await;
+    c.converge().await;
+    let shared = share_blob(&c, &a).await;
+    assert_eq!(live_stores(&c, &shared), [2]);
+
+    let p = c.node(1).placer.clone();
+    let job = wait_job(&c, p.hf_import(offline(src.clone()))).await;
+    assert_eq!(job.error, None, "{job:?}");
+    assert_eq!(p.import_progress(job.id).unwrap().adopted, 1);
+    assert_eq!(live_stores(&c, &shared), [1, 2]);
+
+    let archive = root.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    p.add_store("nas", archive.to_str().unwrap(), &["n1".into()])
+        .await
+        .unwrap();
+    let sid = p.stores().await.unwrap()[0].id.0;
+    let mut o = offline(src);
+    o.archive = Some("nas".into());
+    let job = wait_job(&c, p.hf_import(o)).await;
+    assert_eq!(job.error, None, "{job:?}");
+    assert_eq!(live_stores(&c, &shared), [1, 2, sid]);
+}
+
+/// One of three files cannot be placed: whatever is in its place (a file or
+/// link with other content, a link to nothing, one that leaves the shared
+/// store), the job fails, names it, and leaves no snapshot or ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_file_of_three_that_cannot_be_placed_fails_the_job() {
+    let c = ready(1).await;
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("stage");
+    let (a, b, d) = (vec![1u8; 2 << 20], vec![2u8; 1 << 20], vec![4u8; 1 << 20]);
+    first_revision(&c, &root.join("1"), &a, &b).await;
+    let other = {
+        let l = lookup(&c, &format!("/hub/models--org--m/blobs/{}", sha(&b))).unwrap();
+        let conn = c.node(1).meta.open_reader().unwrap();
+        let t = nest_meta::query::readlink(&conn, l.id).unwrap().unwrap();
+        String::from_utf8(t).unwrap()
+    };
+    // The right content, but outside the shared store.
+    let stray = root.join("stray");
+    write(&stray.join("a.bin"), &a);
+    let job = p.import(nest_place::import::ImportOptions {
+        src: stray,
+        dst: "/data".into(),
+        r#move: false,
+        seal: nest_place::import::SealMode::None,
+        copy: false,
+    });
+    assert_eq!(wait_job(&c, job).await.error, None);
+
+    let src = staged_revision(
+        &root.join("2"),
+        "c2",
+        "low",
+        &[("a.bin", &a), ("b.bin", &b), ("d.bin", &d)],
+    );
+    for (target, why) in [
+        (other.as_str(), "left alone"),
+        ("../../blobs/00/gone", "not found"),
+        (
+            "../../../data/a.bin",
+            "not to a file in the hub's shared store",
+        ),
+        ("../../blobs", "not to a file in the hub's shared store"),
+    ] {
+        relink(&c, &sha(&a), target).await;
+        let job = wait_job(&c, p.hf_import(offline(src.clone()))).await;
+        let failed = &job.hosts["n1"].failed;
+        assert_eq!(failed.len(), 1, "{target}: {job:?}");
+        assert!(
+            failed[0].1.contains(&sha(&a)) && failed[0].1.contains(why),
+            "{target}: {failed:?}"
+        );
+        assert!(
+            job.error.as_ref().is_some_and(|e| e.contains(&sha(&a))),
+            "{target}: {job:?}"
+        );
+        assert!(lookup(&c, "/hub/models--org--m/snapshots/c2").is_none());
+        assert!(lookup(&c, "/hub/models--org--m/refs/low").is_none());
+    }
+
+    // `nest import` of the same tree judges the blob the same way.
+    let tree = nest_place::import::ImportOptions {
+        src: src.clone(),
+        dst: "/hub/models--org--m".into(),
+        r#move: false,
+        seal: nest_place::import::SealMode::Blobs,
+        copy: false,
+    };
+    let job = wait_job(&c, p.import(tree.clone())).await;
+    assert!(job.error.is_some(), "{job:?}");
+    let xet = sha(sha(&a).as_bytes());
+    relink(&c, &sha(&a), &format!("../../blobs/{}/{xet}", &xet[..2])).await;
+    let job = wait_job(&c, p.import(tree)).await;
+    assert_eq!(job.error, None, "{job:?}");
+
+    // Every blob in place, but a snapshot entry that leads nowhere.
+    let v = &c.node(1).vfs;
+    let snap = dir_id(&c, "/hub/models--org--m/snapshots/c2").await;
+    v.unlink(snap, b"d.bin").await.unwrap();
+    v.symlink(snap, b"d.bin", b"../../blobs/gone")
+        .await
+        .unwrap();
+    let job = wait_job(&c, p.hf_import(offline(src.clone()))).await;
+    assert!(
+        job.error
+            .as_ref()
+            .is_some_and(|e| e.contains("did not verify")),
+        "{job:?}"
+    );
+    v.unlink(snap, b"d.bin").await.unwrap();
+    let job = wait_job(&c, p.hf_import(offline(src))).await;
+    assert_eq!(job.error, None, "{job:?}");
 }
