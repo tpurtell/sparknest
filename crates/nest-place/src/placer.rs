@@ -1677,10 +1677,12 @@ impl Placer {
         parallel: usize,
     ) -> NestResult<Vec<String>> {
         job.lock().pending = m.entries.iter().filter(|e| !e.stable).count() as u64;
-        let mut started = Vec::new();
-        for h in &hosts {
+        // Drain every destination even when another cannot start. Keep
+        // transport errors distinct from file failures so a move cannot
+        // proceed to its removal phase after an uncertain start.
+        let parts = hosts.iter().map(|h| async {
             if job.lock().cancelled {
-                break;
+                return Ok(Vec::new());
             }
             let part = {
                 let mut j = job.lock();
@@ -1688,78 +1690,87 @@ impl Placer {
                 j.copy_parts.push((h.name.clone(), JobProgress::default()));
                 part
             };
-            if let Some(hid) = self.start_host_part(job, &m, h, parallel, part).await? {
-                started.push((h.clone(), hid, 0u32, part));
+            self.run_host_part(job, &m, h, parallel, part)
+                .await
+                .map_err(|e| {
+                    job.lock().copy_parts[part].1.finished = true;
+                    format!("{}: {e}", h.name)
+                })
+        });
+        let mut errors = Vec::new();
+        let mut failed = Vec::new();
+        for result in futures::future::join_all(parts).await {
+            match result {
+                Ok(files) => failed.extend(files),
+                Err(e) => errors.push(e),
             }
         }
-        loop {
-            if job.lock().cancelled {
-                // The cancel reached the hosts' parts already (or reaches a
-                // part started meanwhile, in start_host_part): stop polling.
-                return Ok(vec![]);
+        if errors.is_empty() {
+            Ok(failed)
+        } else {
+            if let Err(e) = ended(&failed) {
+                errors.push(e.to_string());
             }
-            let mut all_done = true;
-            for (h, hid, restarts, part) in started.iter_mut() {
-                match admin::call(
-                    self.rpc(),
-                    h.node,
-                    &AdminReq::JobStatus { job: *hid },
-                    Duration::from_secs(10),
-                )
-                .await
-                {
-                    Ok(AdminResp::Job(p)) => {
-                        all_done &= p.finished;
-                        job.lock().copy_parts[*part].1 = p;
-                    }
-                    Ok(_) => {}
-                    Err(NestError::Io(e)) if e.starts_with("no job ") => {
-                        // The host restarted and forgot its part (jobs live
-                        // in memory): start what it still lacks (ADR-091).
-                        all_done = false;
-                        *restarts += 1;
-                        if *restarts > HOST_PART_RESTARTS {
-                            return Err(NestError::Unavailable(format!(
-                                "{} lost its part of the job {HOST_PART_RESTARTS} times",
-                                h.name
-                            )));
-                        }
-                        tracing::warn!(
-                            host = %h.name,
-                            restarts = *restarts,
-                            "host forgot its part of a replication job; starting it again"
-                        );
-                        job.lock()
-                            .notes
-                            .push(format!("{} restarted: its part started again", h.name));
-                        match self.start_host_part(job, &m, h, parallel, *part).await {
-                            Ok(Some(n)) => *hid = n,
-                            // Every copy landed before it forgot: done there.
-                            Ok(None) => *hid = 0,
-                            Err(e) => tracing::warn!(
-                                host = %h.name,
-                                error = %e,
-                                "starting a host's part again failed"
-                            ),
-                        }
-                    }
-                    Err(e) => {
-                        all_done = false;
-                        tracing::warn!(host = %h.name, error = %e, "polling replication job failed");
+            Err(NestError::Io(errors.join("; ")))
+        }
+    }
+
+    async fn run_host_part(
+        &self,
+        job: &Mutex<ClusterJob>,
+        m: &Manifest,
+        h: &Target,
+        parallel: usize,
+        part: usize,
+    ) -> NestResult<Vec<String>> {
+        let Some(mut hid) = self.start_host_part(job, m, h, parallel, part).await? else {
+            return Ok(vec![]);
+        };
+        let mut restarts = 0;
+        while !job.lock().cancelled {
+            match admin::call(
+                self.rpc(),
+                h.node,
+                &AdminReq::JobStatus { job: hid },
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(AdminResp::Job(p)) => {
+                    let mut j = job.lock();
+                    j.copy_parts[part].1 = p;
+                    let progress = &j.copy_parts[part].1;
+                    if progress.finished {
+                        return Ok(progress.failed.iter().map(|(_, why)| why.clone()).collect());
                     }
                 }
-            }
-            started.retain(|(_, hid, _, _)| *hid != 0);
-            if all_done {
-                let j = job.lock();
-                return Ok(started
-                    .iter()
-                    .map(|(_, _, _, part)| &j.copy_parts[*part].1)
-                    .flat_map(|p| p.failed.iter().map(|(_, why)| why.clone()))
-                    .collect());
+                Ok(_) => return Err(NestError::Io("unexpected job status".into())),
+                Err(NestError::Io(e)) if e.starts_with("no job ") => {
+                    // Jobs live in memory. Restart only what it still lacks (ADR-091).
+                    restarts += 1;
+                    if restarts > HOST_PART_RESTARTS {
+                        return Err(NestError::Unavailable(format!(
+                            "lost its part of the job {HOST_PART_RESTARTS} times"
+                        )));
+                    }
+                    job.lock()
+                        .notes
+                        .push(format!("{} restarted: its part started again", h.name));
+                    match self.start_host_part(job, m, h, parallel, part).await {
+                        Ok(Some(n)) => hid = n,
+                        Ok(None) => return Ok(vec![]),
+                        Err(e) => {
+                            tracing::warn!(host = %h.name, error = %e, "starting a host's part again failed")
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(host = %h.name, error = %e, "polling replication job failed")
+                }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        Ok(vec![])
     }
 
     /// Start, on `h`, the copies of `m`'s stable files it has no live copy

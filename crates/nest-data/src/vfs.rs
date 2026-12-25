@@ -1600,8 +1600,28 @@ impl Vfs {
         if self.holds_live(a) && self.pull_to_live(a).await.is_ok() {
             return Ok(me);
         }
-        for h in self.holders(a)? {
-            if self.call(h, &DataReq::Ping).await.is_ok() {
+        // A holder can be an archive gateway or serve only an extra
+        // disk. Only a primary replica can become the working object.
+        let stores = self.live_stores(a)?;
+        let mut disks = Vec::new();
+        for h in self.remote_hosts(a, &stores) {
+            if !stores.contains(&h.live_store()) {
+                disks.push(h);
+            } else if self.call(h, &DataReq::Ping).await.is_ok() {
+                return Ok(h);
+            }
+        }
+        // Give a local disk copy longer than a ping, and only make it
+        // when no reachable primary can take the write directly.
+        let req = DataReq::PrepareOwner {
+            file: a.id,
+            generation: a.generation,
+        };
+        for h in disks {
+            if matches!(
+                remote::call(self.rpc(), h, &req, COPY_RECOVERY_WAIT).await,
+                Ok(DataResp::Done)
+            ) {
                 return Ok(h);
             }
         }
@@ -1925,15 +1945,19 @@ impl Vfs {
         }))
     }
 
-    fn holders(&self, a: &FileAttr) -> NestResult<Vec<NodeId>> {
-        let replicas: Vec<_> = self
+    fn live_stores(&self, a: &FileAttr) -> NestResult<Vec<nest_types::StoreId>> {
+        Ok(self
             .q(|c| query::replicas(c, a.id))?
             .into_iter()
             .filter(|r| r.generation == a.generation && r.state == nest_types::ReplicaState::Live)
-            .collect();
-        let mut nodes: Vec<NodeId> = replicas
+            .map(|r| r.store)
+            .collect())
+    }
+
+    fn remote_hosts(&self, a: &FileAttr, stores: &[nest_types::StoreId]) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = stores
             .iter()
-            .filter_map(|r| r.store.host())
+            .filter_map(|s| s.host())
             .filter(|n| *n != self.me())
             .collect();
         // A host with copies on two of its disks is one holder.
@@ -1947,9 +1971,15 @@ impl Vfs {
         // stable sort keeps the rotation within each group).
         let offgrid = self.offgrid_hosts();
         nodes.sort_by_key(|n| offgrid.contains(n));
+        nodes
+    }
+
+    fn holders(&self, a: &FileAttr) -> NestResult<Vec<NodeId>> {
+        let stores = self.live_stores(a)?;
+        let mut nodes = self.remote_hosts(a, &stores);
         // Archive copies are read through their gateways, after live copies.
-        for r in replicas.iter().filter(|r| crate::is_archive(r.store)) {
-            if let Some((_, cfg)) = self.d.archive_row(r.store) {
+        for store in stores.into_iter().filter(|s| crate::is_archive(*s)) {
+            if let Some((_, cfg)) = self.d.archive_row(store) {
                 for g in cfg.gateways {
                     if g != self.me() && !nodes.contains(&g) {
                         nodes.push(g);
@@ -2226,6 +2256,17 @@ impl Vfs {
                 }
             }
             DataReq::Ping => Ok(DataResp::Done),
+            DataReq::PrepareOwner { file, generation } => match self.raw_attr(file) {
+                Ok(a)
+                    if a.generation == generation
+                        && a.gen_state == GenState::Stable
+                        && !a.sealed =>
+                {
+                    self.pull_to_live(&a).await.map(|_| DataResp::Done)
+                }
+                Ok(_) => Err(NestError::Stale),
+                Err(e) => Err(e),
+            },
         };
         r.unwrap_or_else(DataResp::Err)
     }

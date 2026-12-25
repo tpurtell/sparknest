@@ -67,6 +67,12 @@ pub(crate) enum DataReq {
         index: u64,
     },
     Ping,
+    /// Promote this host's extra-disk copy before a remote writer
+    /// proposes ownership. The grant still checks the primary replica.
+    PrepareOwner {
+        file: FileId,
+        generation: Generation,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

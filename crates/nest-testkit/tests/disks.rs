@@ -587,3 +587,58 @@ async fn an_import_links_into_the_disk_its_files_are_on() {
         eprintln!("one filesystem here: linking into the matching disk not exercised");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn remote_write_to_only_copy_on_extra_disk() {
+    let c = ready(3).await;
+    let disk = c
+        .node(1)
+        .placer
+        .add_disk("n2", &disk_dir(&c, 2, "extra"), None)
+        .await
+        .unwrap();
+    set_new_files(&c, "n2 (D2)").await;
+    let f = write_file(&c, 2, "remote", 7, 4096).await;
+    c.converge().await;
+    assert_eq!(stores_of(&c, f), vec![disk]);
+    let v = &c.node(3).vfs;
+    let (fh, _) = v.open(f, oflags::WRONLY).await.unwrap();
+    v.write(fh, 0, vec![9]).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("stable on primary", Duration::from_secs(10), |c| {
+        stores_of(c, f) == vec![StoreId(2)]
+    })
+    .await;
+    let mut expected = vec![7; 4096];
+    expected[0] = 9;
+    assert_eq!(read_all(&c.node(1).vfs, f).await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn replicate_tracks_hosts_before_and_after_failed_start() {
+    let c = ready(4).await;
+    let f = write_file(&c, 1, "spread", 5, 4096).await;
+    c.converge().await;
+    c.partition(&[1], &[3]);
+    let id = c
+        .node(1)
+        .placer
+        .replicate(
+            Selector::parse("/spread", "/hub").unwrap(),
+            vec!["n2".into(), "n3".into(), "n4".into()],
+            1,
+        )
+        .await
+        .unwrap();
+    let job = wait_job(&c, id).await;
+    c.heal();
+    assert!(job.error.as_deref().unwrap().contains("n3"));
+    assert!(job.hosts["n3"].finished);
+    for name in ["n2", "n4"] {
+        let part = &job.hosts[name];
+        assert!(part.finished && part.done_files == 1, "{part:?}");
+    }
+    c.converge().await;
+    let stores = stores_of(&c, f);
+    assert!(stores.contains(&StoreId(2)) && stores.contains(&StoreId(4)));
+}
