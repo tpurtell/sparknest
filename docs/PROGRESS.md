@@ -3,6 +3,18 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — The hub's small files are on every fabric host (ADR-103)
+
+One host down made models unusable that had only their tokenizer or template
+there (CuteAFD #1325). Hub files up to 32 MiB (`small-file-mib`) now get a
+copy on every fabric host by themselves, and plans, evicts and offloads leave
+those alone. `nest small-files [--repair]` lists and repairs; read errors and
+`nest where` name the hosts to bring back. Replicate jobs list small files in
+groups of up to 256 per metadata commit. The real hub has 20,029 such files
+(19.9 GiB per host). Tested in-process, and with real 0.10.0 daemons on one
+machine upgraded one by one and one taken back. Every host needs it: older
+ones get no copies until then. No deployment yet.
+
 ## 2026-12-25 — Importing another revision, and jobs that failed say so
 
 `nest hf import` and `nest import` accept a blob the repo already links into

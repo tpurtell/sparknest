@@ -29,7 +29,8 @@ pub const RULE: &str = "small files";
 /// download's files go together. Not a quiet period: a host that writes
 /// all the time must not hold the copies up.
 const GATHER: Duration = Duration::from_secs(10);
-/// A pass runs this often without any change: for hosts that came back.
+/// A pass runs this often without any change, for what an earlier one had
+/// to leave (a full disk, a holder that did not answer).
 const SWEEP: Duration = Duration::from_secs(600);
 /// Copies per host at once.
 const PARALLEL: usize = 8;
@@ -346,8 +347,8 @@ impl Placer {
     }
 
     /// Of `m`'s settled files, those no host that answers holds, with the
-    /// names of their holders. Asks the hosts only if some file is not on
-    /// this one.
+    /// names of their holders. Asks the hosts only if some file is neither
+    /// here nor on a host this one is connected to.
     pub async fn unreachable(&self, m: &Manifest) -> NestResult<Vec<(String, Vec<String>)>> {
         let me = self.vfs().data().id();
         let servers = self.servers()?;
@@ -363,7 +364,7 @@ impl Placer {
                     })
                     .flat_map(|r| servers(r.store))
                     .collect();
-                if !on.contains(&me) {
+                if !on.iter().any(|n| *n == me || self.rpc().connected(*n)) {
                     away.push((e, on));
                 }
             }

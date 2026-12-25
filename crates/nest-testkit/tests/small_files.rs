@@ -210,14 +210,13 @@ async fn a_host_that_is_down_is_named_skipped_and_caught_up_later() {
     assert!(j.error.is_none(), "{j:?}");
     assert_eq!(on(&c, log), [1]);
 
-    // Back again: it gives its file and gets what it missed.
+    // Back again: it gives its file and gets what it missed, by itself.
     c.restart(5).await;
     settled(&c, 5).await;
-    let j = repair(&c).await;
-    assert!(j.error.is_none(), "{j:?}");
-    for f in [sole, other] {
-        assert_eq!(on(&c, f), [1, 2, 3, 4, 5]);
-    }
+    c.eventually("caught up", Duration::from_secs(40), |c| {
+        [sole, other].iter().all(|f| on(c, *f) == [1, 2, 3, 4, 5])
+    })
+    .await;
     assert_eq!(on(&c, weights), [2]);
     let r = c.node(1).placer.small_files(0).await.unwrap();
     assert_eq!((r.files, r.short), (2, 0));

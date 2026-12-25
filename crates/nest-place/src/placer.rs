@@ -374,6 +374,10 @@ impl Placer {
                 dirty.notify_one();
                 small_dirty.notify_one();
             }
+            // A host is back, perhaps upgraded: it lacks what it missed.
+            if matches!(e, nest_meta::Effect::SessionOpened { .. }) {
+                small_dirty.notify_one();
+            }
         }));
         tokio::spawn(auto_reconcile(Arc::downgrade(&p)));
         tokio::spawn(crate::small::auto_small_files(Arc::downgrade(&p)));

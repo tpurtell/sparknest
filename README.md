@@ -61,6 +61,7 @@ no data copied.
 nest status                                   # hosts, stores, leader
 nest ls /hf-home/hub                          # where each file's copies are
 nest where hf:Qwen/Qwen3-8B                   # hosts with a complete copy
+nest small-files --repair                     # tokenizers, configs: a copy on every host
 nest replicate hf:Qwen/Qwen3-8B --hosts @sparks --wait
 nest rule set qwen hf:Qwen/Qwen3-8B --hosts @sparks --auto
 nest offload hf:old/model --store nas --wait  # archive, then free local space

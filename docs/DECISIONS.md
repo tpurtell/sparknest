@@ -3792,3 +3792,52 @@ flush, failed completion, rejected post and verbs status. The push_sources
 tests inject lane failure before and during a load, check that the source
 is named before credit timeout and verify delivery by RPC on a rejected
 post.
+
+## ADR-103 — The hub's small files are on every fabric host (2026-12-26)
+
+**Context.** With dodo down, several models could not be opened anywhere
+although their weights were elsewhere: tokenizer.json or
+chat_template.jinja had its only copy on dodo (CuteAFD #1325). Spreading a
+model by size leaves each small file on one host like any other.
+
+**Decision.**
+1. **A rule built in**: every settled file of 1 byte to 32 MiB under
+   `/hf-home/hub` has a copy on every fabric host. "Every" and not "three":
+   the hosts are then fixed, and one that was down simply lacks its copies.
+   Empty files are left out; reading them needs no holder. The size is the
+   cluster setting `small-file-mib` (0: off).
+2. **The leader makes the copies**, through the ordinary replicate request:
+   10 s after a file settles or a host opens its session, and every 10
+   minutes. Hosts that do not answer are left out, and files none of whose
+   holders answers. A pass ends when one of its hosts stops answering, and
+   the next plans without it. It is not listed as a job and logs one line
+   when it copied something. A pass with nothing to do reads the metadata
+   once and commits nothing.
+3. **Room first.** A host that would be left with less than 64 GiB or 5%
+   free gets none. The rule only adds copies; it never makes room.
+4. **Nothing sparknest runs removes them.** Plans treat the copies as
+   required by the rule "small files"; `nest evict` refuses them with that
+   reason; offloads and spread imports leave them on the fabric hosts.
+5. **Replicating small files groups the commits**: up to 256 files or
+   256 MiB are copied, then listed by one `Batch` of `PublishReplica`, for
+   every replicate job. A file two jobs want on one host is copied by the
+   first; the other looks again afterwards. Files over 32 MiB are listed
+   one by one, as before.
+6. **Older hosts get no copies from the rule**: they would commit one entry
+   per file. They get them once upgraded. No message, persisted type or
+   schema changes.
+7. **`nest small-files`** lists the files lacking copies with their
+   holders, and `--repair` makes them now. A read whose holders are all down
+   names them in its error (still EIO, bounded by ADR-099), and `nest where`
+   lists such files.
+
+**Alternatives.** A size limit in the stored rule: an older leader ignores
+the field and copies the whole hub everywhere. The whole namespace: build
+caches change all the time and can be rebuilt.
+
+**Measured** (7 nodes in one process, 20,000 files with links, one node
+off): the first pass made 100,000 copies in 35 s with about 440 log entries;
+other metadata writes went from 0.7 to 1.1–1.4 ms at the median, 5–20 ms at
+the 99th percentile. With every file lacking its copy on the node that was
+off, a pass took 0.13 s and committed nothing. A plan's requirements took
+0.07 s with 140,000 copies.
