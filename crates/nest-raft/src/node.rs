@@ -331,17 +331,35 @@ impl MetaNode {
             .metrics()
             .last_applied
             .ok_or_else(|| anyhow::anyhow!("nothing applied yet"))?;
-        self.raft.trigger().snapshot().await?;
-        // Entries may apply meanwhile: any snapshot at or past `last` will do.
-        let m = self
-            .raft
-            .wait(Some(Duration::from_secs(30)))
-            .metrics(
-                |m| m.snapshot.is_some_and(|s| s.index() >= last.index()),
-                "re-found snapshot",
-            )
-            .await?;
-        let upto = m.snapshot.map(|s| s.index()).unwrap_or(last.index());
+        // OpenRaft ignores a trigger while another build is running.
+        // Retry when that snapshot arrives short of our target, and also
+        // if a redundant build finishes without changing the metrics.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut snapshot = self.metrics().snapshot;
+        let upto = loop {
+            if let Some(s) = snapshot
+                && s.index() >= last.index()
+            {
+                break s.index();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(
+                !remaining.is_zero(),
+                "timed out taking snapshot through {last}"
+            );
+            self.raft.trigger().snapshot().await?;
+            let wait = self.raft.wait(Some(remaining.min(Duration::from_secs(1))));
+            match wait
+                .metrics(|m| m.snapshot != snapshot, "re-found snapshot")
+                .await
+            {
+                Ok(m) => snapshot = m.snapshot,
+                Err(openraft::metrics::WaitError::Timeout(..)) => {
+                    snapshot = self.metrics().snapshot
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         self.raft.trigger().purge_log(upto).await?;
         self.raft
             .wait(Some(Duration::from_secs(30)))

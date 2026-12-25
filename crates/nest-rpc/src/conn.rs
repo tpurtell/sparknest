@@ -186,6 +186,9 @@ impl Conn {
         standby: bool,
     ) -> Result<Arc<Conn>, RpcError> {
         let unreachable = |e: String| RpcError::Unreachable(peer, e);
+        if *inner.shutdown.borrow() {
+            return Err(unreachable(crate::CLOSED.into()));
+        }
         if !standby && inner.filter.is_cut(peer) {
             return Err(unreachable("primary path cut by filter".into()));
         }
@@ -783,6 +786,9 @@ impl Rpc {
 }
 
 async fn serve(inner: Arc<Inner>, mut s: TcpStream) {
+    if *inner.shutdown.borrow() {
+        return;
+    }
     s.set_nodelay(true).ok();
     crate::sockopt::set_rto_min(&s, crate::sockopt::RTO_MIN);
     crate::sockopt::tune(&s, crate::sockopt::Traffic::Control);
@@ -947,9 +953,25 @@ mod tests {
         };
         let (result, ()) = tokio::join!(request, accept);
         assert!(
-            matches!(result, Err(RpcError::Lost(..) | RpcError::Unreachable(..))),
+            matches!(result, Err(RpcError::Unreachable(..))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_dial_rejects_the_authenticated_socket() {
+        let a = node(1, b"s").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dial = Conn::open(&a.inner, NodeId(2), listener.local_addr().unwrap(), false);
+        let accept = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            a.shutdown();
+            auth::server(&mut socket, b"s", "test", NodeId(2))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(dial, accept);
+        assert!(matches!(result, Err(RpcError::Unreachable(..))));
     }
 
     #[tokio::test]

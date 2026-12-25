@@ -70,7 +70,15 @@ struct CurrentSnapshot {
     path: PathBuf,
 }
 
+#[cfg(test)]
+type SnapshotPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub struct StateMachine {
+    #[cfg(test)]
+    pause: Option<SnapshotPause>,
     db: Arc<Mutex<Connection>>,
     meta_path: PathBuf,
     snap_dir: PathBuf,
@@ -173,6 +181,8 @@ impl StateMachine {
         }
         let ckpt = crate::checkpoint::start(&meta_path, crate::checkpoint::INTERVAL);
         Ok(StateMachine {
+            #[cfg(test)]
+            pause: None,
             db: Arc::new(Mutex::new(c)),
             meta_path,
             snap_dir,
@@ -346,6 +356,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         SnapshotBuilder {
+            #[cfg(test)]
+            pause: self.pause.take(),
             meta_path: self.meta_path.clone(),
             snap_dir: self.snap_dir.clone(),
             current: self.current.clone(),
@@ -403,6 +415,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 }
 
 pub struct SnapshotBuilder {
+    #[cfg(test)]
+    pause: Option<SnapshotPause>,
     meta_path: PathBuf,
     snap_dir: PathBuf,
     current: Arc<Mutex<Option<CurrentSnapshot>>>,
@@ -453,6 +467,11 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
         .await
         .map_err(io::Error::other)?
         .map_err(sm_err)?;
+        #[cfg(test)]
+        if let Some((ready, resume)) = self.pause.take() {
+            ready.send(()).unwrap();
+            resume.await.unwrap();
+        }
         let old = self.current.lock().replace(CurrentSnapshot {
             meta: meta.clone(),
             path: path.clone(),
@@ -465,4 +484,74 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             snapshot: SnapshotFile(path),
         })
     }
+}
+
+#[tokio::test]
+async fn compact_now_retries_after_an_older_build_finishes() {
+    use crate::{MetaNode, MetaNodeConfig};
+    use nest_rpc::{Rpc, RpcConfig};
+    use nest_types::NodeId;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    let dir = tempfile::tempdir().unwrap();
+    let rpc = Rpc::bind(RpcConfig {
+        node: NodeId(1),
+        cluster: "test".into(),
+        secret: b"s".to_vec(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        connect_timeout: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let cfg = MetaNodeConfig::new(rpc.node(), dir.path().into(), "test");
+    let n = MetaNode::start(cfg, rpc.clone(), Arc::new(|_: &SmEvent| {}))
+        .await
+        .unwrap();
+    n.bootstrap(
+        [(
+            1,
+            openraft::BasicNode {
+                addr: rpc.local_addr().to_string(),
+            },
+        )]
+        .into(),
+    )
+    .await
+    .unwrap();
+    let write = || {
+        n.propose(nest_meta::Command::SetSetting {
+            name: "test".into(),
+            value: None,
+        })
+    };
+    write().await.unwrap();
+    let (ready, copied) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    n.raft()
+        .with_state_machine(move |sm| {
+            sm.pause = Some((ready, paused));
+            Box::pin(async {})
+        })
+        .await
+        .unwrap();
+    n.raft().trigger().snapshot().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), copied)
+        .await
+        .unwrap()
+        .unwrap();
+    write().await.unwrap();
+    let target = n.applied_index();
+    // Queue compaction behind the ongoing build. Fence the trigger through
+    // the same Raft core before letting the stale snapshot finish.
+    let mut compact = Box::pin(n.compact_now());
+    assert!(futures::poll!(&mut compact).is_pending());
+    n.raft().with_raft_state(|_| ()).await.unwrap();
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), compact)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n.metrics().purged.unwrap().index() >= target);
+    n.shutdown().await;
+    rpc.shutdown();
 }

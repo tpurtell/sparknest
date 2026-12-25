@@ -125,7 +125,8 @@ impl TestCluster {
             // standby addresses (they are only read at start).
             // Lanes at the control port + 2, as on real hosts, so the
             // standby lanes are found at `lan` + 2.
-            // Reserve the whole batch: a later node's control port can
+            // Reserve pairs during planning, releasing each just before
+            // starting its node. A later node's control port can
             // otherwise reuse an earlier node's still-unbound lanes port.
             let mut reserved = Vec::new();
             for id in 1..=n {
@@ -659,7 +660,7 @@ fn reserve_port_pair() -> PortPair {
 }
 
 #[test]
-fn standby_reserves_both_ports_until_boot() {
+fn standby_reserves_both_ports_during_address_planning() {
     let pair = reserve_port_pair();
     let (control, lanes) = pair.ports();
     assert_eq!(lanes, control + 2);
