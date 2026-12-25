@@ -209,6 +209,8 @@ pub struct Placer {
     dirty: Arc<tokio::sync::Notify>,
     /// Something changed since the last pass over the small files.
     pub(crate) small_dirty: Arc<tokio::sync::Notify>,
+    /// Held by a pass over the small files.
+    pub(crate) small_pass: tokio::sync::Mutex<()>,
 }
 
 /// The leader has metadata backups written this often (ADR-090).
@@ -359,6 +361,7 @@ impl Placer {
             next_job: AtomicU64::new(rand::random::<u32>() as u64),
             dirty: Arc::new(tokio::sync::Notify::new()),
             small_dirty: Arc::new(tokio::sync::Notify::new()),
+            small_pass: tokio::sync::Mutex::new(()),
         });
         // Automatic rules: any settled content marks them dirty; the leader
         // reconciles after writes go quiet (debounced per pass, not per file).

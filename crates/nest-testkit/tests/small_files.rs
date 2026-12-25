@@ -376,6 +376,32 @@ async fn a_host_that_goes_down_mid_pass_ends_it() {
     assert!(commits < 400, "{commits} commits");
 }
 
+/// Two hosts repairing at once (or one, and the leader's own pass): the
+/// copies are made, and neither calls the other's a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn repairs_from_two_hosts_do_not_trip_over_each_other() {
+    let c = ready(3).await;
+    hub(&c).await;
+    import_many(&c, 3000).await;
+    c.small_files(None).await;
+    let ids = [1, 2].map(|n| (n, c.node(n).placer.repair_small_files()));
+    for (n, id) in ids {
+        c.eventually("both done", Duration::from_secs(60), |c| {
+            c.node(n).placer.job(id).is_some_and(|j| j.finished)
+        })
+        .await;
+        let j = c.node(n).placer.job(id).unwrap();
+        assert!(j.error.is_none(), "{j:?}");
+    }
+    c.converge().await;
+    let r = c.node(1).placer.small_files(0).await.unwrap();
+    assert_eq!((r.files, r.short), (3000, 0));
+    // Every copy listed is there.
+    for n in [2, 3] {
+        assert_eq!(c.node(n).data.store().scan().unwrap().len(), 3000);
+    }
+}
+
 fn dir_bytes(p: std::path::PathBuf) -> u64 {
     let Ok(rd) = std::fs::read_dir(p) else {
         return 0;
@@ -437,6 +463,8 @@ async fn measure_a_first_pass() {
             (t[t.len() / 2], t[t.len() * 99 / 100], *t.last().unwrap())
         }
     };
+    c.stop(7).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     println!("before: {:?}", sizes(&c));
     println!("mkdir alone p50/p99/max: {:?}", probe(&c, 400).await);
     c.small_files(None).await;
@@ -469,6 +497,24 @@ async fn measure_a_first_pass() {
             t.elapsed()
         }
     };
+    let before = c.node(1).meta.applied_index();
+    println!(
+        "every file lacks its copy on the host that is down, a pass: {:?}, {} log entries",
+        idle(&c).await,
+        c.node(1).meta.applied_index() - before
+    );
+    c.restart(7).await;
+    settled(&c, 7).await;
+    let before = c.node(1).meta.applied_index();
+    let t = Instant::now();
+    let id = c.node(1).placer.repair_small_files();
+    let j = wait_job(&c, id, Duration::from_secs(300)).await;
+    println!(
+        "the host is back: {:?}, error {:?}, {} log entries",
+        t.elapsed(),
+        j.error,
+        c.node(1).meta.applied_index() - before
+    );
     println!("nothing missing, a pass: {:?}", idle(&c).await);
     let t = Instant::now();
     let n = nest_place::plan::requirements(&c.node(1).placer)
@@ -476,13 +522,4 @@ async fn measure_a_first_pass() {
         .unwrap()
         .len();
     println!("a plan's requirements ({n}): {:?}", t.elapsed());
-    c.stop(7).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    // New files while it is down: every one lacks its copy there.
-    c.node(1)
-        .vfs
-        .mkdir(FileId::ROOT, b"x", 0o755)
-        .await
-        .unwrap();
-    println!("one host down, all copies recorded: {:?}", idle(&c).await);
 }

@@ -423,6 +423,8 @@ pub struct Vfs {
     /// Transfers into each of this host's stores (`node.disk_transfers`,
     /// default `DISK_TRANSFERS`).
     disk_slots: Mutex<HashMap<nest_types::StoreId, Arc<tokio::sync::Semaphore>>>,
+    /// Files `replicate_together` is copying now, and into which store.
+    copying_together: Mutex<HashSet<(FileId, nest_types::StoreId)>>,
     inflight_done: tokio::sync::Notify,
     fence_hooks: Mutex<Vec<FenceHook>>,
     fabric: Mutex<Option<Arc<nest_fabric::Fabric>>>,
@@ -557,6 +559,7 @@ impl Vfs {
             queries: AtomicU64::new(0),
             archive_slots: Mutex::new(HashMap::new()),
             disk_slots: Mutex::new(HashMap::new()),
+            copying_together: Mutex::default(),
             inflight_done: tokio::sync::Notify::new(),
             fence_hooks: Mutex::new(Vec::new()),
             fabric: Mutex::new(None),
@@ -3487,7 +3490,9 @@ impl Vfs {
 
     /// Replicate several (small) files into `target` with one metadata
     /// commit for all of them, copying `parallel` at a time. A result per
-    /// file, in order; `None` for those `stop` came too early for.
+    /// file, in order; `None` for those `stop` came too early for. A file
+    /// another such call is copying there is left to it, then looked at
+    /// again.
     pub async fn replicate_together(
         &self,
         files: Vec<(FileId, Arc<AtomicU64>)>,
@@ -3495,8 +3500,40 @@ impl Vfs {
         parallel: usize,
         stop: impl Fn() -> bool,
     ) -> Vec<Option<NestResult<u64>>> {
+        let mut out: Vec<Option<NestResult<u64>>> = vec![None; files.len()];
+        let mut todo: Vec<usize> = (0..files.len()).collect();
+        while !todo.is_empty() && !stop() {
+            // Claimed all at once and given up before waiting for others,
+            // so two calls never wait for each other.
+            let (mine, others): (Vec<usize>, Vec<usize>) = {
+                let mut claimed = self.copying_together.lock();
+                todo.into_iter()
+                    .partition(|i| claimed.insert((files[*i].0, target)))
+            };
+            todo = others;
+            if mine.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            let group: Vec<_> = mine.iter().map(|i| files[*i].clone()).collect();
+            let done = self.copy_group(group, target, parallel, &stop).await;
+            let mut claimed = self.copying_together.lock();
+            for (i, r) in mine.into_iter().zip(done) {
+                claimed.remove(&(files[i].0, target));
+                out[i] = r;
+            }
+        }
+        out
+    }
+
+    async fn copy_group(
+        &self,
+        files: Vec<(FileId, Arc<AtomicU64>)>,
+        target: nest_types::StoreId,
+        parallel: usize,
+        stop: &impl Fn() -> bool,
+    ) -> Vec<Option<NestResult<u64>>> {
         use futures::StreamExt;
-        let stop = &stop;
         let mut staged: Vec<Option<NestResult<Option<Staged>>>> = futures::stream::iter(files)
             .map(|(f, copied)| async move {
                 if stop() {

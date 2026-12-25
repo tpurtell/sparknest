@@ -279,6 +279,7 @@ impl Placer {
     /// Make every copy that can be made now, as part of `job`. Returns the
     /// copies that failed, and why.
     async fn fill_small(self: &Arc<Self>, job: &Mutex<ClusterJob>) -> NestResult<Vec<String>> {
+        let _one = self.small_pass.lock().await;
         let status = self.status().await?;
         let up: Vec<(NodeId, String)> = answering(&status)
             .map(|s| (s.node, s.name.clone()))
