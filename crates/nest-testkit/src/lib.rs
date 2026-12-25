@@ -125,13 +125,19 @@ impl TestCluster {
             // standby addresses (they are only read at start).
             // Lanes at the control port + 2, as on real hosts, so the
             // standby lanes are found at `lan` + 2.
+            // Reserve the whole batch: a later node's control port can
+            // otherwise reuse an earlier node's still-unbound lanes port.
+            let mut reserved = Vec::new();
             for id in 1..=n {
-                let (l, p) = port_pair();
+                let pair = reserve_port_pair();
+                let (l, p) = pair.ports();
+                reserved.push((id, pair));
                 c.addrs.insert(id, SocketAddr::from(([127, 0, 0, 1], l)));
                 c.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
             }
-            for id in 1..=n {
+            for (id, pair) in reserved {
                 let listen = c.listen_addr(c.addrs[&id]);
+                drop(pair);
                 c.boot(id, listen).await;
             }
         } else {
@@ -391,13 +397,15 @@ impl TestCluster {
     /// included.
     pub async fn add_offgrid_at(&mut self, id: u64) {
         self.offgrid.insert(id);
-        let (l, p) = port_pair();
+        let pair = reserve_port_pair();
+        let (l, p) = pair.ports();
         let addr = SocketAddr::from(([127, 0, 0, 1], l));
         self.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
         let leader = self.wait_leader().await;
         let meta = self.nodes[&leader].meta.clone();
         let add =
             tokio::spawn(async move { meta.add_node(NodeId(id), addr.to_string(), false).await });
+        drop(pair);
         self.boot(id, addr).await;
         add.await.unwrap().unwrap();
     }
@@ -411,7 +419,8 @@ impl TestCluster {
         self.offgrid.insert(id);
         self.lan_only.insert(id);
         self.freeze_listed(id);
-        let (l, p) = port_pair();
+        let pair = reserve_port_pair();
+        let (l, p) = pair.ports();
         let addr = SocketAddr::from(([127, 0, 0, 1], l));
         self.addrs.insert(id, addr);
         self.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
@@ -424,6 +433,7 @@ impl TestCluster {
         let meta = self.nodes[&leader].meta.clone();
         let add = tokio::spawn(async move { meta.add_node(NodeId(id), at, false).await });
         let listen = self.listen_addr(addr);
+        drop(pair);
         self.boot(id, listen).await;
         add.await.unwrap().unwrap();
     }
@@ -602,6 +612,13 @@ impl TestCluster {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        for (id, n) in &self.nodes {
+            eprintln!(
+                "node {id}: caught up={}, {:?}",
+                n.data.caught_up(),
+                n.meta.metrics()
+            );
+        }
         panic!("timed out waiting for: {what}");
     }
 
@@ -616,14 +633,39 @@ impl TestCluster {
     }
 }
 
-/// Two free ports p and p + 2 (every address).
-fn port_pair() -> (u16, u16) {
+/// Bind without listening so early dials cannot connect to a placeholder.
+struct PortPair(tokio::net::TcpSocket, tokio::net::TcpSocket);
+
+impl PortPair {
+    fn ports(&self) -> (u16, u16) {
+        (
+            self.0.local_addr().unwrap().port(),
+            self.1.local_addr().unwrap().port(),
+        )
+    }
+}
+
+fn reserve_port_pair() -> PortPair {
     loop {
-        let a = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let p = a.local_addr().unwrap().port();
-        if p < u16::MAX - 2 && std::net::TcpListener::bind(("0.0.0.0", p + 2)).is_ok() {
-            return (p, p + 2);
+        let control = tokio::net::TcpSocket::new_v4().unwrap();
+        control.bind(SocketAddr::from(([0; 4], 0))).unwrap();
+        let lanes = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(port) = control.local_addr().unwrap().port().checked_add(2)
+            && lanes.bind(SocketAddr::from(([0; 4], port))).is_ok()
+        {
+            return PortPair(control, lanes);
         }
+    }
+}
+
+#[test]
+fn standby_reserves_both_ports_until_boot() {
+    let pair = reserve_port_pair();
+    let (control, lanes) = pair.ports();
+    assert_eq!(lanes, control + 2);
+    for port in [control, lanes] {
+        let err = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 }
 

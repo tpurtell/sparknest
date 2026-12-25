@@ -216,7 +216,8 @@ impl Conn {
                 "{addr} is node {who}, expected {peer}"
             )));
         }
-        let conn = Conn::start(inner, peer, s, standby);
+        let conn = Conn::start(inner, peer, s, standby)
+            .ok_or_else(|| unreachable(crate::CLOSED.into()))?;
         if standby {
             let hello = tokio::time::timeout(
                 inner.cfg.connect_timeout,
@@ -237,7 +238,15 @@ impl Conn {
 
     /// Run an authenticated stream: answer the peer's requests and route
     /// answers to ours.
-    fn start(inner: &Arc<Inner>, peer: NodeId, s: TcpStream, standby: bool) -> Arc<Conn> {
+    fn start(inner: &Arc<Inner>, peer: NodeId, s: TcpStream, standby: bool) -> Option<Arc<Conn>> {
+        // Authentication can finish after shutdown. A new watch receiver
+        // considers the current value seen, so changed() alone would leave
+        // the peer talking to the stopped node even after its replacement
+        // starts. Subscribe before checking, on both dial and accept.
+        let mut stop = inner.shutdown.subscribe();
+        if *stop.borrow() {
+            return None;
+        }
         let (mut r, w) = s.into_split();
         let (tx, rx) = mpsc::channel(1024);
         let closed = Arc::new(tokio::sync::Notify::new());
@@ -267,7 +276,6 @@ impl Conn {
         // accepted one nobody else holds may still become a standby.
         let this = conn.clone();
         let inner = inner.clone();
-        let mut stop = inner.shutdown.subscribe();
         tokio::spawn(async move {
             let reply = |id: u64| Frame {
                 id,
@@ -341,7 +349,7 @@ impl Conn {
                 let _ = tx.send(Err(RpcError::Lost(peer, "connection closed".into())));
             }
         });
-        conn
+        Some(conn)
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -768,7 +776,7 @@ impl Rpc {
 
     /// Stop serving and close connections. Outstanding calls fail.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown.send(true);
+        self.inner.shutdown.send_replace(true);
         self.inner.conns.lock().clear();
         self.inner.paths.clear();
     }
@@ -803,7 +811,9 @@ async fn serve(inner: Arc<Inner>, mut s: TcpStream) {
     // on every address): a standby announces itself with its first request
     // and the reader then registers it as the peer's standby. A peer that
     // predates standbys never does, so its connections stay primary.
-    let conn = Conn::start(&inner, peer, s, false);
+    let Some(conn) = Conn::start(&inner, peer, s, false) else {
+        return;
+    };
     // A peer we cannot dial (no address: it is behind NAT) is reached over
     // the connection it opened; the newest one wins. Peers we can dial keep
     // their own outgoing connection for our requests.
@@ -920,6 +930,26 @@ mod tests {
             .call(NodeId(2), 7, Bytes::new(), Duration::from_secs(2))
             .await;
         assert!(matches!(r, Err(RpcError::Unreachable(..))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn handshake_finishing_after_shutdown_cannot_serve_the_old_node() {
+        let a = node(1, b"s").await;
+        let b = node(2, b"s").await;
+        // Hold an accepted socket until shutdown, then let its handler run.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        a.set_peer(b.node(), listener.local_addr().unwrap());
+        let request = a.call(b.node(), 7, Bytes::new(), Duration::from_secs(2));
+        let accept = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            b.shutdown();
+            serve(b.inner.clone(), socket).await;
+        };
+        let (result, ()) = tokio::join!(request, accept);
+        assert!(
+            matches!(result, Err(RpcError::Lost(..) | RpcError::Unreachable(..))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

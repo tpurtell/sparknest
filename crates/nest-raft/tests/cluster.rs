@@ -154,6 +154,9 @@ impl Cluster {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        for (id, n) in &self.nodes {
+            eprintln!("node {id}: {:?}", n.meta.metrics());
+        }
         panic!("nodes did not converge to index {target}");
     }
 }
@@ -248,22 +251,10 @@ async fn snapshot_catch_up_emits_resync() {
             .unwrap();
     }
     // Make sure the log has been compacted past what node 3 would need.
-    c.nodes[&leader]
-        .meta
-        .raft()
-        .trigger()
-        .snapshot()
+    tokio::time::timeout(Duration::from_secs(5), c.nodes[&leader].meta.compact_now())
         .await
+        .expect("snapshot and purge before restart")
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    c.nodes[&leader]
-        .meta
-        .raft()
-        .trigger()
-        .purge_log(140)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     c.restart(3).await;
     c.converge().await;
