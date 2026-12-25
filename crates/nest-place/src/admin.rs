@@ -790,17 +790,21 @@ impl Admin {
         Some(p)
     }
 
-    fn area(
-        &self,
-        store: StoreId,
-    ) -> Result<(Arc<nest_data::Archive>, Arc<crate::backup::BackupArea>), String> {
-        let d = self.vfs.data();
-        let arch = d
+    fn archive(&self, store: StoreId) -> Result<Arc<nest_data::Archive>, String> {
+        self.vfs
+            .data()
             .archive(store)
-            .ok_or("this node cannot reach that store (not a gateway, or unmounted)")?;
-        let area = crate::backup::BackupArea::open(std::path::Path::new(&arch.config.path), d.id())
-            .map_err(|e| e.to_string())?;
-        Ok((arch, Arc::new(area)))
+            .ok_or_else(|| "this node cannot reach that store (not a gateway, or unmounted)".into())
+    }
+
+    fn area(&self, store: StoreId) -> Result<Arc<crate::backup::BackupArea>, String> {
+        let arch = self.archive(store)?;
+        crate::backup::BackupArea::open(
+            std::path::Path::new(&arch.config.path),
+            self.vfs.data().id(),
+        )
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
     }
 
     fn track_job(&self, job: u64) -> Arc<Mutex<JobProgress>> {
@@ -1108,7 +1112,7 @@ impl Handler for AdminService {
                     root,
                     store,
                 } => match a.area(store) {
-                    Ok((_, area)) => {
+                    Ok(area) => {
                         let p = a.track_job(job);
                         let vfs = a.vfs.clone();
                         tokio::spawn(async move {
@@ -1130,7 +1134,7 @@ impl Handler for AdminService {
                     store,
                     dst,
                 } => match a.area(store) {
-                    Ok((_, area)) => {
+                    Ok(area) => {
                         let p = a.track_job(job);
                         let vfs = a.vfs.clone();
                         tokio::spawn(async move {
@@ -1147,14 +1151,14 @@ impl Handler for AdminService {
                     Err(e) => AdminResp::Err(e),
                 },
                 AdminReq::BackupDelete { id, store } => match a.area(store) {
-                    Ok((_, area)) => match crate::backup::delete(a.vfs.clone(), area, id).await {
+                    Ok(area) => match crate::backup::delete(a.vfs.clone(), area, id).await {
                         Ok(n) => AdminResp::Removed(n),
                         Err(e) => AdminResp::Err(e.to_string()),
                     },
                     Err(e) => AdminResp::Err(e),
                 },
-                AdminReq::MetaSnapshot { store } => match a.area(store) {
-                    Ok((arch, _)) => match crate::backup::meta_snapshot(
+                AdminReq::MetaSnapshot { store } => match a.archive(store) {
+                    Ok(arch) => match crate::backup::meta_snapshot(
                         &a.vfs,
                         std::path::Path::new(&arch.config.path),
                         14,
