@@ -119,6 +119,15 @@ fn old_path(previous: &[std::path::PathBuf], file: FileId) -> Option<String> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "issue", rename_all = "snake_case")]
 pub enum Issue {
+    ArchiveClaim {
+        path: String,
+        age_secs: u64,
+        note: String,
+    },
+    ArchiveScanIncomplete {
+        path: String,
+        note: String,
+    },
     /// An object no metadata refers to.
     Orphan {
         file: u64,
@@ -302,6 +311,51 @@ impl Verified {
             tracing::warn!(error = %e, "fsck: could not record verified copies");
         }
     }
+}
+
+// Inspect only the root. Opening the store would create staging directories.
+// Bound work and output even on a share with an unexpected directory layout.
+fn archive_claims(
+    root: &std::path::Path,
+    name: &str,
+    findings: &mut Vec<Finding>,
+) -> std::io::Result<()> {
+    const LIMIT: usize = 4096;
+    let now = std::time::SystemTime::now();
+    for (index, entry) in std::fs::read_dir(root)?.enumerate() {
+        if index == LIMIT {
+            return Err(std::io::Error::other(
+                "archive root scan limited to 4096 entries",
+            ));
+        }
+        let entry = entry?;
+        let filename = entry.file_name();
+        let filename = filename.to_string_lossy();
+        if !filename.starts_with(".claim-") {
+            continue;
+        }
+        // DirEntry::metadata does not follow symlinks. A gateway can
+        // release its claim between readdir and stat.
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = now.duration_since(meta.modified()?).unwrap_or_default();
+        if age > Duration::from_secs(3600) {
+            findings.push(Finding {
+                issue: Issue::ArchiveClaim {
+                    path: format!("{name}/{}", filename.escape_debug()),
+                    age_secs: age.as_secs(),
+                    note: "over one hour old, possibly still active. Check all gateways and pending commits".into(),
+                },
+                action: Action::Reported,
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Vfs {
@@ -579,6 +633,38 @@ impl Vfs {
         }
         if let Some(v) = verified.as_mut() {
             v.save(&disk);
+        }
+        // Startup recovery must not depend on remote shares.
+        if !opts.settle_owned {
+            let stores = self.q(query::stores)?;
+            let claims = tokio::task::spawn_blocking(move || {
+                let mut findings = Vec::new();
+                for row in stores.into_iter().filter(|s| s.id.is_archive()) {
+                    let Ok(cfg) = serde_json::from_str::<crate::ArchiveConfig>(&row.config) else {
+                        continue;
+                    };
+                    if !cfg.gateways.contains(&me) {
+                        continue;
+                    }
+                    let root = std::path::Path::new(&cfg.path);
+                    if !nest_store::marker_ok(root, &d.store_identity(row.id, &row.name)) {
+                        continue;
+                    }
+                    if let Err(e) = archive_claims(root, &row.name, &mut findings) {
+                        findings.push(Finding {
+                            issue: Issue::ArchiveScanIncomplete {
+                                path: row.name,
+                                note: e.to_string(),
+                            },
+                            action: Action::Reported,
+                        });
+                    }
+                }
+                findings
+            })
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?;
+            report.findings.extend(claims);
         }
         for f in &report.findings {
             match &f.action {

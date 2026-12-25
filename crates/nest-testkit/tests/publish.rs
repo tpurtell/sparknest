@@ -864,3 +864,68 @@ async fn a_refused_gateway_releases_its_claim() {
     c.converge().await;
     intact(&c, 2, f, nas, &[7; 4096]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fsck_only_reports_old_gateway_claims() {
+    use std::fs;
+    let (c, _) = with_disk().await;
+    let (_, dir) = archive(&c, &["n2", "n4"]).await;
+    let old = dir.join(".claim-000000000000000a.b");
+    let since = std::time::SystemTime::now() - Duration::from_secs(3700);
+    fs::write(&old, b"held").unwrap();
+    fs::File::open(&old).unwrap().set_modified(since).unwrap();
+    let modified = old.metadata().unwrap().modified().unwrap();
+    fs::write(dir.join(".claim-000000000000000a.c"), b"").unwrap();
+    std::os::unix::fs::symlink(&old, dir.join(".claim-000000000000000a.d")).unwrap();
+    let sub = dir.join("nested");
+    fs::create_dir(&sub).unwrap();
+    fs::hard_link(&old, sub.join(".claim-000000000000000a.e")).unwrap();
+
+    for repair in [false, true] {
+        let opts = FsckOptions {
+            repair,
+            deep: repair,
+            ..fsck(Orphans::Delete)
+        };
+        let report = c.node(4).vfs.fsck(&opts).await.unwrap();
+        assert_eq!(report.lost(), 0);
+        assert_eq!(report.findings.len(), 1);
+        let finding = &report.findings[0];
+        assert!(matches!(finding.action, Action::Reported));
+        assert!(
+            matches!(&finding.issue, Issue::ArchiveClaim { path, age_secs, .. }
+            if path == "nas/.claim-000000000000000a.b" && *age_secs >= 3600)
+        );
+        assert_eq!(fs::read(&old).unwrap(), b"held");
+        assert_eq!(old.metadata().unwrap().modified().unwrap(), modified);
+    }
+    assert!(
+        c.node(1)
+            .vfs
+            .fsck(&fsck(Orphans::Report))
+            .await
+            .unwrap()
+            .findings
+            .is_empty()
+    );
+
+    let v = &c.node(4).vfs;
+    let mut opts = fsck(Orphans::Report);
+    opts.settle_owned = true;
+    assert!(v.fsck(&opts).await.unwrap().findings.is_empty());
+    opts.settle_owned = false;
+    for i in 0..4096 {
+        fs::write(dir.join(format!("extra-{i}")), b"").unwrap();
+    }
+    let report = v.fsck(&opts).await.unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| matches!(f.issue, Issue::ArchiveScanIncomplete { .. })
+                && matches!(f.action, Action::Reported))
+    );
+    fs::write(dir.join(nest_store::MARKER), "different archive").unwrap();
+    assert!(v.fsck(&opts).await.unwrap().findings.is_empty());
+    assert_eq!(fs::read(&old).unwrap(), b"held");
+}

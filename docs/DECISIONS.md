@@ -3880,3 +3880,14 @@ resolve pending writes before clearing it by hand. A failed barrier or
 persistent contention can leave an unlisted object for inspection.
 All gateways must implement this protocol and the share must honor
 exclusive creation across clients.
+
+Operational note for ADR-104. Before adding another gateway, pause new
+copies and deletions and let the in-flight ones finish. Resume only once
+all gateways have seen the new configuration. An operation that started
+on a sole gateway holds only a local claim.
+
+On a gateway, `nest fsck` inspects the roots of identity-verified archives
+(up to 4096 entries each, reporting truncation). It reports claim files
+last modified more than an hour ago. Age cannot establish whether a
+gateway is still working. Even with `-y`, fsck leaves claims untouched.
+Startup recovery skips this remote check.

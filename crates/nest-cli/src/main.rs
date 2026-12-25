@@ -1617,7 +1617,14 @@ async fn main() -> Result<()> {
                     };
                     println!("{line}");
                 }
-                if !yes && !findings.is_empty() {
+                if !yes
+                    && findings.iter().any(|f| {
+                        !matches!(
+                            f["issue"].as_str(),
+                            Some("archive_claim" | "archive_scan_incomplete")
+                        )
+                    })
+                {
                     println!("run with -y to apply the standard resolutions");
                 }
             }

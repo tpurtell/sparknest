@@ -3080,7 +3080,13 @@ components:
       properties:
         issue:
           type: string
-          enum: [orphan, missing, damaged, corrupt, unfinished]
+          enum: [orphan, missing, damaged, corrupt, unfinished, archive_claim, archive_scan_incomplete]
+        age_secs:
+          type: integer
+          description: >-
+            For archive_claim, seconds since the marker's last modification.
+            Markers older than one hour may still be active. Both archive
+            findings are report-only even with repair enabled.
         file:
           type: integer
         generation:

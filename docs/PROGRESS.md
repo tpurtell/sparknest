@@ -3,6 +3,12 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Archive claim diagnostics (ADR-104)
+
+On a gateway, `nest fsck` reports old claims even when no new copy
+has been attempted. The isolated archive test checks both report and
+repair modes.
+
 ## 2026-12-26 — Shared archive retirement (ADR-104)
 
 A second gateway could replace a missing copy after the primary had
