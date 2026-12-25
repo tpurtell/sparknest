@@ -3,6 +3,44 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-25 — Version 0.10.1: release notes
+
+Fixes for clusters with a host switched off, and for push loads that lose an
+acknowledgement. The metadata and Raft formats are those of 0.10.0: hosts can
+be upgraded one at a time, and can go back.
+
+### Loads by push (`nest push`, engines that start through SparkNest)
+
+- A load no longer fails because one host with a copy is off. The hub asks
+  every holder first and uses the nearest copies that answer, off-grid hosts
+  included. With a holder switched off, a load starts about 5 s later (10 s if
+  it is an off-grid host). Only the hub needs the new version. A source lost
+  during a load still ends it, and the message now names the source.
+- A slot of data that arrives twice counts once. After a lost RDMA
+  acknowledgement a load could report Done although a range was missing. The
+  hosts that receive a load need the new version.
+- Nothing before the streaming can hang a load any more: every step has a
+  limit, and the engine hears from the hub meanwhile.
+
+### Reads through the mount
+
+- A host that is off no longer ties up the mount's reply slots, and is
+  asked again when the cluster has its quorum back.
+- Cold RDMA links come back by themselves, and a stalled bulk read ends in
+  time.
+
+### Placement rules
+
+- A rule whose files are all gone holds nothing and no longer blocks every
+  plan. `nest rm`, `nest hf rm` and `nest hf prune` delete a rule together
+  with the files it names (ADR-098).
+
+While hosts run different versions, the newer ones refuse to change a cluster
+setting until every host is on 0.10.1.
+
+Known limit: a source whose RDMA write gets no completion for 30 s sends the
+slot again by RPC, although the first write may still be under way (ADR-100).
+
 ## 2026-12-25 — Push loads plan around hosts that are off (ADR-101)
 
 With rhea off, a push could still choose it for every file it had a copy of,
