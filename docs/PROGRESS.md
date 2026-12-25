@@ -3,6 +3,13 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Shared archive retirement (ADR-104)
+
+A second gateway could replace a missing copy after the primary had
+decided to unlink it. The gateways now share a claim through publication
+and retirement. An in-process test stops the primary just before unlink
+and verifies the replacement still has its bytes.
+
 ## 2026-12-26 — The hub's small files are on every fabric host (ADR-103)
 
 One host down made models unusable that had only their tokenizer or template

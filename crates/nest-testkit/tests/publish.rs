@@ -790,3 +790,77 @@ async fn clearing_a_leftover_never_takes_the_next_copy_along() {
     c.converge().await;
     intact(&c, 4, f, disk, &[5u8; 4096]);
 }
+
+/// The primary is about to unlink a retired, already missing copy.
+/// The second gateway can restore it, but never under the pending unlink.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_delayed_archive_unlink_never_takes_a_new_copy() {
+    let (c, _) = with_disk().await;
+    let (nas, _) = archive(&c, &["n2", "n4"]).await;
+    let f = file(&c, 4, "one", 4096).await;
+    let v = &c.node(4).vfs;
+    assert_eq!(v.replicate_into(f, nas).await, Ok(4096));
+    c.converge().await;
+    let st = c.node(2).data.store_for(nas).unwrap();
+    let key = ObjectKey::new(f, c.attr(2, f).unwrap().generation);
+    assert!(st.delete(key).unwrap());
+    let (there, reached) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *st.before_delete.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = there.send(());
+        let _ = wait.recv();
+    }));
+    assert!(v.evict_from(f, nas).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = v.replicate_into(f, nas).await;
+    go.send(()).unwrap();
+    // The primary releases its claim only after the unlink.
+    drop(c.node(2).data.claim(nas, &st, key).await);
+    if first.is_err() {
+        assert_eq!(v.replicate_into(f, nas).await, Ok(4096));
+    }
+    c.converge().await;
+    intact(&c, 4, f, nas, &[5; 4096]);
+}
+
+/// The writer has installed the old generation when the file changes.
+/// Its refusal clears only that generation and releases the shared claim.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_refused_gateway_releases_its_claim() {
+    let (c, _) = with_disk().await;
+    let (nas, dir) = archive(&c, &["n2", "n4"]).await;
+    let f = file(&c, 4, "one", 4096).await;
+    let st = c.node(4).data.store_for(nas).unwrap();
+    let old = ObjectKey::new(f, c.attr(4, f).unwrap().generation);
+    let (reached, go) = pause(&st);
+    let v = c.node(4).vfs.clone();
+    let writer = tokio::spawn(async move { v.replicate_into(f, nas).await });
+    reached.await.unwrap();
+    let v = &c.node(4).vfs;
+    let (fh, _) = v.open(f, oflags::WRONLY).await.unwrap();
+    v.write(fh, 0, vec![7; 4096]).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("new generation", Duration::from_secs(5), |c| {
+        c.attr(2, f)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation != old.generation)
+    })
+    .await;
+    assert_eq!(c.node(2).vfs.replicate_into(f, nas).await, Ok(4096));
+    go();
+    assert_eq!(writer.await.unwrap(), Err(NestError::Stale));
+    assert!(!st.exists(old));
+    assert!(!std::fs::read_dir(dir).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".claim-")
+    }));
+    c.converge().await;
+    intact(&c, 2, f, nas, &[7; 4096]);
+}

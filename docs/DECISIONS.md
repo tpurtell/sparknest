@@ -3858,3 +3858,25 @@ other metadata writes went from 0.7 to 1.1–1.4 ms at the median, 5–20 ms at
 the 99th percentile. With every file lacking its copy on the node that was
 off, a pass took 0.13 s and committed nothing. A plan's requirements took
 0.07 s with 140,000 copies.
+
+## ADR-104 — One claim across the gateways of an archive (2026-12-26)
+
+An archive can have several writing gateways (the trial NAS had seven).
+A retirement may reach the primary after another gateway has already put
+the same generation back. Even a fresh metadata check leaves a gap between
+the check and the unlink.
+
+For a shared archive, a gateway claims an existing file's generation by
+exclusive creation of `.claim-<file>.<generation>` at the archive root.
+The primary takes the same claim to delete. Both catch up with a read
+barrier **after** taking it and hold it through publication or unlink.
+A newly reserved import id has no earlier retirement. Host stores and
+single-gateway archives still use the process-local claim alone.
+
+Cancellation leaves a blocking copy or a submitted publication in charge
+until it finishes. A crash or an uncertain commit can leave a marker.
+Never steal one by age. If a marker persists, quiesce the gateways and
+resolve pending writes before clearing it by hand. A failed barrier or
+persistent contention can leave an unlisted object for inspection.
+All gateways must implement this protocol and the share must honor
+exclusive creation across clients.

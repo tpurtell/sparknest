@@ -883,10 +883,15 @@ impl DataNode {
                     && let Some(a) = self.archive(*store)
                 {
                     let (key, weak) = (ObjectKey::new(*file, *generation), self.weak.clone());
-                    std::thread::spawn(move || {
+                    tokio::spawn(async move {
+                        let start = std::time::Instant::now();
                         while let Some(d) = weak.upgrade() {
-                            match d.remove_unlisted(a.id, &a.store, key) {
+                            match d.remove_archive(a.id, &a.store, key).await {
                                 Ok(Removal::Claimed) => {}
+                                // Don't strand a worker on an abandoned marker.
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                                        && start.elapsed() < d.lease() => {}
                                 Ok(_) => return,
                                 Err(e) => {
                                     tracing::error!(?key, store = %a.name, error = %e, "deleting stale archive copy failed");
@@ -894,7 +899,7 @@ impl DataNode {
                                 }
                             }
                             drop(d);
-                            std::thread::sleep(CLAIMED_RETRY);
+                            tokio::time::sleep(CLAIMED_RETRY).await;
                         }
                     });
                 }
