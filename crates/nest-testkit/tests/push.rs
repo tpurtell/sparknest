@@ -677,7 +677,7 @@ async fn a_coordinator_that_leaves_cancels_the_ranks() {
 /// WRITE_WITH_IMM into the rank's registered ring, none by RPC.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn over_rdma_slots_land_by_nic_writes() {
-    over_rdma(0, Duration::ZERO, Duration::ZERO, 64).await;
+    over_rdma(64, &[(0, 0, 0)]).await;
 }
 
 /// A write that landed but whose completion was lost (the lane failed
@@ -685,7 +685,7 @@ async fn over_rdma_slots_land_by_nic_writes() {
 /// completes with every byte right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_landed_slot_sent_again_by_rpc_is_dropped() {
-    over_rdma(5, Duration::ZERO, Duration::ZERO, 64).await;
+    over_rdma(64, &[(5, 0, 0)]).await;
 }
 
 /// The same with the rank hosts' landings handed on late: the copy by RPC
@@ -696,10 +696,9 @@ async fn a_landed_slot_sent_again_by_rpc_is_dropped() {
 /// does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_late_landing_is_not_taken_for_the_slots_next_grant() {
-    for (landings, copy) in [(3, 0), (6, 0), (12, 0), (6, 1), (12, 1)] {
-        let ms = Duration::from_millis;
-        over_rdma(100, ms(landings), ms(copy), 256).await;
-    }
+    let rounds = [(3, 0), (6, 0), (12, 0), (6, 1), (12, 1)];
+    let rounds = rounds.map(|(landings, copy)| (100, landings, copy));
+    over_rdma(256, &rounds.repeat(3)).await;
 }
 
 /// The source, played by the test, sends old copies of a slot at the worst
@@ -857,7 +856,9 @@ async fn an_old_copy_never_writes_over_the_slots_next_fill() {
     drop(g);
 }
 
-async fn over_rdma(lost_acks: u64, landings: Duration, copy_after: Duration, mib: usize) {
+/// Loads of one file, one after another: (writes whose ack is lost, ms by
+/// which landings are late, ms before a rank copies a filled slot).
+async fn over_rdma(mib: usize, rounds: &[(u64, u64, u64)]) {
     if nest_fabric::discover(&[]).is_empty() {
         return;
     }
@@ -888,9 +889,20 @@ async fn over_rdma(lost_acks: u64, landings: Duration, copy_after: Duration, mib
         .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
         .collect();
     sealed(&c, 2, "big.bin", data.clone()).await;
+    for round in rounds {
+        load_over_rdma(&c, &data, *round).await;
+    }
+}
+
+async fn load_over_rdma(c: &TestCluster, data: &[u8], round: (u64, u64, u64)) {
+    let (lost_acks, landings, copy_after) = round;
+    let copy_after = Duration::from_millis(copy_after);
+    let len = data.len();
     c.node(2).push.lose_rdma_acks(lost_acks);
     for n in [1, 3] {
-        c.node(n).push.delay_landings(landings);
+        c.node(n)
+            .push
+            .delay_landings(Duration::from_millis(landings));
     }
     // Rank 0 on node 3 takes even 4 KiB runs, rank 1 on node 1 odd ones.
     let run = 4096u32;
@@ -914,6 +926,7 @@ async fn over_rdma(lost_acks: u64, landings: Duration, copy_after: Duration, mib
         .stats
         .push_writes
         .load(std::sync::atomic::Ordering::Relaxed);
+    let rpc_before = c.node(2).push.stats().rpc_slots;
     let t0 = std::time::Instant::now();
     let arenas = tokio::task::spawn_blocking(move || {
         let g = Coordinator::create(
@@ -1003,17 +1016,14 @@ async fn over_rdma(lost_acks: u64, landings: Duration, copy_after: Duration, mib
         .load(std::sync::atomic::Ordering::Relaxed)
         - before;
     for (r, got) in arenas.iter().enumerate() {
-        let want: Vec<u8> = (0..rows as usize)
-            .flat_map(|k| {
-                let at = (2 * k + r) * run as usize;
-                data[at..at + run as usize].iter().copied()
-            })
-            .collect();
-        assert!(got == &want, "rank {r}");
+        for (k, got) in got.chunks(run as usize).enumerate() {
+            let at = (2 * k + r) * run as usize;
+            assert!(got == &data[at..at + run as usize], "rank {r}, run {k}");
+        }
     }
     // Both ranks are remote from the source (node 2): every slot went by
     // RDMA, none fell back to RPC but those whose ack was lost.
-    let rpc = c.node(2).push.stats().rpc_slots;
+    let rpc = c.node(2).push.stats().rpc_slots - rpc_before;
     assert!(
         writes > 0 && rpc == lost_acks,
         "{writes} RDMA writes, {rpc} by RPC"
@@ -2666,6 +2676,17 @@ mod v082 {
     }
 }
 
+/// `connected` also says no for the moment another task holds the entry.
+async fn still_connected(rpc: &nest_rpc::Rpc, peer: NodeId) -> bool {
+    for _ in 0..50 {
+        if rpc.connected(peer) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    false
+}
+
 /// Old hosts reject the appended variant as a normal RPC handler error.
 /// Their real old decoder still accepts every message needed by the load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -2704,7 +2725,7 @@ async fn an_old_rank_decoder_rejects_progress_without_losing_the_load() {
                     Ok(_) => {
                         if rejects.load(Ordering::SeqCst) != 0 {
                             assert!(
-                                rpc.connected(NodeId(1)),
+                                still_connected(&rpc, NodeId(1)).await,
                                 "hub connection closed after rejection"
                             );
                             accepted.fetch_add(1, Ordering::SeqCst);
@@ -2713,7 +2734,7 @@ async fn an_old_rank_decoder_rejects_progress_without_losing_the_load() {
                     }
                     Err(error) => {
                         assert!(
-                            rpc.connected(peer),
+                            still_connected(&rpc, peer).await,
                             "decoding failure closed the connection"
                         );
                         rejects.fetch_add(1, Ordering::SeqCst);
