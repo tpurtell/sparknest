@@ -3769,17 +3769,26 @@ the old token (ADR-100).
 **Decision.** Only a write known never to have posted returns bytes for
 RPC. A timeout, lost completion channel or error completion after posting
 ends the load. The source sends the hub an existing End message naming
-the source host and rank immediately, since the stream itself may be
-waiting for credit. The completion still releases staging if it arrives
-late. Without a completion the fabric retains the slot and its mapping.
-Every request to move a queue pair into ERR checks and logs a failure.
+the source and rank hosts immediately, since the stream itself may be
+waiting for credit. The 15 s write timeout leaves time to send the error
+before the hub and engine reach their 30 s stall deadlines. Every request
+to move a queue pair into ERR checks and logs a failure.
+
+A late completion releases staging. If a flush fails or the completion
+thread exits, a missing completion can pin the whole staging pool until
+process exit (about 70 MiB with 1 MiB slots). Reaping the lane alone
+cannot release that memory safely because queue pair destruction is
+unchecked.
 
 **Tradeoff.** Even an error completion that could safely be retried costs
-a new load. This avoids relying on a lane-wide drain during failure. New
-and old hosts can mix, but each source needs this change for its writes.
+a new load. A write to a deregistered ring can kill a shared lane and
+fail other loads with writes outstanding on it. This avoids relying on a
+lane-wide drain during failure. New and old hosts can mix, but each
+source needs this change for its writes.
 The duplicate landing test still exercises receivers serving old sources.
 
 **Tests.** Fabric unit tests cover a timeout during lane retirement, late
 flush, failed completion, rejected post and verbs status. The push_sources
-test injects a failed completion into an in-process load and checks the
-source name and RPC count.
+tests inject lane failure before and during a load, check that the source
+is named before credit timeout and verify delivery by RPC on a rejected
+post.

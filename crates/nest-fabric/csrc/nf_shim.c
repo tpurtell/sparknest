@@ -300,10 +300,11 @@ int nf_qp_connect(struct nf_qp *q, uint8_t port, int sgid_index, uint32_t local_
 	 * would use, so priority PFC also pauses this QP's sends. */
 	a.ah_attr.grh.traffic_class = traffic_class;
 	a.ah_attr.sl = traffic_class >> 5;
-	if (ibv_modify_qp(q->qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU
+	int rc = ibv_modify_qp(q->qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU
 			  | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC
-			  | IBV_QP_MIN_RNR_TIMER))
-		return -1;
+			  | IBV_QP_MIN_RNR_TIMER);
+	if (rc)
+		return rc;
 	memset(&a, 0, sizeof a);
 	a.qp_state = IBV_QPS_RTS;
 	/* 4.096 us x 2^12 = 17 ms before resending a lost packet (14, the

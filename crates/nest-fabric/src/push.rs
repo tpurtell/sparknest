@@ -32,8 +32,9 @@ pub(crate) const IMM_PUSH: u32 = 1 << 31;
 /// Work request kind of a push write.
 pub(crate) const WR_PUSH: u64 = 5;
 /// A push write whose completion has not come after this fails, and its
-/// lane is retired.
-const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// lane is retired. Leave time to report the source before the hub
+/// and engine reach their 30 s stall deadlines.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Told when a push write lands in a registered ring (on the completion
 /// thread: return at once).
@@ -173,8 +174,20 @@ impl PushState {
         rx
     }
 
+    pub(crate) fn on_completion(
+        &self,
+        wc: &crate::sys::nf_wc,
+        fail_lane: impl FnOnce(),
+    ) -> Option<u32> {
+        let ok = wc.status == 0;
+        if !ok {
+            fail_lane();
+        }
+        self.complete(wc.wr_id, ok)
+    }
+
     /// Only a completion or a rejected post releases the staging slot.
-    pub(crate) fn complete(&self, id: u64, ok: bool) -> Option<u32> {
+    fn complete(&self, id: u64, ok: bool) -> Option<u32> {
         let (slot, tx) = self.in_flight.lock().remove(&id)?;
         let n = slot.len as u32;
         drop(slot);
@@ -207,7 +220,10 @@ impl PushState {
                 // Another caller may have marked the lane dead before
                 // forcing ERR. Keep staging in flight for a late CQE.
                 fail_lane();
-                "timed out"
+                return Err(PushWriteError::Posted(NestError::Unavailable(format!(
+                    "timed out after {} s",
+                    timeout.as_secs()
+                ))));
             }
         };
         Err(PushWriteError::Posted(NestError::Unavailable(
@@ -379,13 +395,14 @@ mod tests {
         let rx = state.track(7, pool.acquire(4).await);
         // A second failure sees kill() return false before the first
         // caller has moved the QP to ERR. No flush has arrived.
-        let dead = std::sync::atomic::AtomicBool::new(true);
+        let mut retired = false;
         let result = state
             .finish_write(7, Ok(()), rx, Duration::ZERO, || {
-                assert!(dead.swap(true, Ordering::SeqCst));
+                retired = true; // already dead, so no QP transition here
             })
             .await;
         assert!(matches!(result, Err(PushWriteError::Posted(_))));
+        assert!(retired);
         assert!(pool.0.free.lock().is_empty());
         state.complete(7, false);
         assert_eq!(*pool.0.free.lock(), [0]);
@@ -412,13 +429,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_successful_completion_returns_the_byte_count_and_keeps_the_lane() {
+        let state = PushState::default();
+        let pool = staged();
+        let rx = state.track(7, pool.acquire(4).await);
+        let wc = crate::sys::nf_wc {
+            wr_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(state.on_completion(&wc, || unreachable!()), Some(4));
+        state
+            .finish_write(7, Ok(()), rx, Duration::ZERO, || unreachable!())
+            .await
+            .unwrap();
+        assert_eq!(*pool.0.free.lock(), [0]);
+    }
+
+    #[tokio::test]
     async fn failed_completion_releases_staging_but_does_not_retry() {
         let state = PushState::default();
         let pool = staged();
         let rx = state.track(7, pool.acquire(4).await);
-        state.complete(7, false);
+        let mut failed = false;
+        let wc = crate::sys::nf_wc {
+            wr_id: 7,
+            status: 5,
+            ..Default::default()
+        };
+        assert_eq!(state.on_completion(&wc, || failed = true), None);
+        assert!(failed);
         let result = state
-            .finish_write(7, Ok(()), rx, PUSH_TIMEOUT, || unreachable!())
+            .finish_write(7, Ok(()), rx, Duration::ZERO, || unreachable!())
             .await;
         assert!(matches!(result, Err(PushWriteError::Posted(_))));
         assert_eq!(*pool.0.free.lock(), [0]);

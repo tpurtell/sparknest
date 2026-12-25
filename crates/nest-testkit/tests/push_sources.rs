@@ -586,13 +586,72 @@ async fn planning_that_hangs_ends_the_load() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_failed_posted_write_ends_the_load_by_source_name() {
     let (c, h) = ready().await;
-    let a = pattern(32 << 10, 17);
+    // Exhaust the rank's credits while there is still more to pack.
+    // SourceDone cannot report this failure before the 30 s credit timeout.
+    let a = pattern(8 << 20, 17);
     sealed(&c, h.source, &[], "a.bin", &a).await;
     let source = &c.node(h.source).push;
     let before = source.stats().rpc_slots;
-    source.fail_next_push_completion();
+    source.fail_push_lane();
     let files = [("a.bin", a.len())];
-    let e = push(
+    let load = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    );
+    let e = tokio::time::timeout(Duration::from_secs(10), load)
+        .await
+        .expect("the source must send End before waiting for more credit")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.contains(&format!("source n{}", h.source)), "{e}");
+    assert!(e.contains(&format!("rank 0 (n{})", h.rank)), "{e}");
+    assert!(e.contains("RDMA"), "{e}");
+    assert_eq!(source.stats().rpc_slots, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lane_failed_mid_load_ends_the_group() {
+    let (c, h) = ready().await;
+    let a = pattern(8 << 20, 18);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let files = [("a.bin", a.len())];
+    let seen: Arc<AtomicU64> = Default::default();
+    let load = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::from_millis(10),
+        &seen,
+    );
+    c.eventually("slots landed", Duration::from_secs(10), |_| {
+        seen.load(Ordering::SeqCst) >= 8
+    })
+    .await;
+    c.node(h.source).push.fail_push_lane();
+    let e = tokio::time::timeout(Duration::from_secs(10), load)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(e.contains(&format!("source n{}", h.source)), "{e}");
+    assert!(e.contains("RDMA"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_rejected_push_post_delivers_the_slot_once_by_rpc() {
+    let (c, h) = ready().await;
+    let a = pattern(32 << 10, 19);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let source = &c.node(h.source).push;
+    let before = source.stats().rpc_slots;
+    source.reject_push_posts();
+    let files = [("a.bin", a.len())];
+    let (_, out) = push(
         &c,
         h.hub,
         &[h.rank],
@@ -602,8 +661,7 @@ async fn a_failed_posted_write_ends_the_load_by_source_name() {
     )
     .await
     .unwrap()
-    .unwrap_err();
-    assert!(e.contains(&format!("source n{}", h.source)), "{e}");
-    assert!(e.contains("RDMA"), "{e}");
-    assert_eq!(source.stats().rpc_slots, before);
+    .unwrap();
+    assert_eq!(source.stats().rpc_slots, before + 1);
+    assert!(out[0] == a);
 }

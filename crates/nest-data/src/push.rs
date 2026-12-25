@@ -625,11 +625,10 @@ pub struct Push {
     landings: std::sync::OnceLock<Arc<dyn nest_fabric::push::PushSink>>,
     rdma_slots: AtomicU64,
     rpc_slots: AtomicU64,
-    /// Tests: report this many RDMA writes that landed as failed, as when
-    /// a completion is lost to a lane failure (the slot then also goes by
-    /// RPC).
+    /// Tests: imitate old sources that resent landed writes by RPC.
     lose_acks: AtomicU64,
-    fail_completion: AtomicBool,
+    fail_lane: AtomicBool,
+    reject_posts: AtomicBool,
     /// Tests: hold each RDMA landing this many milliseconds before it is
     /// handed on, as when the completion thread falls behind.
     landing_delay_ms: AtomicU64,
@@ -804,7 +803,8 @@ impl Push {
             rdma_slots: AtomicU64::new(0),
             rpc_slots: AtomicU64::new(0),
             lose_acks: AtomicU64::new(0),
-            fail_completion: AtomicBool::new(false),
+            fail_lane: AtomicBool::new(false),
+            reject_posts: AtomicBool::new(false),
             landing_delay_ms: AtomicU64::new(0),
             slow_plans: Default::default(),
         });
@@ -841,9 +841,14 @@ impl Push {
         self.lose_acks.store(n, Ordering::Relaxed);
     }
 
-    /// Tests: inject a failed posted write on a host without a NIC.
-    pub fn fail_next_push_completion(&self) {
-        self.fail_completion.store(true, Ordering::Relaxed);
+    /// Tests without hardware: outstanding writes flush with errors.
+    pub fn fail_push_lane(&self) {
+        self.fail_lane.store(true, Ordering::Relaxed);
+    }
+
+    /// Tests without hardware: the NIC rejected the post.
+    pub fn reject_push_posts(&self) {
+        self.reject_posts.store(true, Ordering::Relaxed);
     }
 
     /// Tests: plan slowly, under another limit.
@@ -1524,6 +1529,10 @@ impl Push {
         }
         let rank_info: Vec<(NodeId, u32)> = rank_hosts.iter().copied().zip(slot_bytes).collect();
         for (src, files) in by_source {
+            // An earlier source can already have ended the group.
+            if !self.state.lock().hub.contains_key(&group) {
+                return Ok(());
+            }
             self.send(
                 src.host,
                 PushMsg::Stream {
@@ -1925,20 +1934,19 @@ impl Push {
             h.dedup();
             h
         };
-        for h in hosts {
-            let sent = self
-                .send(
-                    h,
-                    PushMsg::End {
-                        group,
-                        reason: reason.clone(),
-                    },
-                )
-                .await;
-            if let Err(e) = sent {
-                tracing::warn!(group, host = %h, error = %e, "push End not delivered");
+        // A lost source must not delay failure delivery to every rank.
+        futures::future::join_all(hosts.into_iter().map(|h| {
+            let end = PushMsg::End {
+                group,
+                reason: reason.clone(),
+            };
+            async move {
+                if let Err(e) = self.send(h, end).await {
+                    tracing::warn!(group, host = %h, error = %e, "push End not delivered");
+                }
             }
-        }
+        }))
+        .await;
     }
 
     /// Fail groups that made no progress for `STALL`; report this host's
@@ -2280,7 +2288,7 @@ impl Push {
     /// A filled slot has arrived for one grant (ADR-100): write it if it
     /// came by RPC, check it, count it and hand it to the engine, all under
     /// one lock. Nothing happens unless the grant it names still holds the
-    /// slot. A source sends by RPC when its RDMA write reported failure, but
+    /// slot. Older sources resent a failed RDMA write by RPC, but
     /// the write may have landed all the same (the ack was lost, then the
     /// lane failed), so one grant can be filled twice, in either order, and
     /// the slot may be granted again before the second arrives. Its bytes
@@ -2913,6 +2921,8 @@ struct Counters {
     rpc: AtomicU64,
     /// Slots to a rank on this host: no network.
     local: AtomicU64,
+    /// A lane failure can flush many writes. Send one End per stream.
+    ending: AtomicBool,
 }
 
 impl Counters {
@@ -3299,13 +3309,16 @@ impl Stream {
         let hub = self.hub;
         self.sends.spawn(async move {
             let result = match buf {
-                SlotBuf::Plain(_)
-                    if push.fail_completion.load(Ordering::Relaxed)
-                        && push.fail_completion.swap(false, Ordering::Relaxed) =>
-                {
+                SlotBuf::Plain(_) if push.fail_lane.load(Ordering::Relaxed) => {
                     Err(PushWriteError::Posted(NestError::Unavailable(
                         "failed completion".into(),
                     )))
+                }
+                SlotBuf::Plain(v) if push.reject_posts.load(Ordering::Relaxed) => {
+                    Err(PushWriteError::NotPosted(
+                        NestError::Unavailable("post rejected".into()),
+                        v,
+                    ))
                 }
                 SlotBuf::Plain(v) => Ok(v),
                 SlotBuf::Staged(slot) => {
@@ -3343,17 +3356,21 @@ impl Stream {
                 Err(e @ PushWriteError::Posted(_)) => {
                     // The stream can be waiting for credits this write will
                     // never return. Tell the hub now, before joining sends.
-                    let reason =
-                        format!("source {} sending to rank {r}: {e}", push.name_of(me.host));
-                    let _ = push
-                        .send(
-                            hub,
-                            PushMsg::End {
-                                group,
-                                reason: reason.clone(),
-                            },
-                        )
-                        .await;
+                    let reason = format!(
+                        "source {} sending to rank {r} ({}): {e}",
+                        push.name_of(me.host),
+                        push.name_of(to),
+                    );
+                    if c.ending.swap(true, Ordering::Relaxed) {
+                        return Err(reason);
+                    }
+                    let end = PushMsg::End {
+                        group,
+                        reason: reason.clone(),
+                    };
+                    if let Err(error) = push.send(hub, end).await {
+                        tracing::warn!(group, %hub, %error, %reason, "source could not end push group");
+                    }
                     return Err(reason);
                 }
             };

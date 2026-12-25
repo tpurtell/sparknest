@@ -600,11 +600,23 @@ pub(crate) struct Lane {
     mtu: AtomicU32,
 }
 
+fn request_flush(
+    set_error: impl FnOnce() -> std::io::Result<()>,
+    report: impl FnOnce(std::io::Error),
+) {
+    if let Err(e) = set_error() {
+        report(e);
+    }
+}
+
 impl Lane {
     fn request_flush(&self) {
-        if let Err(error) = self.qp.set_error() {
-            tracing::error!(peer = %self.peer, rail = %self.local.addr, %error, "failed to put RDMA queue pair into ERR");
-        }
+        request_flush(
+            || self.qp.set_error(),
+            |error| {
+                tracing::error!(peer = %self.peer, rail = %self.local.addr, %error, "failed to put RDMA queue pair into ERR");
+            },
+        );
     }
 
     /// Marks the lane dead; returns whether it was alive.
@@ -1891,13 +1903,25 @@ impl Fabric {
     fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc) {
         let (kind, lane_id, idx) = wr_parts(wc.wr_id);
         let lane = self.lanes.lock().get(&lane_id).cloned();
-        if wc.status != 0 {
+        let fail_lane = || {
             if let Some(l) = &lane {
                 if !l.dead.load(Ordering::SeqCst) {
                     tracing::warn!(status = wc.status, kind, peer = %l.peer, "RDMA completion error");
                 }
                 self.fail_lane(l);
             }
+        };
+        let mtu = lane
+            .as_ref()
+            .map_or(dev.info.path_mtu, |l| l.mtu.load(Ordering::Relaxed));
+        if kind == crate::push::WR_PUSH {
+            if let Some(n) = self.push.on_completion(wc, fail_lane) {
+                dev.counters.sent(n as u64, mtu);
+            }
+            return;
+        }
+        if wc.status != 0 {
+            fail_lane();
             if kind == WR_WRITE {
                 self.in_flight.lock().remove(&wc.wr_id);
             }
@@ -1905,14 +1929,8 @@ impl Fabric {
                 // The NIC is done with the slot (a failed or flushed read).
                 drop(self.pulls.lock().remove(&wc.wr_id));
             }
-            if kind == crate::push::WR_PUSH {
-                self.push.complete(wc.wr_id, false);
-            }
             return;
         }
-        let mtu = lane
-            .as_ref()
-            .map_or(dev.info.path_mtu, |l| l.mtu.load(Ordering::Relaxed));
         match (kind, wc.opcode) {
             (WR_RING, sys::NF_OP_RECV_IMM) if wc.imm & crate::push::IMM_PUSH != 0 => {
                 dev.counters.received(wc.byte_len as u64, mtu);
@@ -1977,11 +1995,6 @@ impl Fabric {
             }
             (WR_WRITE, _) => {
                 if let Some((_, n)) = self.in_flight.lock().remove(&wc.wr_id) {
-                    dev.counters.sent(n as u64, mtu);
-                }
-            }
-            (crate::push::WR_PUSH, _) => {
-                if let Some(n) = self.push.complete(wc.wr_id, true) {
                     dev.counters.sent(n as u64, mtu);
                 }
             }
@@ -2529,6 +2542,17 @@ fn link_bytes_per_s(rails: &[Rail]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_qp_transition_is_reported() {
+        let mut reported = None;
+        request_flush(
+            || Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            |e| reported = e.raw_os_error(),
+        );
+        assert_eq!(reported, Some(libc::EIO));
+        request_flush(|| Ok(()), |_| panic!("successful transition"));
+    }
 
     #[test]
     fn write_requests_fill_64_bytes_and_round_trip() {

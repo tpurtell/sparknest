@@ -470,8 +470,8 @@ pub struct QpInfo {
     pub mtu: u32,
 }
 
-// ibv_modify_qp returns an errno value directly.
-fn qp_error_result(status: i32) -> io::Result<()> {
+// ibv_modify_qp and ibv_post_* return an errno value directly.
+fn verbs_result(status: i32) -> io::Result<()> {
     if status == 0 {
         Ok(())
     } else {
@@ -531,17 +531,14 @@ impl Qp {
                 traffic_class,
             )
         };
-        if r != 0 {
-            Err(last_err("connecting QP (INIT->RTR->RTS)"))
-        } else {
-            Ok(())
-        }
+        verbs_result(r)
+            .map_err(|e| io::Error::new(e.kind(), format!("connecting QP (INIT->RTR->RTS): {e}")))
     }
 
     /// Force outstanding work to complete (with flush errors).
     pub fn set_error(&self) -> io::Result<()> {
         // SAFETY: raw is live.
-        qp_error_result(unsafe { sys::nf_qp_error(self.raw) })
+        verbs_result(unsafe { sys::nf_qp_error(self.raw) })
     }
 
     /// # Safety
@@ -555,10 +552,8 @@ impl Qp {
         lkey: u32,
     ) -> io::Result<()> {
         // SAFETY: forwarded caller contract.
-        if unsafe { sys::nf_post_recv(self.raw, wr_id, addr as *mut c_void, len, lkey) } != 0 {
-            return Err(last_err("ibv_post_recv"));
-        }
-        Ok(())
+        let status = unsafe { sys::nf_post_recv(self.raw, wr_id, addr as *mut c_void, len, lkey) };
+        verbs_result(status).map_err(|e| io::Error::new(e.kind(), format!("ibv_post_recv: {e}")))
     }
 
     /// # Safety
@@ -573,7 +568,7 @@ impl Qp {
         inline_data: bool,
     ) -> io::Result<()> {
         // SAFETY: forwarded caller contract.
-        if unsafe {
+        let status = unsafe {
             sys::nf_post_send(
                 self.raw,
                 wr_id,
@@ -582,11 +577,8 @@ impl Qp {
                 lkey,
                 inline_data as i32,
             )
-        } != 0
-        {
-            return Err(last_err("ibv_post_send"));
-        }
-        Ok(())
+        };
+        verbs_result(status).map_err(|e| io::Error::new(e.kind(), format!("ibv_post_send: {e}")))
     }
 
     /// # Safety
@@ -604,7 +596,7 @@ impl Qp {
         imm: u32,
     ) -> io::Result<()> {
         // SAFETY: forwarded caller contract.
-        if unsafe {
+        let status = unsafe {
             sys::nf_post_write_imm(
                 self.raw,
                 wr_id,
@@ -615,11 +607,9 @@ impl Qp {
                 rkey,
                 imm,
             )
-        } != 0
-        {
-            return Err(last_err("ibv_post_send (write with imm)"));
-        }
-        Ok(())
+        };
+        verbs_result(status)
+            .map_err(|e| io::Error::new(e.kind(), format!("ibv_post_send (write with imm): {e}")))
     }
 }
 
@@ -639,28 +629,27 @@ impl Qp {
         rkey: u32,
     ) -> io::Result<()> {
         // SAFETY: forwarded caller contract.
-        if unsafe {
+        let status = unsafe {
             sys::nf_post_read(self.raw, wr_id, addr as *mut c_void, len, lkey, raddr, rkey)
-        } != 0
-        {
-            return Err(last_err("ibv_post_send (read)"));
-        }
-        Ok(())
+        };
+        verbs_result(status)
+            .map_err(|e| io::Error::new(e.kind(), format!("ibv_post_send (read): {e}")))
     }
 }
 
 impl Drop for Qp {
     fn drop(&mut self) {
-        // SAFETY: owners drain completions before dropping a QP.
+        // SAFETY: this owns the live QP exclusively. Destruction is not
+        // used as evidence that outstanding work completed.
         unsafe { sys::nf_qp_destroy(self.raw) }
     }
 }
 
 #[test]
 fn qp_error_reports_the_verbs_status() {
-    assert!(qp_error_result(0).is_ok());
+    assert!(verbs_result(0).is_ok());
     assert_eq!(
-        qp_error_result(libc::EIO).unwrap_err().raw_os_error(),
+        verbs_result(libc::EIO).unwrap_err().raw_os_error(),
         Some(libc::EIO)
     );
 }
