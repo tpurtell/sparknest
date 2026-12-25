@@ -942,18 +942,22 @@ mod tests {
     async fn handshake_finishing_after_shutdown_cannot_serve_the_old_node() {
         let a = node(1, b"s").await;
         let b = node(2, b"s").await;
-        // Hold an accepted socket until shutdown, then let its handler run.
+        b.filter().delay_accept(Some(Duration::from_millis(50)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         a.set_peer(b.node(), listener.local_addr().unwrap());
         let request = a.call(b.node(), 7, Bytes::new(), Duration::from_secs(2));
         let accept = async {
             let (socket, _) = listener.accept().await.unwrap();
+            // Poll through the initial shutdown check into the accept delay.
+            let handler = serve(b.inner.clone(), socket);
+            tokio::pin!(handler);
+            assert!(handler.as_mut().now_or_never().is_none());
             b.shutdown();
-            serve(b.inner.clone(), socket).await;
+            handler.await;
         };
         let (result, ()) = tokio::join!(request, accept);
         assert!(
-            matches!(result, Err(RpcError::Unreachable(..))),
+            matches!(result, Err(RpcError::Lost(..) | RpcError::Unreachable(..))),
             "{result:?}"
         );
     }
