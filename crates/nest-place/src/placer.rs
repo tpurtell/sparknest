@@ -75,6 +75,37 @@ pub struct ClusterJob {
     /// Node-side jobs to tell when cancelled.
     #[serde(skip)]
     host_jobs: Vec<(NodeId, u64)>,
+    // Several plan steps can copy to the same destination concurrently.
+    // Each status replaces just its own part, even after a host restart.
+    #[serde(skip)]
+    copy_parts: Vec<(String, JobProgress)>,
+}
+
+impl ClusterJob {
+    // Evictions and skips are recorded only after their outcome is known.
+    // Only a copy still in flight can leave a plan host unfinished.
+    fn plan_host(&mut self, name: String) -> &mut JobProgress {
+        self.hosts.entry(name).or_insert_with(|| JobProgress {
+            finished: true,
+            ..Default::default()
+        })
+    }
+
+    fn snapshot(&self) -> Self {
+        let mut job = self.clone();
+        for (name, part) in std::mem::take(&mut job.copy_parts) {
+            let p = job.plan_host(name);
+            p.total_files += part.total_files;
+            p.done_files += part.done_files;
+            p.total_bytes += part.total_bytes;
+            p.done_bytes += part.done_bytes;
+            p.partial_bytes += part.partial_bytes;
+            p.failed.extend(part.failed);
+            p.finished &= part.finished;
+            p.cancelled |= part.cancelled;
+        }
+        job
+    }
 }
 
 /// Whether `asked` names the disk called `name`: exactly, or
@@ -1619,8 +1650,14 @@ impl Placer {
             if job.lock().cancelled {
                 break;
             }
-            if let Some(hid) = self.start_host_part(job, &m, h, parallel).await? {
-                started.push((h.clone(), hid, 0u32));
+            let part = {
+                let mut j = job.lock();
+                let part = j.copy_parts.len();
+                j.copy_parts.push((h.name.clone(), JobProgress::default()));
+                part
+            };
+            if let Some(hid) = self.start_host_part(job, &m, h, parallel, part).await? {
+                started.push((h.clone(), hid, 0u32, part));
             }
         }
         loop {
@@ -1630,7 +1667,7 @@ impl Placer {
                 return Ok(vec![]);
             }
             let mut all_done = true;
-            for (h, hid, restarts) in started.iter_mut() {
+            for (h, hid, restarts, part) in started.iter_mut() {
                 match admin::call(
                     self.rpc(),
                     h.node,
@@ -1641,7 +1678,7 @@ impl Placer {
                 {
                     Ok(AdminResp::Job(p)) => {
                         all_done &= p.finished;
-                        job.lock().hosts.insert(h.name.clone(), p);
+                        job.lock().copy_parts[*part].1 = p;
                     }
                     Ok(_) => {}
                     Err(NestError::Io(e)) if e.starts_with("no job ") => {
@@ -1663,7 +1700,7 @@ impl Placer {
                         job.lock()
                             .notes
                             .push(format!("{} restarted: its part started again", h.name));
-                        match self.start_host_part(job, &m, h, parallel).await {
+                        match self.start_host_part(job, &m, h, parallel, *part).await {
                             Ok(Some(n)) => *hid = n,
                             // Every copy landed before it forgot: done there.
                             Ok(None) => *hid = 0,
@@ -1680,12 +1717,12 @@ impl Placer {
                     }
                 }
             }
-            started.retain(|(_, hid, _)| *hid != 0);
+            started.retain(|(_, hid, _, _)| *hid != 0);
             if all_done {
                 let j = job.lock();
-                return Ok(hosts
+                return Ok(started
                     .iter()
-                    .filter_map(|h| j.hosts.get(&h.name))
+                    .map(|(_, _, _, part)| &j.copy_parts[*part].1)
                     .flat_map(|p| p.failed.iter().map(|(_, why)| why.clone()))
                     .collect());
             }
@@ -1701,6 +1738,7 @@ impl Placer {
         m: &Manifest,
         h: &Target,
         parallel: usize,
+        part: usize,
     ) -> NestResult<Option<u64>> {
         let files: Vec<(FileId, u64)> = {
             let c = self.conn()?;
@@ -1714,15 +1752,12 @@ impl Placer {
                 .collect()
         };
         let hid = rand::random::<u64>();
-        job.lock().hosts.insert(
-            h.name.clone(),
-            JobProgress {
-                total_files: files.len() as u64,
-                total_bytes: files.iter().map(|f| f.1).sum(),
-                finished: files.is_empty(),
-                ..Default::default()
-            },
-        );
+        job.lock().copy_parts[part].1 = JobProgress {
+            total_files: files.len() as u64,
+            total_bytes: files.iter().map(|f| f.1).sum(),
+            finished: files.is_empty(),
+            ..Default::default()
+        };
         if files.is_empty() {
             return Ok(None);
         }
@@ -3322,7 +3357,7 @@ impl Placer {
     }
 
     pub fn job(&self, id: u64) -> Option<ClusterJob> {
-        self.jobs.lock().get(&id).map(|j| j.lock().clone())
+        self.jobs.lock().get(&id).map(|j| j.lock().snapshot())
     }
 
     /// A job by id, wherever in the cluster it runs.
@@ -3447,7 +3482,7 @@ impl Placer {
             .jobs
             .lock()
             .values()
-            .map(|j| j.lock().clone())
+            .map(|j| j.lock().snapshot())
             .collect();
         for j in &mut v {
             j.node = self.admin.name.clone();
@@ -3904,7 +3939,7 @@ impl Placer {
                         .partition(|c| !required.contains_key(&(c.file, node)));
                     if !now_required.is_empty() {
                         let mut j = job.lock();
-                        let p = j.hosts.entry(host.clone()).or_default();
+                        let p = j.plan_host(host.clone());
                         p.total_files += now_required.len() as u64;
                         for c in now_required {
                             let why = format!(
@@ -3952,7 +3987,7 @@ impl Placer {
                         });
                         if !skip.is_empty() {
                             let mut j = job.lock();
-                            let p = j.hosts.entry(host.clone()).or_default();
+                            let p = j.plan_host(host.clone());
                             p.total_files += skip.len() as u64;
                             for x in skip {
                                 let why =
@@ -3983,7 +4018,7 @@ impl Placer {
                     {
                         AdminResp::Evicted { removed, refused } => {
                             let mut j = job.lock();
-                            let p = j.hosts.entry(host.clone()).or_default();
+                            let p = j.plan_host(host.clone());
                             p.done_files += removed;
                             p.total_files += copies.len() as u64;
                             failed.extend(refused.iter().map(|(_, why)| why.clone()));
@@ -4523,4 +4558,56 @@ fn at_revision(repo: &str, revision: &Option<String>) -> String {
         Some(r) => format!("{repo}@{r}"),
         None => repo.to_string(),
     }
+}
+
+#[test]
+fn repeated_copy_destinations_keep_each_steps_progress() {
+    let mut job = ClusterJob::default();
+    let failed = |id| JobProgress {
+        total_files: 2,
+        done_files: 1,
+        total_bytes: 30,
+        done_bytes: 10,
+        failed: vec![(FileId(id), format!("file {id}"))],
+        finished: true,
+        ..Default::default()
+    };
+    // The second step finishes first. Replacing the first step's status
+    // must neither lose the second failure nor count partial bytes twice.
+    job.copy_parts.push((
+        "host".into(),
+        JobProgress {
+            partial_bytes: 7,
+            ..Default::default()
+        },
+    ));
+    job.copy_parts.push(("host".into(), failed(2)));
+    let live = job.snapshot();
+    assert!(!live.hosts["host"].finished);
+    assert_eq!(live.hosts["host"].partial_bytes, 7);
+    job.copy_parts[0].1 = failed(1);
+    let done = job.snapshot();
+    let p = &done.hosts["host"];
+    assert!(p.finished);
+    assert_eq!((p.total_files, p.done_files), (4, 2));
+    assert_eq!((p.total_bytes, p.done_bytes, p.partial_bytes), (60, 20, 0));
+    assert_eq!(
+        p.failed,
+        [(FileId(1), "file 1".into()), (FileId(2), "file 2".into())]
+    );
+
+    // A later offload with nothing left to copy keeps earlier results,
+    // including work recorded directly on the source host.
+    job.plan_host("host".into()).total_files += 1;
+    job.copy_parts.push((
+        "host".into(),
+        JobProgress {
+            finished: true,
+            ..Default::default()
+        },
+    ));
+    let last = job.snapshot();
+    assert!(last.hosts["host"].finished);
+    assert_eq!(last.hosts["host"].total_files, 5);
+    assert_eq!(last.hosts["host"].failed, p.failed);
 }
