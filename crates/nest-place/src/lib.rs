@@ -19,6 +19,7 @@ pub mod logs;
 pub mod placer;
 pub mod plan;
 pub mod selector;
+pub mod small;
 pub mod space;
 pub mod spec;
 

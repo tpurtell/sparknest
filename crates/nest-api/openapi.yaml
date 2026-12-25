@@ -384,6 +384,18 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/Readiness"
+                  unreachable:
+                    type: array
+                    description: Files no host that answers holds, with their holders.
+                    items:
+                      type: object
+                      properties:
+                        path:
+                          type: string
+                        "on":
+                          type: array
+                          items:
+                            type: string
         default:
           $ref: "#/components/responses/Error"
 
@@ -524,6 +536,91 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/DeletedName"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /v1/small-files:
+    get:
+      tags: [placement]
+      summary: Small hub files that lack a copy on some fabric host
+      description: >
+        Hub files of 1 byte to the `small-file-mib` setting are kept on every
+        fabric host (ADR-103). The leader makes missing copies by itself.
+      operationId: smallFiles
+      parameters:
+        - name: limit
+          in: query
+          description: Files listed at most; 0 for all.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        "200":
+          description: Counts, and the files, unreadable ones first, then single copies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  limit_bytes:
+                    type: integer
+                    description: The size limit; 0 when this is off.
+                  hosts:
+                    type: array
+                    description: The hosts that should hold each file.
+                    items:
+                      type: string
+                  down:
+                    type: array
+                    description: Hosts that do not answer.
+                    items:
+                      type: string
+                  passed_over:
+                    type: array
+                    description: "`[host, reason]`: hosts that answer but get no copies now."
+                    items:
+                      type: array
+                      items:
+                        type: string
+                  files:
+                    type: integer
+                  short:
+                    type: integer
+                    description: Files lacking a copy on some fabric host.
+                  single:
+                    type: integer
+                    description: Of those, files with one copy.
+                  unreachable:
+                    type: integer
+                    description: Of those, files no host that answers holds.
+                  list:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path:
+                          type: string
+                        size:
+                          type: integer
+                        "on":
+                          type: array
+                          items:
+                            type: string
+                        missing:
+                          type: array
+                          items:
+                            type: string
+                        reachable:
+                          type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [placement]
+      summary: Make the missing copies of small hub files now
+      operationId: repairSmallFiles
+      responses:
+        "200":
+          $ref: "#/components/responses/Job"
         default:
           $ref: "#/components/responses/Error"
 

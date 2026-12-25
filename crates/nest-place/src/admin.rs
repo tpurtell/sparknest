@@ -370,6 +370,27 @@ pub async fn drop_caches_here() -> Result<String, String> {
     }
 }
 
+/// Files up to this size are replicated in groups, a metadata commit per
+/// group (`together`).
+const TOGETHER_MAX: u64 = 32 << 20;
+
+/// Groups of at most 256 files and 256 MiB, in order.
+fn together(files: &[(FileId, u64)]) -> Vec<&[(FileId, u64)]> {
+    let mut out = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (i, (_, size)) in files.iter().enumerate() {
+        if i > from && (i - from == 256 || bytes + size > 256 << 20) {
+            out.push(&files[from..i]);
+            (from, bytes) = (i, 0);
+        }
+        bytes += size;
+    }
+    if from < files.len() {
+        out.push(&files[from..]);
+    }
+    out
+}
+
 pub struct Admin {
     pub(crate) vfs: Arc<Vfs>,
     pub(crate) name: String,
@@ -713,11 +734,54 @@ impl Admin {
         let vfs = self.vfs.clone();
         let me = self.clone();
         tokio::spawn(async move {
-            futures::stream::iter(files)
+            // A counter for the bytes of a file landed so far.
+            let counter = || {
+                let copied = Arc::new(AtomicU64::new(0));
+                me.copying
+                    .lock()
+                    .entry(job)
+                    .or_default()
+                    .push(Arc::downgrade(&copied));
+                copied
+            };
+            // A file that failed is listed in `failed`, not counted as
+            // done: its bytes never landed.
+            let done = |f: FileId, size: u64, r: Result<u64, NestError>| {
+                let mut p = progress.lock();
+                match r {
+                    Ok(_) => {
+                        p.done_files += 1;
+                        p.done_bytes += size;
+                    }
+                    Err(e) => {
+                        let path = vfs.path_string(f).unwrap_or_default();
+                        tracing::warn!(job, file = f.0, %path, error = %e, "replicate: file not copied");
+                        p.failed.push((f, format!("{path}: {e}")));
+                    }
+                }
+            };
+            let (small, large): (Vec<_>, Vec<_>) = files
+                .into_iter()
+                .partition(|(_, size)| *size <= TOGETHER_MAX);
+            // Small files share their metadata commits: one each would be
+            // tens of thousands of log entries for a hub's worth of them.
+            for group in together(&small) {
+                if progress.lock().cancelled {
+                    break;
+                }
+                let files: Vec<_> = group.iter().map(|(f, _)| (*f, counter())).collect();
+                let r = vfs
+                    .replicate_together(files, target, parallel, || progress.lock().cancelled)
+                    .await;
+                for ((f, size), r) in group.iter().zip(r) {
+                    if let Some(r) = r {
+                        done(*f, *size, r);
+                    }
+                }
+            }
+            futures::stream::iter(large)
                 .map(|(f, size)| {
-                    let vfs = vfs.clone();
-                    let progress = progress.clone();
-                    let me = me.clone();
+                    let (vfs, progress, copied) = (&vfs, &progress, counter());
                     async move {
                         if progress.lock().cancelled {
                             return (f, size, None);
@@ -731,12 +795,6 @@ impl Admin {
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                             }
                         };
-                        let copied = Arc::new(AtomicU64::new(0));
-                        me.copying
-                            .lock()
-                            .entry(job)
-                            .or_default()
-                            .push(Arc::downgrade(&copied));
                         tokio::select! {
                             r = vfs.replicate_counting(f, target, &copied) => (f, size, Some(r)),
                             _ = stop => (f, size, None),
@@ -745,27 +803,8 @@ impl Admin {
                 })
                 .buffer_unordered(parallel.max(1))
                 .for_each(|(f, size, r)| {
-                    let Some(r) = r else {
-                        return futures::future::ready(());
-                    };
-                    // A file that failed is listed in `failed`, not counted
-                    // as done: its bytes never landed.
-                    let mut p = progress.lock();
-                    if r.is_ok() {
-                        p.done_files += 1;
-                        p.done_bytes += size;
-                    }
-                    if let Err(e) = r {
-                        let path = vfs
-                            .data()
-                            .meta()
-                            .open_reader()
-                            .ok()
-                            .and_then(|c| nest_meta::query::path_of(&c, f).ok().flatten())
-                            .map(|p| String::from_utf8_lossy(&p).into_owned())
-                            .unwrap_or_default();
-                        tracing::warn!(job, file = f.0, %path, error = %e, "replicate: file not copied");
-                        p.failed.push((f, format!("{path}: {e}")));
+                    if let Some(r) = r {
+                        done(f, size, r);
                     }
                     futures::future::ready(())
                 })
@@ -1204,5 +1243,19 @@ pub(crate) async fn call(
     match nest_rpc::decode::<AdminResp>(&b).map_err(|e| NestError::Io(e.to_string()))? {
         AdminResp::Err(e) => Err(NestError::Io(e)),
         r => Ok(r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_stay_within_their_count_and_bytes() {
+        let sizes = |n: u64, size| (0..n).map(|i| (FileId(i), size)).collect::<Vec<_>>();
+        let lens = |f: &[(FileId, u64)]| together(f).iter().map(|g| g.len()).collect::<Vec<_>>();
+        assert!(lens(&[]).is_empty());
+        assert_eq!(lens(&sizes(600, 1)), [256, 256, 88]);
+        assert_eq!(lens(&sizes(9, TOGETHER_MAX)), [8, 1]);
     }
 }

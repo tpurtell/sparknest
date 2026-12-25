@@ -74,11 +74,11 @@ pub struct ClusterJob {
     pub node: String,
     /// Node-side jobs to tell when cancelled.
     #[serde(skip)]
-    host_jobs: Vec<(NodeId, u64)>,
+    pub(crate) host_jobs: Vec<(NodeId, u64)>,
     // Several plan steps can copy to the same destination concurrently.
     // Each status replaces just its own part, even after a host restart.
     #[serde(skip)]
-    copy_parts: Vec<(String, JobProgress)>,
+    pub(crate) copy_parts: Vec<(String, JobProgress)>,
 }
 
 impl ClusterJob {
@@ -131,7 +131,7 @@ pub fn disk_label(host: &str, k: u64) -> String {
 pub type DisksByHost = HashMap<String, Vec<admin::DiskInfo>>;
 
 /// How a job with files it did not get done ends: failed, never done.
-fn ended(failed: &[String]) -> NestResult<()> {
+pub(crate) fn ended(failed: &[String]) -> NestResult<()> {
     match failed.first() {
         Some(first) => Err(NestError::Io(format!(
             "{} not done (e.g. {first})",
@@ -207,6 +207,8 @@ pub struct Placer {
     disks_cache: Mutex<Option<(std::time::Instant, DisksByHost)>>,
     next_job: AtomicU64,
     dirty: Arc<tokio::sync::Notify>,
+    /// Something changed since the last pass over the small files.
+    pub(crate) small_dirty: Arc<tokio::sync::Notify>,
 }
 
 /// The leader has metadata backups written this often (ADR-090).
@@ -259,6 +261,21 @@ async fn share_capacity(p: std::sync::Weak<Placer>) {
 /// Spread imports leave at least this much (or 5% of the disk) free on a
 /// host.
 const SPREAD_MARGIN: u64 = 64 << 30;
+
+/// Free space automatic copies leave on a disk of `total` bytes.
+pub(crate) fn room_kept(total: u64) -> u64 {
+    SPREAD_MARGIN.max(total / 20)
+}
+
+/// A release's version, for comparing.
+pub fn semver(v: &str) -> (u64, u64, u64) {
+    let mut p = v.split(['.', '-']).map(|x| x.parse().unwrap_or(0));
+    (
+        p.next().unwrap_or(0),
+        p.next().unwrap_or(0),
+        p.next().unwrap_or(0),
+    )
+}
 
 /// Finished jobs a host remembers (in memory; the log keeps the rest).
 const KEEP_FINISHED_JOBS: usize = 200;
@@ -341,19 +358,22 @@ impl Placer {
             disks_cache: Mutex::new(None),
             next_job: AtomicU64::new(rand::random::<u32>() as u64),
             dirty: Arc::new(tokio::sync::Notify::new()),
+            small_dirty: Arc::new(tokio::sync::Notify::new()),
         });
         // Automatic rules: any settled content marks them dirty; the leader
         // reconciles after writes go quiet (debounced per pass, not per file).
-        let dirty = p.dirty.clone();
+        let (dirty, small_dirty) = (p.dirty.clone(), p.small_dirty.clone());
         vfs.data().add_tap(Arc::new(move |_i, e| {
             if matches!(
                 e,
                 nest_meta::Effect::Finalized { .. } | nest_meta::Effect::EntryChanged { .. }
             ) {
                 dirty.notify_one();
+                small_dirty.notify_one();
             }
         }));
         tokio::spawn(auto_reconcile(Arc::downgrade(&p)));
+        tokio::spawn(crate::small::auto_small_files(Arc::downgrade(&p)));
         let _ = p.admin.placer.set(Arc::downgrade(&p));
         tokio::spawn(share_capacity(Arc::downgrade(&p)));
         tokio::spawn(auto_meta_snapshots(Arc::downgrade(&p)));
@@ -385,11 +405,11 @@ impl Placer {
         &self.vfs
     }
 
-    fn rpc(&self) -> &nest_rpc::Rpc {
+    pub(crate) fn rpc(&self) -> &nest_rpc::Rpc {
         self.vfs.data().meta().rpc()
     }
 
-    fn conn(&self) -> NestResult<rusqlite::Connection> {
+    pub(crate) fn conn(&self) -> NestResult<rusqlite::Connection> {
         self.vfs.data().meta().open_reader().map_err(sql)
     }
 
@@ -1606,14 +1626,7 @@ impl Placer {
     ) -> NestResult<u64> {
         let m = self.manifest(&sel).await?;
         let hosts = self.resolve_targets(&hosts).await?;
-        let id = self.next_job.fetch_add(1, Ordering::Relaxed);
-        let job = Arc::new(Mutex::new(ClusterJob {
-            id,
-            what: format!("replicate {}", sel.describe()),
-            started_ms: now_ms(),
-            ..Default::default()
-        }));
-        self.add_job(id, job.clone());
+        let (id, job) = self.new_job(format!("replicate {}", sel.describe()));
         // Jobs live in memory only; the log is what outlives a restart.
         tracing::info!(
             job = id,
@@ -1635,9 +1648,21 @@ impl Placer {
         Ok(id)
     }
 
+    pub(crate) fn new_job(&self, what: String) -> (u64, Arc<Mutex<ClusterJob>>) {
+        let id = self.next_job.fetch_add(1, Ordering::Relaxed);
+        let job = Arc::new(Mutex::new(ClusterJob {
+            id,
+            what,
+            started_ms: now_ms(),
+            ..Default::default()
+        }));
+        self.add_job(id, job.clone());
+        (id, job)
+    }
+
     /// Copy `m` onto `hosts` as (part of) `job`; the files that were not
     /// copied, and why.
-    async fn run_replicate(
+    pub(crate) async fn run_replicate(
         &self,
         job: &Mutex<ClusterJob>,
         m: Manifest,
@@ -1815,7 +1840,7 @@ impl Placer {
                 if !i.serving {
                     return None;
                 }
-                let margin = SPREAD_MARGIN.max(i.total_bytes / 20);
+                let margin = room_kept(i.total_bytes);
                 Some((n.node, n.name, i.free_bytes as i128 - margin as i128))
             })
             .collect();
@@ -1899,12 +1924,13 @@ impl Placer {
         }
         // This node's staging copies of files now held elsewhere go.
         let store = me.live_store();
+        let small = self.small_kept()?;
         for (node, files) in &to {
             if !started.iter().any(|(n, _)| n == node) {
                 continue;
             }
             for (f, size) in files {
-                if failed.contains(f) {
+                if failed.contains(f) || small.contains(*f, store) {
                     progress.lock().kept_files += 1;
                     continue;
                 }
@@ -3442,7 +3468,13 @@ impl Placer {
             p.lock().cancelled = true;
         }
         tracing::info!(job = id, "job cancelled");
-        for (node, hid) in hosts {
+        self.cancel_parts(hosts).await;
+        Ok(())
+    }
+
+    /// Stop hosts' parts of a job.
+    pub(crate) async fn cancel_parts(&self, parts: Vec<(NodeId, u64)>) {
+        for (node, hid) in parts {
             if let Err(e) = admin::call(
                 self.rpc(),
                 node,
@@ -3451,10 +3483,9 @@ impl Placer {
             )
             .await
             {
-                tracing::warn!(job = id, node = node.0, error = %e, "could not cancel on a host");
+                tracing::warn!(node = node.0, error = %e, "could not cancel a job's part on a host");
             }
         }
-        Ok(())
     }
 
     /// The jobs started on this node.
@@ -3522,24 +3553,36 @@ impl Placer {
         let m = self.manifest(sel).await?;
         tracing::info!(selector = %sel.describe(), from = ?hosts, files = m.entries.len(), "evict");
         let files: Vec<FileId> = m.entries.iter().map(|e| e.file).collect();
+        let small = self.small_kept()?;
         let mut out = Vec::new();
         for h in self.resolve_targets(hosts).await? {
+            let (kept, files): (Vec<FileId>, Vec<FileId>) =
+                files.iter().partition(|f| small.contains(**f, h.store));
             match admin::call(
                 self.rpc(),
                 h.node,
                 &AdminReq::Evict {
-                    files: files.clone(),
+                    files,
                     store: h.store,
                 },
                 Duration::from_secs(600),
             )
             .await?
             {
-                AdminResp::Evicted { removed, refused } => out.push(EvictReport {
-                    host: h.name,
+                AdminResp::Evicted {
                     removed,
-                    refused,
-                }),
+                    mut refused,
+                } => {
+                    refused.extend(kept.into_iter().map(|f| {
+                        let why = "small hub file: kept on every fabric host (small-file-mib)";
+                        (f, why.to_string())
+                    }));
+                    out.push(EvictReport {
+                        host: h.name,
+                        removed,
+                        refused,
+                    })
+                }
                 other => return Err(NestError::Io(format!("unexpected {other:?}"))),
             }
         }
@@ -3616,12 +3659,17 @@ impl Placer {
     }
 
     async fn evict_files(&self, files: &[FileId], hosts: &[String]) -> NestResult<()> {
+        let small = self.small_kept()?;
         for h in self.resolve_targets(hosts).await? {
             admin::call(
                 self.rpc(),
                 h.node,
                 &AdminReq::Evict {
-                    files: files.to_vec(),
+                    files: files
+                        .iter()
+                        .copied()
+                        .filter(|f| !small.contains(*f, h.store))
+                        .collect(),
                     store: h.store,
                 },
                 Duration::from_secs(600),

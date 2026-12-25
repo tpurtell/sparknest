@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use nest_data::Vfs;
 use nest_meta::{SealPolicy, query};
 use nest_place::import::{ImportOptions, SealMode};
+use nest_place::placer::semver;
 use nest_place::selector::{self, Manifest};
 use nest_place::{Placer, RuleSpec, Selector};
 use nest_types::{FileKind, GenState, NestError, StoreId};
@@ -184,6 +185,7 @@ pub fn router(api: Api) -> Router {
         .route("/v1/where", get(where_))
         .route("/v1/replicate", post(replicate))
         .route("/v1/evict", post(evict))
+        .route("/v1/small-files", get(small_files).post(repair_small_files))
         .route("/v1/rules", get(rules))
         .route("/v1/rules/{name}", put(set_rule).delete(delete_rule))
         .route("/v1/reconcile", post(reconcile))
@@ -627,16 +629,6 @@ async fn selected_files(api: &Api, selector: &str) -> Result<Vec<selector::Entry
     Ok(entries)
 }
 
-/// `0.4.1` as (0, 4, 1); anything unparsable as 0.
-fn semver(v: &str) -> (u64, u64, u64) {
-    let mut p = v.split(['.', '-']).map(|x| x.parse().unwrap_or(0));
-    (
-        p.next().unwrap_or(0),
-        p.next().unwrap_or(0),
-        p.next().unwrap_or(0),
-    )
-}
-
 /// Refuse a new kind of log entry until every host runs a version that
 /// decodes it (ADR-018): an older host would stop applying the log.
 async fn require_every_host_upgraded(api: &Api, what: &str) -> Result<(), ApiError> {
@@ -761,8 +753,16 @@ fn split_hosts(h: &Option<String>) -> Vec<String> {
 async fn where_(State(api): State<Api>, Query(q): Query<WhereQ>) -> R<serde_json::Value> {
     let sel = api.selector(&q.selector)?;
     let (m, ready) = api.placer.readiness(&sel, &split_hosts(&q.hosts)).await?;
+    let unreachable: Vec<_> = api
+        .placer
+        .unreachable(&m)
+        .await?
+        .into_iter()
+        .map(|(path, on)| json!({ "path": path, "on": on }))
+        .collect();
     Ok(Json(json!({
         "selector": sel.describe(),
+        "unreachable": unreachable,
         "files": m.entries.len(),
         "bytes": m.bytes(),
         "writing": m.entries.iter().filter(|e| !e.stable).count(),
@@ -793,6 +793,25 @@ async fn evict(State(api): State<Api>, Json(r): Json<PlaceReq>) -> R<serde_json:
     let sel = api.selector(&r.selector)?;
     let reports = api.placer.evict(&sel, &r.hosts).await?;
     Ok(Json(json!({ "hosts": reports })))
+}
+
+#[derive(Deserialize)]
+struct SmallQ {
+    /// Files listed at most; 0: all.
+    #[serde(default)]
+    limit: usize,
+}
+
+/// The small hub files that lack copies (ADR-103).
+async fn small_files(
+    State(api): State<Api>,
+    Query(q): Query<SmallQ>,
+) -> R<nest_place::small::SmallFiles> {
+    Ok(Json(api.placer.small_files(q.limit).await?))
+}
+
+async fn repair_small_files(State(api): State<Api>) -> R<serde_json::Value> {
+    Ok(Json(json!({ "job": api.placer.repair_small_files() })))
 }
 
 async fn rules(State(api): State<Api>) -> R<serde_json::Value> {
@@ -2893,7 +2912,7 @@ mod hub_repo_tests {
 mod version_tests {
     #[test]
     fn semver_orders_releases() {
-        use super::semver;
+        use nest_place::placer::semver;
         assert!(semver("0.4.1") > semver("0.4.0"));
         assert!(semver("0.10.0") > semver("0.9.9"));
         assert!(semver("1.0.0") >= semver("1.0.0-rc1"));

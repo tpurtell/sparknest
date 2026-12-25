@@ -127,6 +127,18 @@ enum Cmd {
         #[arg(long, value_delimiter = ',', required = true)]
         hosts: Vec<String>,
     },
+    /// Small hub files (tokenizers, configs) that lack a copy on some
+    /// fabric host, and which host has the only one
+    ///
+    /// The leader copies them by itself; --repair does it now, for every
+    /// host that answers. `nest config set small-file-mib` sets the size.
+    SmallFiles {
+        #[arg(long)]
+        repair: bool,
+        /// List every file, not the first 50.
+        #[arg(long)]
+        all: bool,
+    },
     /// Placement rules.
     Rule {
         #[command(subcommand)]
@@ -1665,6 +1677,23 @@ async fn main() -> Result<()> {
                 if let Some(d) = v["dangling"].as_array().filter(|d| !d.is_empty()) {
                     println!("  {} dangling symlinks", d.len());
                 }
+                let gone: Vec<_> = v["unreachable"].as_array().into_iter().flatten().collect();
+                if !gone.is_empty() {
+                    println!(
+                        "  {} files cannot be read now, their hosts do not answer:",
+                        gone.len()
+                    );
+                }
+                for f in gone.iter().take(20) {
+                    println!(
+                        "    {}  on {}",
+                        f["path"].as_str().unwrap_or(""),
+                        names(&f["on"])
+                    );
+                }
+                if gone.len() > 20 {
+                    println!("    and {} more (--json lists all)", gone.len() - 20);
+                }
                 return Ok(());
             }
             v
@@ -1690,6 +1719,21 @@ async fn main() -> Result<()> {
                 json!({ "selector": abspath(selector), "hosts": hosts, "parallel": 1 }),
             )
             .await?
+        }
+        Cmd::SmallFiles { repair, all } => {
+            if *repair {
+                let id = c.post("/v1/small-files", json!({})).await?["job"]
+                    .as_u64()
+                    .unwrap_or(0);
+                wait_job(&c, id).await?;
+            }
+            let limit = if *all { 0 } else { 50 };
+            let v = c.get(&format!("/v1/small-files?limit={limit}")).await?;
+            if !cli.json {
+                print_small_files(&v);
+                return Ok(());
+            }
+            v
         }
         Cmd::Rule { cmd } => match cmd {
             RuleCmd::Set {
@@ -2999,6 +3043,67 @@ fn urlencode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// A JSON array of names, for people.
+fn names(v: &Value) -> String {
+    let v: Vec<&str> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    v.join(", ")
+}
+
+fn print_small_files(v: &Value) {
+    let limit = v["limit_bytes"].as_u64().unwrap_or(0);
+    if limit == 0 {
+        println!("off (nest config set small-file-mib 32)");
+        return;
+    }
+    println!(
+        "{} hub files up to {}, kept on {}",
+        v["files"],
+        human(limit),
+        names(&v["hosts"])
+    );
+    if v["down"].as_array().is_some_and(|d| !d.is_empty()) {
+        println!("not answering: {}", names(&v["down"]));
+    }
+    for p in v["passed_over"].as_array().into_iter().flatten() {
+        println!(
+            "gets no copies now: {}, {}",
+            p[0].as_str().unwrap_or(""),
+            p[1].as_str().unwrap_or("")
+        );
+    }
+    println!(
+        "{} lack a copy on some host; {} have one copy only; {} cannot be read now",
+        v["short"], v["single"], v["unreachable"]
+    );
+    let list: Vec<_> = v["list"].as_array().into_iter().flatten().collect();
+    for f in &list {
+        println!(
+            "  {}  {}  on {}; not on {}{}",
+            f["path"].as_str().unwrap_or(""),
+            human(f["size"].as_u64().unwrap_or(0)),
+            names(&f["on"]),
+            names(&f["missing"]),
+            if f["reachable"].as_bool() == Some(false) {
+                "  (cannot be read now)"
+            } else {
+                ""
+            }
+        );
+    }
+    let more = v["short"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(list.len() as u64);
+    if more > 0 {
+        println!("  and {more} more (--all)");
+    }
 }
 
 /// A plan for people: hosts' free space, then each step as a tree of

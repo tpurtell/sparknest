@@ -343,6 +343,9 @@ pub enum Setting {
     /// How many of its next files (in plan order) a push source may choose
     /// from, to feed the rank furthest behind (ADR-083); 0 is plan order.
     PushReorderLookahead,
+    /// Files of the Hugging Face hub up to this size are kept on every
+    /// fabric host (ADR-103), in MiB; 0 turns that off.
+    SmallFileMib,
 }
 
 impl Setting {
@@ -353,6 +356,7 @@ impl Setting {
         Setting::PushGrantFloor,
         Setting::PushIncastMib,
         Setting::PushReorderLookahead,
+        Setting::SmallFileMib,
     ];
 
     pub fn name(self) -> &'static str {
@@ -363,6 +367,7 @@ impl Setting {
             Setting::PushGrantFloor => "push-grant-floor",
             Setting::PushIncastMib => "push-incast-mib",
             Setting::PushReorderLookahead => "push-reorder-lookahead",
+            Setting::SmallFileMib => "small-file-mib",
         }
     }
 
@@ -378,6 +383,7 @@ impl Setting {
             Setting::PushGrantFloor => 1,
             Setting::PushIncastMib => 8,
             Setting::PushReorderLookahead => 0,
+            Setting::SmallFileMib => 32,
         }
     }
 
@@ -389,6 +395,7 @@ impl Setting {
             Setting::PushGrantFloor => "grants",
             Setting::PushIncastMib => "MiB",
             Setting::PushReorderLookahead => "files",
+            Setting::SmallFileMib => "MiB",
         }
     }
 
@@ -412,6 +419,9 @@ impl Setting {
             Setting::PushReorderLookahead => {
                 "files ahead a push source may pick from to feed the rank furthest behind (0: plan order)"
             }
+            Setting::SmallFileMib => {
+                "hub files up to this size are kept on every fabric host (0: off)"
+            }
         }
     }
 
@@ -424,6 +434,7 @@ impl Setting {
             Setting::PushGrantFloor => (1, 64),
             Setting::PushIncastMib => (0, 4096),
             Setting::PushReorderLookahead => (0, 1024),
+            Setting::SmallFileMib => (0, 1024),
         }
     }
 

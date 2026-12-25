@@ -341,7 +341,37 @@ struct Owned {
 
 enum ReadFailure {
     Fs(NestError),
-    Offline(NodeId),
+    /// No holder answers, and a fresh look at the metadata found no other.
+    Offline(NestError),
+}
+
+/// A complete copy in one of this host's stores that the metadata does not
+/// list yet (`Vfs::stage_copy`); it is served once published.
+struct Staged {
+    key: ObjectKey,
+    size: u64,
+    store: nest_types::StoreId,
+    dest: Arc<nest_store::ObjectStore>,
+    /// The transfer slots, held until this is dropped.
+    _slots: [Option<tokio::sync::OwnedSemaphorePermit>; 2],
+}
+
+impl Staged {
+    fn publish(&self) -> Command {
+        Command::PublishReplica {
+            file: self.key.file,
+            generation: self.key.generation,
+            store: self.store,
+        }
+    }
+
+    /// The bytes copied; a copy that was refused is deleted.
+    fn finish(&self, published: NestResult<()>) -> NestResult<u64> {
+        if published.is_err() {
+            let _ = self.dest.delete(self.key);
+        }
+        published.map(|()| self.size)
+    }
 }
 
 impl From<NestError> for ReadFailure {
@@ -2661,9 +2691,7 @@ impl Vfs {
         let mut pause = Duration::from_millis(50);
         loop {
             match self.read_once(fh, offset, size, deadline.is_some()).await {
-                Err(ReadFailure::Offline(peer)) => {
-                    return Err(NestError::Unavailable(format!("node {peer} unreachable")));
-                }
+                Err(ReadFailure::Offline(e)) => return Err(e),
                 Ok(bytes) => return Ok(bytes),
                 Err(ReadFailure::Fs(e @ NestError::Unavailable(_))) => {
                     let d = *deadline.get_or_insert_with(|| {
@@ -2694,6 +2722,24 @@ impl Vfs {
             .ok()
             .flatten()
             .map(|p| String::from_utf8_lossy(&p).into_owned())
+    }
+
+    /// The error for a file none of whose holders answers: by name, so
+    /// people know which host to bring back.
+    fn all_down(&self, holders: &[NodeId]) -> NestError {
+        let names: Vec<String> = holders.iter().map(|n| self.host_name(*n)).collect();
+        NestError::Unavailable(format!(
+            "every host holding this file is unreachable: {}",
+            names.join(", ")
+        ))
+    }
+
+    /// A host's registered name (its id as a fallback).
+    fn host_name(&self, n: NodeId) -> String {
+        self.q(query::stores)
+            .ok()
+            .and_then(|s| s.into_iter().find(|s| s.id == n.live_store()))
+            .map_or_else(|| format!("node {n}"), |s| s.name)
     }
 
     /// The current value of a cluster-wide setting (its default unless set).
@@ -2902,8 +2948,7 @@ impl Vfs {
                 }
             }
             let mut remaining = sources.len();
-            let first = sources[0];
-            for s in sources {
+            for &s in &sources {
                 // A refresh must not spend the next read's single retry.
                 if probed_offline == Some(s)
                     || (refreshed
@@ -2980,7 +3025,7 @@ impl Vfs {
                 }
             }
             if remaining == 0 {
-                last = NestError::Unavailable(format!("node {first} unreachable"));
+                last = self.all_down(&sources);
             }
             // Every live holder failed: a local archive copy still serves.
             if !matches!(last, NestError::Stale)
@@ -2999,7 +3044,7 @@ impl Vfs {
             // Only a second pass, after refresh() got a quorum read index
             // and applied it, can rule out a different generation/holder.
             if remaining == 0 && refreshed {
-                return Err(ReadFailure::Offline(first));
+                return Err(ReadFailure::Offline(last));
             }
         }
         Err(last.into())
@@ -3434,6 +3479,99 @@ impl Vfs {
         target: nest_types::StoreId,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<u64> {
+        let Some(staged) = self.stage_copy(file, target, copied).await? else {
+            return Ok(0);
+        };
+        staged.finish(self.propose(staged.publish()).await.map(|_| ()))
+    }
+
+    /// Replicate several (small) files into `target` with one metadata
+    /// commit for all of them, copying `parallel` at a time. A result per
+    /// file, in order; `None` for those `stop` came too early for.
+    pub async fn replicate_together(
+        &self,
+        files: Vec<(FileId, Arc<AtomicU64>)>,
+        target: nest_types::StoreId,
+        parallel: usize,
+        stop: impl Fn() -> bool,
+    ) -> Vec<Option<NestResult<u64>>> {
+        use futures::StreamExt;
+        let stop = &stop;
+        let mut staged: Vec<Option<NestResult<Option<Staged>>>> = futures::stream::iter(files)
+            .map(|(f, copied)| async move {
+                if stop() {
+                    return None;
+                }
+                let stopped = async {
+                    while !stop() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                tokio::select! {
+                    r = self.stage_copy(f, target, &copied) => Some(r.map(|s| {
+                        // The slots pace the copying, not the commit.
+                        s.map(|s| Staged { _slots: [None, None], ..s })
+                    })),
+                    _ = stopped => None,
+                }
+            })
+            .buffered(parallel.max(1))
+            .collect()
+            .await;
+        let cmds: Vec<Command> = staged
+            .iter()
+            .filter_map(|s| match s {
+                Some(Ok(Some(s))) => Some(s.publish()),
+                _ => None,
+            })
+            .collect();
+        let n = cmds.len();
+        let mut published = match n {
+            0 => Vec::new(),
+            _ => match self.propose(Command::Batch(cmds)).await {
+                Ok(Reply::Batch(r)) if r.len() == n => {
+                    r.into_iter().map(|r| r.map(|_| ())).collect()
+                }
+                Ok(other) => vec![Err(NestError::Io(format!("unexpected {other:?}"))); n],
+                // The outcome may be unknown (ADR-013): look before the
+                // copies are deleted, or listed copies would be gone.
+                Err(e) if self.d.meta().barrier().await.is_ok() => staged
+                    .iter()
+                    .filter_map(|s| s.as_ref()?.as_ref().ok()?.as_ref())
+                    .map(|s| {
+                        self.q(|c| {
+                            query::has_live_replica(c, s.key.file, s.key.generation, s.store)
+                        })
+                        .is_ok_and(|live| live)
+                        .then_some(())
+                        .ok_or_else(|| e.clone())
+                    })
+                    .collect(),
+                Err(e) => vec![Err(e); n],
+            },
+        }
+        .into_iter();
+        staged
+            .iter_mut()
+            .map(|s| {
+                s.take().map(|r| {
+                    r.and_then(|s| match s {
+                        Some(s) => s.finish(published.next().expect("one per copy")),
+                        None => Ok(0),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Copy `file`'s current STABLE generation into `target` without
+    /// publishing it; `None` if a live copy is there already.
+    async fn stage_copy(
+        &self,
+        file: FileId,
+        target: nest_types::StoreId,
+        copied: &Arc<AtomicU64>,
+    ) -> NestResult<Option<Staged>> {
         let dest: Arc<nest_store::ObjectStore> = match self.d.store_for(target) {
             Some(st) => st,
             None => {
@@ -3452,13 +3590,12 @@ impl Vfs {
             return Err(NestError::Busy("file is being written".into()));
         }
         let key = ObjectKey::new(file, a.generation);
-        let me_store = target;
-        if self.q(|c| query::has_live_replica(c, file, a.generation, me_store))? {
-            return Ok(0);
+        if self.q(|c| query::has_live_replica(c, file, a.generation, target))? {
+            return Ok(None);
         }
         // Into the host's own stores, one at a time per disk: transfers
         // fill the disks side by side rather than each in turn (ADR-073).
-        let _disk_slot = if target.host() == Some(self.me()) {
+        let disk_slot = if target.host() == Some(self.me()) {
             let sem = self
                 .disk_slots
                 .lock()
@@ -3473,7 +3610,7 @@ impl Vfs {
         } else {
             None
         };
-        let _slot = if crate::is_archive(target) {
+        let archive_slot = if crate::is_archive(target) {
             let sem = self
                 .archive_slots
                 .lock()
@@ -3489,20 +3626,13 @@ impl Vfs {
             None
         };
         self.fetch_counting(&a, &dest, copied).await?;
-        let r = self
-            .propose(Command::PublishReplica {
-                file,
-                generation: a.generation,
-                store: me_store,
-            })
-            .await;
-        match r {
-            Ok(_) => Ok(a.size),
-            Err(e) => {
-                let _ = dest.delete(key);
-                Err(e)
-            }
-        }
+        Ok(Some(Staged {
+            key,
+            size: a.size,
+            store: target,
+            dest,
+            _slots: [disk_slot, archive_slot],
+        }))
     }
 
     /// Register a local file as this node's copy of `file`'s current
@@ -3663,7 +3793,7 @@ impl Vfs {
                 None => self.copy_local(a, dest, copied).await,
                 Some(n) => self.copy_from(n, a, dest, copied).await,
             };
-            let from = src.map_or_else(|| "local copy".to_string(), |n| format!("node {n}"));
+            let from = src.map_or_else(|| "local copy".to_string(), |n| self.host_name(n));
             match copied {
                 Ok(()) => return Ok(()),
                 // Stale from one source is final only if the file really

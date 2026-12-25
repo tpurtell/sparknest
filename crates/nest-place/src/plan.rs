@@ -334,6 +334,17 @@ pub async fn requirements_and_gone(
             }
         }
     }
+    // The rule built in: small hub files stay on every fabric host.
+    let fabric = placer.fabric_hosts()?;
+    for f in placer.small_held()? {
+        for s in f.stores {
+            if s.host().is_some_and(|h| fabric.contains(&h)) {
+                required_by
+                    .entry((f.file, NodeId(s.0)))
+                    .or_insert_with(|| crate::small::RULE.to_string());
+            }
+        }
+    }
     Ok((required_by, gone))
 }
 

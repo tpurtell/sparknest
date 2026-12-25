@@ -165,7 +165,24 @@ impl TestCluster {
         }
         c.nodes[&1].meta.bootstrap(members).await.unwrap();
         c.wait_leader().await;
+        // Off, or files tests count the copies of would get more by
+        // themselves; `small_files.rs` turns it on.
+        c.small_files(Some(0)).await;
         c
+    }
+
+    /// Set the size limit (MiB) of files kept on every fabric host, on all
+    /// running nodes; `None` for the default.
+    pub async fn small_files(&self, mib: Option<u64>) {
+        let n = self.nodes.values().next().expect("a node");
+        n.meta
+            .propose(nest_meta::Command::SetSetting {
+                name: nest_types::Setting::SmallFileMib.name().into(),
+                value: mib,
+            })
+            .await
+            .unwrap();
+        self.converge().await;
     }
 
     pub fn state_dir(&self, id: u64) -> PathBuf {

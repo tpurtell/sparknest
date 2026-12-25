@@ -650,3 +650,43 @@ pub fn settings(c: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     })?;
     rows.collect()
 }
+
+/// A settled, non-empty file and the stores holding a live copy of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldFile {
+    pub file: FileId,
+    pub generation: Generation,
+    pub size: u64,
+    pub stores: Vec<StoreId>,
+}
+
+/// The settled files of 1 to `max` bytes in the tree under `dir`
+/// (symlinks are not followed), by id, with where their copies are.
+pub fn small_files(c: &Connection, dir: FileId, max: u64) -> rusqlite::Result<Vec<HeldFile>> {
+    let mut st = c.prepare_cached(
+        "WITH RECURSIVE t(id) AS (SELECT ?1 UNION SELECT d.child FROM t JOIN dentries d ON d.parent = t.id) \
+         SELECT f.id, f.gen, f.size, r.store FROM t JOIN files f ON f.id = t.id \
+         LEFT JOIN replicas r ON r.file = f.id AND r.gen = f.gen AND r.state = 1 \
+         WHERE f.kind = 1 AND f.gen_state = 0 AND f.size BETWEEN 1 AND ?2 ORDER BY f.id",
+    )?;
+    let mut rows = st.query(params![dir.0 as i64, max as i64])?;
+    let mut out: Vec<HeldFile> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let file = FileId(r.get::<_, i64>(0)? as u64);
+        if out.last().is_none_or(|l| l.file != file) {
+            out.push(HeldFile {
+                file,
+                generation: Generation(r.get::<_, i64>(1)? as u64),
+                size: r.get::<_, i64>(2)? as u64,
+                stores: Vec::new(),
+            });
+        }
+        if let Some(s) = r.get::<_, Option<i64>>(3)? {
+            out.last_mut()
+                .expect("pushed")
+                .stores
+                .push(StoreId(s as u64));
+        }
+    }
+    Ok(out)
+}
