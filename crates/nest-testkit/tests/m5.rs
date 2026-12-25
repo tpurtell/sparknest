@@ -702,3 +702,70 @@ async fn replicate_after_evict_on_a_lagging_planner() {
         "successful job left the target empty: {job:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cancel_replication_while_the_target_catches_up() {
+    let c = ready(3).await;
+    let source = c.wait_leader().await;
+    let target = source % 3 + 1;
+    let n = c.node(source);
+    let mut files = Vec::new();
+    for name in ["cancel", "keep"] {
+        let (a, fh, _) = n
+            .vfs
+            .create(FileId::ROOT, name.as_bytes(), 0o644, oflags::WRONLY)
+            .await
+            .unwrap();
+        n.vfs.write(fh, 0, b"payload".to_vec()).await.unwrap();
+        n.vfs.release(fh, None).await;
+        files.push(a.id);
+    }
+    c.eventually("stable", Duration::from_secs(8), |c| {
+        files.iter().all(|f| {
+            c.attr(source, *f)
+                .is_some_and(|a| a.gen_state == GenState::Stable)
+        })
+    })
+    .await;
+    c.converge().await;
+
+    // Hold up the target's read barrier, leaving ADMIN reachable. A start
+    // waiting on that barrier would also keep the cancelled job open.
+    n.rpc.filter().slow(
+        NodeId(target),
+        nest_rpc::service::META,
+        Duration::from_secs(3),
+    );
+    let host = format!("n{target}");
+    let start = |path| {
+        n.placer.replicate(
+            Selector::parse(path, "/hub").unwrap(),
+            vec![host.clone()],
+            1,
+        )
+    };
+    let cancel = start("/cancel").await.unwrap();
+    let keep = start("/keep").await.unwrap();
+    c.eventually("both dispatched", Duration::from_secs(1), |_| {
+        [cancel, keep]
+            .iter()
+            .all(|id| n.placer.job(*id).unwrap().hosts.contains_key(&host))
+    })
+    .await;
+    n.placer.cancel_job(cancel).await.unwrap();
+    c.eventually("cancelled before catch-up", Duration::from_secs(1), |_| {
+        n.placer.job(cancel).unwrap().finished
+    })
+    .await;
+    assert!(!n.placer.job(keep).unwrap().finished);
+    c.heal();
+    c.eventually("copied after catch-up", Duration::from_secs(10), |_| {
+        n.placer.job(keep).unwrap().finished
+    })
+    .await;
+    let job = n.placer.job(keep).unwrap();
+    assert!(job.error.is_none(), "{job:?}");
+    let r = c.node(target).meta.open_reader().unwrap();
+    let copies = |f| nest_meta::query::replicas(&r, f).unwrap().len();
+    assert_eq!((copies(files[0]), copies(files[1])), (1, 2));
+}

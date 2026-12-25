@@ -734,6 +734,23 @@ impl Admin {
         let vfs = self.vfs.clone();
         let me = self.clone();
         tokio::spawn(async move {
+            // Another gateway may have evicted a shared store's copy.
+            // Catch up inside the registered job: a slow barrier must not
+            // delay StartReplicate or hide the job from CancelJob.
+            let barrier = vfs.data().meta().barrier().await;
+            {
+                let mut p = progress.lock();
+                if p.cancelled {
+                    p.finished = true;
+                    return;
+                }
+                if let Err(e) = barrier {
+                    let why = format!("metadata catch-up failed: {e}");
+                    p.failed = files.into_iter().map(|(f, _)| (f, why.clone())).collect();
+                    p.finished = true;
+                    return;
+                }
+            }
             // A counter for the bytes of a file landed so far.
             let counter = || {
                 let copied = Arc::new(AtomicU64::new(0));
@@ -1011,15 +1028,10 @@ impl Handler for AdminService {
                     files,
                     parallel,
                     target,
-                } => match a.vfs.data().meta().barrier().await {
-                    // The target checks for existing copies too. Another
-                    // gateway may have evicted a shared store's copy.
-                    Ok(()) => {
-                        a.start_replicate(job, files, parallel, target);
-                        AdminResp::Started
-                    }
-                    Err(e) => AdminResp::Err(e.to_string()),
-                },
+                } => {
+                    a.start_replicate(job, files, parallel, target);
+                    AdminResp::Started
+                }
                 AdminReq::InitStore { store, name, path } => {
                     let d = a.vfs.data();
                     let identity = d.store_identity(store, &name);
