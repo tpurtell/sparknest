@@ -544,9 +544,10 @@ impl Lanes {
 
     /// Close every lane; outstanding reads fail.
     pub fn shutdown(&self) {
-        let _ = self.stop.send(true);
         self.dial.lock().clear();
-        for (_, v) in self.peers.lock().drain() {
+        let mut peers = self.peers.lock();
+        self.stop.send_replace(true);
+        for (_, v) in peers.drain() {
             for l in v {
                 l.kill();
             }
@@ -607,6 +608,15 @@ impl Lanes {
             sock: s.try_clone()?,
         });
         let (r, w) = (s.try_clone()?, s);
+        // Serialize thread startup and publication with shutdown. A handshake
+        // may outlive both the listener and the dial loop.
+        let mut peers = self.peers.lock();
+        if *self.stop.borrow() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "lanes stopped",
+            ));
+        }
         let (l1, me1) = (lane.clone(), Arc::downgrade(self));
         std::thread::Builder::new()
             .name(format!("lane-rx-{peer}"))
@@ -614,13 +624,11 @@ impl Lanes {
         let (l2, me2) = (lane.clone(), Arc::downgrade(self));
         std::thread::Builder::new()
             .name(format!("lane-tx-{peer}"))
-            .spawn(move || writer(l2, me2, w, rx))?;
-        {
-            let mut peers = self.peers.lock();
-            let v = peers.entry(peer).or_default();
-            v.retain(|l| !l.dead.load(Ordering::SeqCst));
-            v.push(lane.clone());
-        }
+            .spawn(move || writer(l2, me2, w, rx))
+            .inspect_err(|_| lane.kill())?;
+        let v = peers.entry(peer).or_default();
+        v.retain(|l| !l.dead.load(Ordering::SeqCst));
+        v.push(lane.clone());
         self.probe(lane);
         Ok(())
     }
@@ -1045,4 +1053,64 @@ fn send_file(
         left -= n;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn endpoint(id: u64) -> Arc<Lanes> {
+        Lanes::start(
+            NodeId(id),
+            "test".into(),
+            b"s".to_vec(),
+            LanesConfig::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_auth_rejects_both_ends() {
+        let server = endpoint(1).await;
+        let client = endpoint(2).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::spawn(
+            client
+                .clone()
+                .connect(server.me, listener.local_addr().unwrap()),
+        );
+        let (socket, _) = listener.accept().await.unwrap();
+        // The dialler has sent Hello. Poll accept into authentication, but
+        // don't yield this single-thread runtime back to the dialler yet.
+        assert_eq!(socket.peek(&mut [0]).await.unwrap(), 1);
+        let accept = server.clone().accept(socket);
+        tokio::pin!(accept);
+        assert!(futures::poll!(&mut accept).is_pending());
+        server.shutdown();
+        client.shutdown();
+
+        // Both handshakes finish successfully, but neither can start a lane.
+        assert_eq!(
+            accept.await.unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            connect.await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert!(server.peers.lock().is_empty());
+        assert!(client.peers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_retained_without_subscribers() {
+        let lanes = endpoint(1).await;
+        // Wake the dial loop and let its only receiver go away.
+        lanes.stop.send(false).unwrap();
+        lanes.stop.closed().await;
+        lanes.shutdown();
+        assert!(*lanes.stop.borrow());
+    }
 }
