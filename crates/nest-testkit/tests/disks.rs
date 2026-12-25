@@ -632,7 +632,11 @@ async fn replicate_tracks_hosts_before_and_after_failed_start() {
         .unwrap();
     let job = wait_job(&c, id).await;
     c.heal();
-    assert!(job.error.as_deref().unwrap().contains("n3"));
+    let error = job.error.as_deref().unwrap();
+    assert!(
+        error.contains("n3") && error.contains("may still be running"),
+        "{error}"
+    );
     assert!(job.hosts["n3"].finished);
     for name in ["n2", "n4"] {
         let part = &job.hosts[name];

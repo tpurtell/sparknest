@@ -1830,7 +1830,14 @@ impl Placer {
             )
             .await;
         }
-        started.map(|_| Some(hid))
+        // A lost reply also leaves the outcome of best-effort cancellation
+        // uncertain. Keep the host job id in the diagnostic.
+        match started {
+            Err(NestError::Unavailable(why)) => Err(NestError::Unavailable(format!(
+                "{why}; replication job {hid} may still be running"
+            ))),
+            other => other.map(|_| Some(hid)),
+        }
     }
 
     /// Hand files this node just imported to the hosts with the most free

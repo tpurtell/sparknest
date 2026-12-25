@@ -1617,17 +1617,15 @@ impl Vfs {
             file: a.id,
             generation: a.generation,
         };
+        let mut last_error = NestError::Unavailable("no reachable node holds this file".into());
         for h in disks {
-            if matches!(
-                remote::call(self.rpc(), h, &req, COPY_RECOVERY_WAIT).await,
-                Ok(DataResp::Done)
-            ) {
-                return Ok(h);
+            match remote::call(self.rpc(), h, &req, COPY_RECOVERY_WAIT).await {
+                Ok(DataResp::Done) => return Ok(h),
+                Ok(_) => last_error = NestError::Io(format!("unexpected reply from node {h}")),
+                Err(e) => last_error = e,
             }
         }
-        Err(NestError::Unavailable(
-            "no reachable node holds this file".into(),
-        ))
+        Err(last_error)
     }
 
     /// Nodes holding a live copy of the current generation, this node last,

@@ -292,10 +292,9 @@ impl Placer {
         }
         // Each host's part runs to its end, whatever becomes of another's.
         let copies = futures::future::join_all(work.copies.into_iter().map(|(t, m)| async {
-            let host = t.name.clone();
             match self.run_replicate(job, m, vec![t], PARALLEL).await {
                 Ok(failed) => failed,
-                Err(e) => vec![format!("{host}: {e}")],
+                Err(e) => vec![e.to_string()],
             }
         }));
         tokio::select! {
