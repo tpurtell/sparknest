@@ -3643,12 +3643,12 @@ impl Vfs {
         target: nest_types::StoreId,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<Option<Staged>> {
+        let object = Arc::new(claim);
         // A held host keeps what nothing lists (ADR-090).
-        let found = self.d.look(&claim, !self.d.held()).await?;
+        let found = self.d.look(&object, !self.d.held()).await?;
         if found == Found::Listed {
             return Ok(None);
         }
-        let object = Arc::new(claim);
         // Into the host's own stores, one at a time per disk: transfers
         // fill the disks side by side rather than each in turn (ADR-073).
         let disk_slot = if target.host() == Some(self.me()) {

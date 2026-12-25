@@ -754,3 +754,39 @@ async fn a_restored_file_keeps_its_bytes_when_the_answer_is_lost() {
     let f = c.lookup(1, back, "one").expect("listed after all");
     intact(&c, 4, f, NodeId(4).live_store(), &[5u8; 4096]);
 }
+
+/// A copy is given up while a thread is about to delete what an earlier run
+/// left at its key; the next try puts the same copy there and lists it.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn clearing_a_leftover_never_takes_the_next_copy_along() {
+    let (c, disk) = with_disk().await;
+    let f = file(&c, 4, "one", 4096).await;
+    let st = c.node(4).data.store_for(disk).unwrap();
+    let key = ObjectKey::new(f, c.attr(4, f).unwrap().generation);
+    std::fs::write(st.path(key), b"cut off").unwrap();
+    let (there, reached) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *st.before_delete.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = there.send(());
+        let _ = wait.recv();
+    }));
+    let v = c.node(4).vfs.clone();
+    let first = tokio::spawn(async move { v.replicate_into(f, disk).await });
+    reached.await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let next = c.node(4).vfs.replicate_into(f, disk);
+    tokio::pin!(next);
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut next).await;
+    go.send(()).unwrap();
+    let r = match early {
+        Ok(r) => r,
+        Err(_) => next.await,
+    };
+    assert_eq!(r, Ok(4096));
+    // Whatever the thread still did is done.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.converge().await;
+    intact(&c, 4, f, disk, &[5u8; 4096]);
+}

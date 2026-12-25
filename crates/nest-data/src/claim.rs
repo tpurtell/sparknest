@@ -203,7 +203,7 @@ impl DataNode {
     /// What is at the claimed key. An object nobody answers for (left by an
     /// earlier run) is removed with `clear`, else refused; where another
     /// gateway writes too it may be that one's, so it is always refused.
-    pub async fn look(&self, c: &Claim, clear: bool) -> NestResult<Found> {
+    pub async fn look(&self, c: &Arc<Claim>, clear: bool) -> NestResult<Found> {
         if self.lists(c.store, c.key)? {
             return Ok(Found::Listed);
         }
@@ -215,8 +215,10 @@ impl DataNode {
         }
         let path = c.dest.path(c.key);
         if c.sole && clear {
-            let (dest, key) = (c.dest.clone(), c.key);
-            tokio::task::spawn_blocking(move || dest.delete(key))
+            // The thread holds the claim until it is done: whoever asked
+            // may be gone by then, and the key somebody else's.
+            let c = c.clone();
+            tokio::task::spawn_blocking(move || c.dest.delete(c.key))
                 .await
                 .expect("blocking task")
                 .map_err(|e| NestError::Io(format!("{}: {e}", path.display())))?;

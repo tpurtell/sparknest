@@ -71,6 +71,9 @@ pub struct ObjectStore {
     /// Tests: run between a copy's rename into place and its sync.
     #[cfg(debug_assertions)]
     pub after_rename: Hook,
+    /// Tests: run before an object is deleted.
+    #[cfg(debug_assertions)]
+    pub before_delete: Hook,
 }
 
 /// Something a test runs at one point in here; not in a release build.
@@ -132,6 +135,8 @@ impl ObjectStore {
             window: DEFAULT_WINDOW,
             #[cfg(debug_assertions)]
             after_rename: Hook::default(),
+            #[cfg(debug_assertions)]
+            before_delete: Hook::default(),
         })
     }
 
@@ -163,6 +168,8 @@ impl ObjectStore {
             window: DEFAULT_WINDOW,
             #[cfg(debug_assertions)]
             after_rename: Hook::default(),
+            #[cfg(debug_assertions)]
+            before_delete: Hook::default(),
         })
     }
 
@@ -263,6 +270,13 @@ impl ObjectStore {
     }
 
     pub fn delete(&self, k: ObjectKey) -> io::Result<bool> {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_delete.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         match fs::remove_file(self.path(k)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
