@@ -582,3 +582,28 @@ async fn planning_that_hangs_ends_the_load() {
     let (_, out) = load().await.unwrap().unwrap();
     assert!(out[0] == a);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_failed_posted_write_ends_the_load_by_source_name() {
+    let (c, h) = ready().await;
+    let a = pattern(32 << 10, 17);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let source = &c.node(h.source).push;
+    let before = source.stats().rpc_slots;
+    source.fail_next_push_completion();
+    let files = [("a.bin", a.len())];
+    let e = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(e.contains(&format!("source n{}", h.source)), "{e}");
+    assert!(e.contains("RDMA"), "{e}");
+    assert_eq!(source.stats().rpc_slots, before);
+}

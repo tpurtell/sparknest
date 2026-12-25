@@ -23,6 +23,7 @@
 use crate::vfs::{PushRead, Vfs};
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use nest_fabric::push::PushWriteError;
 use nest_push::client::Conn;
 use nest_push::plan::{Entry, FileEntries, Pattern, Plan, RunWalk};
 use nest_push::proto::{Event, Forecast, Missing, RankSpec, Request, StreamForecast};
@@ -32,7 +33,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Bytes read from a file at once.
@@ -628,6 +629,7 @@ pub struct Push {
     /// a completion is lost to a lane failure (the slot then also goes by
     /// RPC).
     lose_acks: AtomicU64,
+    fail_completion: AtomicBool,
     /// Tests: hold each RDMA landing this many milliseconds before it is
     /// handed on, as when the completion thread falls behind.
     landing_delay_ms: AtomicU64,
@@ -802,6 +804,7 @@ impl Push {
             rdma_slots: AtomicU64::new(0),
             rpc_slots: AtomicU64::new(0),
             lose_acks: AtomicU64::new(0),
+            fail_completion: AtomicBool::new(false),
             landing_delay_ms: AtomicU64::new(0),
             slow_plans: Default::default(),
         });
@@ -836,6 +839,11 @@ impl Push {
     /// although they landed (each is then sent again by RPC).
     pub fn lose_rdma_acks(&self, n: u64) {
         self.lose_acks.store(n, Ordering::Relaxed);
+    }
+
+    /// Tests: inject a failed posted write on a host without a NIC.
+    pub fn fail_next_push_completion(&self) {
+        self.fail_completion.store(true, Ordering::Relaxed);
     }
 
     /// Tests: plan slowly, under another limit.
@@ -1075,7 +1083,7 @@ impl Push {
                     Ok(())
                 }
                 PushMsg::End { group, reason } => {
-                    // To the hub, a rank's end fails the group: every host
+                    // A rank or source can end the group: every host
                     // in it hears, so sources stop and other ranks are told.
                     if me.state.lock().hub.contains_key(&group) {
                         me.fail(group, reason, Vec::new()).await;
@@ -2596,6 +2604,7 @@ impl Push {
                 .map(Arc::new);
             let counters = Arc::new(Counters::new(ranks.len()));
             let mut s = Stream {
+                hub,
                 push: me.clone(),
                 group,
                 me: src,
@@ -2931,6 +2940,7 @@ impl Counters {
 }
 
 struct Stream {
+    hub: NodeId,
     push: Arc<Push>,
     group: u64,
     /// The store this stream reads, and this host.
@@ -3286,14 +3296,23 @@ impl Stream {
         let (push, group, me, to) = (self.push.clone(), self.group, self.me, self.ranks[ri].0);
         let c = self.counters.clone();
         c.bytes[ri].fetch_add(payload as u64, Ordering::Relaxed);
+        let hub = self.hub;
         self.sends.spawn(async move {
-            let bytes = match buf {
-                SlotBuf::Plain(v) => v,
+            let result = match buf {
+                SlotBuf::Plain(_)
+                    if push.fail_completion.load(Ordering::Relaxed)
+                        && push.fail_completion.swap(false, Ordering::Relaxed) =>
+                {
+                    Err(PushWriteError::Posted(NestError::Unavailable(
+                        "failed completion".into(),
+                    )))
+                }
+                SlotBuf::Plain(v) => Ok(v),
                 SlotBuf::Staged(slot) => {
                     match (&grant.target, push.vfs().ok().and_then(|v| v.fabric())) {
                         (Some(t), Some(f)) => {
-                            // Tests: a write that lands but is taken as
-                            // lost, and so is sent again by RPC.
+                            // Tests for receivers with old sources (ADR-100):
+                            // duplicate a write only after confirmed success.
                             let lost = push
                                 .lose_acks
                                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -3307,19 +3326,35 @@ impl Stream {
                                     c.rdma.fetch_add(1, Ordering::Relaxed);
                                     return Ok(());
                                 }
-                                Ok(()) => copy.expect("copied above"),
-                                // Never landed: the slot is still ours to fill.
-                                Err((e, bytes)) => {
-                                    tracing::debug!(error = %e, "push write over RDMA failed; using RPC");
-                                    if bytes.is_empty() {
-                                        return Err(format!("sending a slot: {e}"));
-                                    }
-                                    bytes
-                                }
+                                Ok(()) => Ok(copy.expect("copied above")),
+                                Err(e) => Err(e),
                             }
                         }
-                        _ => slot.as_ref().to_vec(),
+                        _ => Ok(slot.as_ref().to_vec()),
                     }
+                }
+            };
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(PushWriteError::NotPosted(e, bytes)) => {
+                    tracing::debug!(error = %e, "RDMA push not posted, using RPC");
+                    bytes
+                }
+                Err(e @ PushWriteError::Posted(_)) => {
+                    // The stream can be waiting for credits this write will
+                    // never return. Tell the hub now, before joining sends.
+                    let reason =
+                        format!("source {} sending to rank {r}: {e}", push.name_of(me.host));
+                    let _ = push
+                        .send(
+                            hub,
+                            PushMsg::End {
+                                group,
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                    return Err(reason);
                 }
             };
             if to == me.host {

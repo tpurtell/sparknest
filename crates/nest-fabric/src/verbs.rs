@@ -470,6 +470,15 @@ pub struct QpInfo {
     pub mtu: u32,
 }
 
+// ibv_modify_qp returns an errno value directly.
+fn qp_error_result(status: i32) -> io::Result<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status))
+    }
+}
+
 impl Qp {
     pub fn new(
         ctx: &Arc<Context>,
@@ -530,9 +539,9 @@ impl Qp {
     }
 
     /// Force outstanding work to complete (with flush errors).
-    pub fn set_error(&self) {
+    pub fn set_error(&self) -> io::Result<()> {
         // SAFETY: raw is live.
-        unsafe { sys::nf_qp_error(self.raw) };
+        qp_error_result(unsafe { sys::nf_qp_error(self.raw) })
     }
 
     /// # Safety
@@ -645,4 +654,13 @@ impl Drop for Qp {
         // SAFETY: owners drain completions before dropping a QP.
         unsafe { sys::nf_qp_destroy(self.raw) }
     }
+}
+
+#[test]
+fn qp_error_reports_the_verbs_status() {
+    assert!(qp_error_result(0).is_ok());
+    assert_eq!(
+        qp_error_result(libc::EIO).unwrap_err().raw_os_error(),
+        Some(libc::EIO)
+    );
 }

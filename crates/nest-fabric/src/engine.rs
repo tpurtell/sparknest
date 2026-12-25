@@ -601,6 +601,12 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    fn request_flush(&self) {
+        if let Err(error) = self.qp.set_error() {
+            tracing::error!(peer = %self.peer, rail = %self.local.addr, %error, "failed to put RDMA queue pair into ERR");
+        }
+    }
+
     /// Marks the lane dead; returns whether it was alive.
     fn kill(&self) -> bool {
         let was_alive = !self.dead.swap(true, Ordering::SeqCst);
@@ -1036,7 +1042,7 @@ impl Fabric {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         for l in self.lanes.lock().values() {
-            l.qp.set_error();
+            l.request_flush();
         }
     }
 
@@ -1266,7 +1272,7 @@ impl Fabric {
     fn retire_lanes(&self, lanes: &[Arc<Lane>]) {
         for l in lanes {
             l.kill();
-            l.qp.set_error();
+            l.request_flush();
         }
     }
 
@@ -1827,8 +1833,8 @@ impl Fabric {
         }
     }
 
-    /// Take a lane out of service: the QP enters the error state (so the
-    /// NIC stops touching its buffers) and requests sent on it fail.
+    /// Take a lane out of service: request a flush and fail waiters.
+    /// Returning here does not guarantee that the NIC has stopped.
     pub(crate) fn fail_lane(&self, lane: &Lane) {
         if lane.kill() {
             // A link that died is retried after the backoff, like one that
@@ -1843,7 +1849,7 @@ impl Fabric {
             };
             tracing::warn!(peer = %lane.peer, rail = %lane.local.addr, retry_in = ?wait, "RDMA lane failed");
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
-            lane.qp.set_error();
+            lane.request_flush();
             let failed: Vec<Waiter> = {
                 let mut p = self.pending.lock();
                 let keys: Vec<_> = p
@@ -1900,7 +1906,7 @@ impl Fabric {
                 drop(self.pulls.lock().remove(&wc.wr_id));
             }
             if kind == crate::push::WR_PUSH {
-                self.push_written(wc.wr_id, false);
+                self.push.complete(wc.wr_id, false);
             }
             return;
         }
@@ -1975,7 +1981,7 @@ impl Fabric {
                 }
             }
             (crate::push::WR_PUSH, _) => {
-                if let Some(n) = self.push_written(wc.wr_id, true) {
+                if let Some(n) = self.push.complete(wc.wr_id, true) {
                     dev.counters.sent(n as u64, mtu);
                 }
             }

@@ -147,10 +147,16 @@ impl Drop for PushSlot {
     }
 }
 
-/// A push write in flight: its staging slot (held until the NIC is done
-/// with it), its length, and the writer waiting for the completion (sent
-/// the slot back if the write failed).
-type InFlight = (PushSlot, u32, oneshot::Sender<Result<(), PushSlot>>);
+/// Only a write rejected before posting can be retried by RPC (ADR-102).
+#[derive(Debug, thiserror::Error)]
+pub enum PushWriteError {
+    #[error("RDMA push write was not posted: {0}")]
+    NotPosted(NestError, Vec<u8>),
+    #[error("posted RDMA push write: {0}")]
+    Posted(NestError),
+}
+
+type InFlight = (PushSlot, oneshot::Sender<bool>);
 
 /// Push writes in flight, and where landed writes are reported.
 #[derive(Default)]
@@ -158,6 +164,56 @@ pub(crate) struct PushState {
     in_flight: Mutex<HashMap<u64, InFlight>>,
     sink: Mutex<Option<Weak<dyn PushSink>>>,
     next: std::sync::atomic::AtomicU32,
+}
+
+impl PushState {
+    fn track(&self, id: u64, slot: PushSlot) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.in_flight.lock().insert(id, (slot, tx));
+        rx
+    }
+
+    /// Only a completion or a rejected post releases the staging slot.
+    pub(crate) fn complete(&self, id: u64, ok: bool) -> Option<u32> {
+        let (slot, tx) = self.in_flight.lock().remove(&id)?;
+        let n = slot.len as u32;
+        drop(slot);
+        let _ = tx.send(ok);
+        ok.then_some(n)
+    }
+
+    async fn finish_write(
+        &self,
+        id: u64,
+        posted: std::io::Result<()>,
+        rx: oneshot::Receiver<bool>,
+        timeout: Duration,
+        fail_lane: impl FnOnce(),
+    ) -> Result<(), PushWriteError> {
+        if let Err(e) = posted {
+            let entry = self.in_flight.lock().remove(&id);
+            fail_lane();
+            let e = NestError::Unavailable(e.to_string());
+            return Err(match entry {
+                Some((slot, _)) => PushWriteError::NotPosted(e, slot.as_ref().to_vec()),
+                None => PushWriteError::Posted(e),
+            });
+        }
+        let reason = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Ok(false)) => "failed completion",
+            Ok(Err(_)) => "completion channel closed",
+            Err(_) => {
+                // Another caller may have marked the lane dead before
+                // forcing ERR. Keep staging in flight for a late CQE.
+                fail_lane();
+                "timed out"
+            }
+        };
+        Err(PushWriteError::Posted(NestError::Unavailable(
+            reason.into(),
+        )))
+    }
 }
 
 impl Fabric {
@@ -215,15 +271,16 @@ impl Fabric {
 
     /// Write `slot` (its packed bytes) into `target` on `peer`, through a
     /// lane of the link to it. Returns once the NIC has finished (the bytes
-    /// are in the peer's ring and its host was told). A write that failed
-    /// hands its bytes back, to send another way.
+    /// are in the peer's ring and its host was told). Only a write that was never
+    /// posted hands its bytes back, to send another way.
     pub async fn push_write(
         &self,
         peer: NodeId,
         slot: PushSlot,
         target: &PushTarget,
-    ) -> Result<(), (NestError, Vec<u8>)> {
-        let fail = |e: NestError, slot: &PushSlot| (e, slot.as_ref().to_vec());
+    ) -> Result<(), PushWriteError> {
+        let fail =
+            |e: NestError, slot: &PushSlot| PushWriteError::NotPosted(e, slot.as_ref().to_vec());
         let link = match self.link(peer).await {
             Ok(l) => l,
             Err(e) => return Err(fail(e, &slot)),
@@ -264,14 +321,10 @@ impl Fabric {
         }
         let n = self.push.next.fetch_add(1, Ordering::Relaxed);
         let id = wr(WR_PUSH, lane.id, n);
-        let (tx, rx) = oneshot::channel();
         let (ptr, len) = (slot.s.map.addr() as *mut u8, slot.len);
         // SAFETY: the offset is within the mapping (a slot of it).
         let ptr = unsafe { ptr.add(slot.offset()) };
-        self.push
-            .in_flight
-            .lock()
-            .insert(id, (slot, len as u32, tx));
+        let rx = self.push.track(id, slot);
         // SAFETY: the staging slot stays in `in_flight` until this write's
         // completion (success or flush); the remote range is a ring slot
         // the rank host registered and granted to us for this write.
@@ -286,49 +339,14 @@ impl Fabric {
                 IMM_PUSH | target.token,
             )
         };
-        if let Err(e) = posted {
-            let slot = self.push.in_flight.lock().remove(&id).map(|x| x.0);
-            self.fail_lane(&lane);
-            let e = NestError::Unavailable(e.to_string());
-            return Err(match slot {
-                Some(s) => fail(e, &s),
-                None => (e, Vec::new()),
-            });
-        }
-        match tokio::time::timeout(PUSH_TIMEOUT, rx).await {
-            Ok(Ok(Ok(()))) => {
-                self.stats.push_writes.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .push_bytes
-                    .fetch_add(len as u64, Ordering::Relaxed);
-                Ok(())
-            }
-            Ok(Ok(Err(slot))) => Err(fail(
-                NestError::Unavailable("push write failed".into()),
-                &slot,
-            )),
-            Ok(Err(_)) => Err((
-                NestError::Unavailable("push write failed".into()),
-                Vec::new(),
-            )),
-            Err(_) => {
-                // The NIC may still read the slot: never reuse it.
-                let mut back = Vec::new();
-                if let Some((slot, _, _)) = self.push.in_flight.lock().remove(&id) {
-                    back = slot.as_ref().to_vec();
-                    std::mem::forget(slot);
-                }
-                self.fail_lane(&lane);
-                Err((NestError::Unavailable("push write timed out".into()), back))
-            }
-        }
-    }
-
-    /// A push write's completion (on the completion thread): its bytes.
-    pub(crate) fn push_written(&self, wr_id: u64, ok: bool) -> Option<u32> {
-        let (slot, n, tx) = self.push.in_flight.lock().remove(&wr_id)?;
-        let _ = tx.send(if ok { Ok(()) } else { Err(slot) });
-        ok.then_some(n)
+        self.push
+            .finish_write(id, posted, rx, PUSH_TIMEOUT, || self.fail_lane(&lane))
+            .await?;
+        self.stats.push_writes.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .push_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// A push write landed in one of our registered rings.
@@ -337,5 +355,72 @@ impl Fabric {
         if let Some(s) = sink {
             s.landed(token, len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staged() -> PushPool {
+        PushPool(Arc::new(Staging {
+            regions: vec![],
+            map: Arc::new(SharedMap::anonymous(4).unwrap()),
+            slot_bytes: 4,
+            free: Mutex::new(vec![0]),
+            returned: tokio::sync::Notify::new(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn timeout_during_lane_shutdown_keeps_the_slot_until_flush() {
+        let state = PushState::default();
+        let pool = staged();
+        let rx = state.track(7, pool.acquire(4).await);
+        // A second failure sees kill() return false before the first
+        // caller has moved the QP to ERR. No flush has arrived.
+        let dead = std::sync::atomic::AtomicBool::new(true);
+        let result = state
+            .finish_write(7, Ok(()), rx, Duration::ZERO, || {
+                assert!(dead.swap(true, Ordering::SeqCst));
+            })
+            .await;
+        assert!(matches!(result, Err(PushWriteError::Posted(_))));
+        assert!(pool.0.free.lock().is_empty());
+        state.complete(7, false);
+        assert_eq!(*pool.0.free.lock(), [0]);
+    }
+
+    #[tokio::test]
+    async fn rejected_post_returns_the_original_bytes_for_rpc() {
+        let state = PushState::default();
+        let pool = staged();
+        let mut slot = pool.acquire(4).await;
+        slot.as_mut().copy_from_slice(b"data");
+        let rx = state.track(7, slot);
+        let result = state
+            .finish_write(
+                7,
+                Err(std::io::Error::other("post rejected")),
+                rx,
+                Duration::ZERO,
+                || {},
+            )
+            .await;
+        assert!(matches!(result, Err(PushWriteError::NotPosted(_, bytes)) if bytes == b"data"));
+        assert!(state.in_flight.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_completion_releases_staging_but_does_not_retry() {
+        let state = PushState::default();
+        let pool = staged();
+        let rx = state.track(7, pool.acquire(4).await);
+        state.complete(7, false);
+        let result = state
+            .finish_write(7, Ok(()), rx, PUSH_TIMEOUT, || unreachable!())
+            .await;
+        assert!(matches!(result, Err(PushWriteError::Posted(_))));
+        assert_eq!(*pool.0.free.lock(), [0]);
     }
 }

@@ -1089,10 +1089,7 @@ async fn push_writes_land_in_a_registered_shared_ring() {
                 *b = (k as u32 ^ i ^ round) as u8;
             }
             let target = ring.target(i as u64 * slot_bytes as u64, round << 8 | i);
-            f2.push_write(NodeId(1), slot, &target)
-                .await
-                .map_err(|(e, _)| e)
-                .unwrap();
+            f2.push_write(NodeId(1), slot, &target).await.unwrap();
         }
     }
     let dt = t.elapsed();

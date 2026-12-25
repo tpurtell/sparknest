@@ -3757,3 +3757,29 @@ takes 4 s to answer (used before a farther copy), 12 s (the only one: used)
 or cannot finish a handshake while loaded, a late Start with a holder that
 answers the second time only, the same holder with files that also have a
 farther copy, planning that hangs, and a source lost during the load.
+
+## ADR-102 — Retry a push by RPC only before posting (2026-12-25, amends ADR-063 and ADR-100)
+
+**Context.** A source could time out a write, retire its lane and resend
+the slot by RPC. Another caller could already have marked the lane dead
+and still be about to request the flush. The verbs call itself could fail.
+A late write could then overwrite a new grant before the receiver even saw
+the old token (ADR-100).
+
+**Decision.** Only a write known never to have posted returns bytes for
+RPC. A timeout, lost completion channel or error completion after posting
+ends the load. The source sends the hub an existing End message naming
+the source host and rank immediately, since the stream itself may be
+waiting for credit. The completion still releases staging if it arrives
+late. Without a completion the fabric retains the slot and its mapping.
+Every request to move a queue pair into ERR checks and logs a failure.
+
+**Tradeoff.** Even an error completion that could safely be retried costs
+a new load. This avoids relying on a lane-wide drain during failure. New
+and old hosts can mix, but each source needs this change for its writes.
+The duplicate landing test still exercises receivers serving old sources.
+
+**Tests.** Fabric unit tests cover a timeout during lane retirement, late
+flush, failed completion, rejected post and verbs status. The push_sources
+test injects a failed completion into an in-process load and checks the
+source name and RPC count.

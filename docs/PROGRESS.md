@@ -3,6 +3,12 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-25 — End a push when a posted RDMA write fails (ADR-102)
+
+A source now reports its name and ends the group if a posted slot write
+fails or times out (CuteAFD #1276). RPC fallback remains for writes that
+never posted. Every source host needs this change. No deployment yet.
+
 ## 2026-12-25 — Version 0.10.1: release notes
 
 Fixes for clusters with a host switched off, and for push loads that lose an
