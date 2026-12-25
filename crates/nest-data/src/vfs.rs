@@ -1558,10 +1558,15 @@ impl Vfs {
             }
             let owner = match self.choose_owner(&a, discard).await {
                 Ok(o) => o,
-                // Another host was granted ownership between our two
-                // metadata reads (its grant retires the copies we looked
-                // for): read the attributes again.
-                Err(NestError::Unavailable(_)) if self.attr_moved(&a)? => continue,
+                // The holder may already see another writer's grant
+                // while our local metadata still predates it.
+                Err(NestError::Stale) => {
+                    self.refresh().await;
+                    continue;
+                }
+                // A grant also retires the copies we tried to promote.
+                // Preserve the holder's error if the file did not change.
+                Err(_) if self.attr_moved(&a)? => continue,
                 Err(e) => return Err(e),
             };
             let r = self

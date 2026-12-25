@@ -646,3 +646,43 @@ async fn replicate_tracks_hosts_before_and_after_failed_start() {
     let stores = stores_of(&c, f);
     assert!(stores.contains(&StoreId(2)) && stores.contains(&StoreId(4)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_writers_follow_the_grant_on_a_remote_extra_disk() {
+    let c = ready(3).await;
+    let disk = c
+        .node(1)
+        .placer
+        .add_disk("n2", &disk_dir(&c, 2, "extra"), None)
+        .await
+        .unwrap();
+    set_new_files(&c, "n2 (D2)").await;
+    let f = write_file(&c, 2, "shared", 7, 4096).await;
+    c.converge().await;
+    assert_eq!(stores_of(&c, f), vec![disk]);
+    let a = &c.node(1).vfs;
+    let b = &c.node(3).vfs;
+    let (fa, _) = a.open(f, oflags::WRONLY).await.unwrap();
+    let (fb, _) = b.open(f, oflags::WRONLY).await.unwrap();
+
+    // Start n3 first but delay its PrepareOwner at n2 until n1 has
+    // taken ownership there. Keep both handles open across the race.
+    c.node(2).rpc.filter().slow(
+        NodeId(3),
+        nest_rpc::service::DATA,
+        Duration::from_millis(500),
+    );
+    let (second, first) = tokio::join!(biased; b.write(fb, 1, vec![8]), a.write(fa, 0, vec![9]));
+    c.heal();
+    first.unwrap();
+    second.unwrap();
+    a.release(fa, None).await;
+    b.release(fb, None).await;
+    c.eventually("stable on primary", Duration::from_secs(10), |c| {
+        stores_of(c, f) == vec![StoreId(2)]
+    })
+    .await;
+    let mut expected = vec![7; 4096];
+    expected[..2].copy_from_slice(&[9, 8]);
+    assert_eq!(read_all(a, f).await, expected);
+}
