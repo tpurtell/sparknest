@@ -4310,6 +4310,11 @@ errors, as at any restart, but at a time nobody chose.
 stopped cleanly would never start. Changing the incarnation in place: metadata,
 Raft state and every service on top would have to be replaced while in use.
 
+**Correction (2026-12-27).** For a host without a vote, ending and starting
+again is not enough: a re-found takes back only the hosts with a vote, so an
+off-grid host has to be added again with `nest cluster add` (#1422). 0.10.3
+does the same.
+
 **Follow-up.** ADR-116 checks the incarnation before a returning host
 can take a lease or send a request, including on off-grid hosts which never
 hold elections. This restart and join procedure is still needed to recover.

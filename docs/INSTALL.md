@@ -170,8 +170,10 @@ the blob.
 Stop every daemon, replace the binaries, start them again. Our metadata
 schema migrates on start. When a release changes the Raft format, the
 hosts notice on start, agree once a majority of members run the new build,
-and re-found the cluster from the most advanced metadata; nothing needs
-doing by hand, and after a clean stop nothing is lost. A host still on the
+and re-found the cluster from the most advanced metadata, and after a clean
+stop nothing is lost. The fabric hosts need nothing done by hand; off-grid
+hosts have to be added again (see "Off-grid hosts after a power cut on all
+hosts"). A host still on the
 old build (or down) never counts toward that majority, so upgrading a
 minority by accident just leaves those hosts waiting unmounted. Upgrade all
 hosts together.
@@ -189,6 +191,29 @@ surviving metadata when a majority is back.
 
 Nothing that might be the only copy of data is deleted: objects the
 metadata no longer knows go to `/.lost+found/<date-time>/<host>/<path>`.
+
+### Off-grid hosts after a power cut on all hosts
+
+When the fabric hosts have re-founded the cluster, off-grid hosts (those
+without a vote) stay outside. The new cluster takes back only the hosts with
+a vote. 0.10.3 does the same (#1422).
+
+- **How to see it:** `nest cluster ls` on a fabric host does not list the
+  off-grid host. Its own log repeats "recovery: still waiting to reach the
+  cluster".
+- **Restarting the host does not help.** Add it again: run this once for each
+  off-grid host, on a fabric host that is running again (raptor, say). ID is
+  the host's `node.id` in its `node.toml`:
+
+      nest cluster add ID IP:7400 --offgrid   # its LAN address
+      nest cluster add ID --offgrid           # behind NAT: it dials in
+
+- The host then joins by itself, usually within a minute; its daemon can keep
+  running meanwhile. Check it with `nest status`.
+- Its files are intact and stay on its disk. Until it is back, files that only
+  this host holds cannot be read.
+
+### Checking the objects
 
 - `nest fsck` checks this host while running (`-y` applies the standard,
   non-destructive fixes; `--deep` verifies Hugging Face blobs against the
