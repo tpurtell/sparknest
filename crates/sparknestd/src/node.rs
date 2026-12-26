@@ -171,7 +171,7 @@ impl Node {
             );
         }
         // Before Raft: how to start (normal, join afresh, or re-found).
-        let local = crate::recovery::Local::read(&cfg.node.state_dir, prior.dirty())?;
+        let local = crate::recovery::Local::read(&cfg.node.state_dir, prior.dirty(), id)?;
         let hello =
             crate::recovery::Hello::register(&rpc, local.phase(), local.incarnation.clone());
         let outcome =

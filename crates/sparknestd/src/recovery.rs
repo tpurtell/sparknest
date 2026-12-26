@@ -266,8 +266,9 @@ pub struct Local {
 }
 
 impl Local {
-    pub fn read(dir: &Path, dirty: bool) -> anyhow::Result<Local> {
-        let disk = LogStore::probe(&dir.join("raft.sqlite")).context("inspecting raft.sqlite")?;
+    pub fn read(dir: &Path, dirty: bool, node: nest_types::NodeId) -> anyhow::Result<Local> {
+        let disk =
+            LogStore::probe(&dir.join("raft.sqlite"), node).context("inspecting raft.sqlite")?;
         let meta = dir.join("meta.sqlite");
         let applied = nest_raft::seed::applied_of(&meta);
         let incarnation = rusqlite::Connection::open_with_flags(

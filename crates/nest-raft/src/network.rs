@@ -364,6 +364,10 @@ impl RaftNetworkV2<TypeConfig> for Network {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig>> {
+        // Ends the stream; openraft then starts over from what is left.
+        let start = rpc.prev_log_id.map_or(0, |id| id.index.saturating_add(1));
+        crate::check_sequence(start, &rpc.entries)
+            .map_err(|e| net_err(&std::io::Error::other(e)))?;
         let kind = if rpc.entries.is_empty() {
             Kind::Heartbeat
         } else {

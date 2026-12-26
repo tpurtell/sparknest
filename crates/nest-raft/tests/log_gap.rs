@@ -11,7 +11,7 @@ use openraft::{
     BasicNode, EntryPayload,
     network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2},
     raft::AppendEntriesRequest,
-    storage::{RaftLogReader, RaftStateMachine},
+    storage::{RaftLogStorage, RaftStateMachine},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -84,6 +84,19 @@ async fn follower_rejects_gap_and_accepts_retry() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Raft log gap"), "{err}");
+        // Bypass the sender guard as an older leader would. Postcard
+        // Envelope { incarnation: None, req: RaftReq::Append(..) }.
+        let wire = nest_rpc::encode(&(None::<String>, 0u8, request(Some(2), indices))).unwrap();
+        let remote = sender
+            .call(
+                NodeId(1),
+                nest_rpc::service::RAFT,
+                wire.into(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(remote.to_string().contains("Raft log gap"), "{remote}");
         assert_eq!(node.applied_index(), 2);
     }
     client
@@ -103,34 +116,46 @@ async fn follower_rejects_gap_and_accepts_retry() {
 }
 
 #[tokio::test]
-async fn stale_replication_read_never_sends_a_suffix() {
+async fn startup_distinguishes_purge_from_missing_entries() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft.sqlite");
-    let mut log = LogStore::open(&path).unwrap();
-    let db = rusqlite::Connection::open(path).unwrap();
-    for i in [5, 6, 8] {
+    let node = NodeId(9);
+    let mut log = LogStore::open(&path, node).unwrap();
+    log.purge(id(4)).await.unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for i in [5, 6, 7] {
         db.execute(
             "INSERT INTO log(idx,entry) VALUES (?1,?2)",
             rusqlite::params![i as i64, postcard::to_stdvec(&entry(i)).unwrap()],
         )
         .unwrap();
     }
-    assert!(log.limited_get_log_entries(3, 7).await.unwrap().is_empty());
-    assert_eq!(log.limited_get_log_entries(5, 7).await.unwrap().len(), 2);
-    assert!(log.limited_get_log_entries(5, 9).await.is_err());
+    LogStore::probe(&path, node).unwrap();
+    for i in [6, 5] {
+        db.execute("DELETE FROM log WHERE idx=?1", [i]).unwrap();
+        let err = LogStore::probe(&path, node).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("node 9: Raft log gap: expected {i}, got 7")),
+            "{err}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn replay_stops_before_a_gap() {
     let dir = tempfile::tempdir().unwrap();
-    let mut sm = StateMachine::open(dir.path(), Arc::new(|_: &SmEvent| {})).unwrap();
+    let mut sm = StateMachine::open(dir.path(), NodeId(7), Arc::new(|_: &SmEvent| {})).unwrap();
     let batch = |indices: Vec<u64>| {
         futures::stream::iter(indices.into_iter().map(|i| Ok((entry(i), None))))
     };
     sm.apply(batch(vec![0, 1, 2])).await.unwrap();
     for bad in [vec![5, 6], vec![3, 6]] {
         let err = sm.apply(batch(bad)).await.unwrap_err();
-        assert!(err.to_string().contains("Raft log gap"), "{err}");
+        assert!(
+            err.to_string().contains("node 7: Raft log gap: expected")
+                && err.to_string().contains("rejoin"),
+            "{err}"
+        );
         assert_eq!(sm.applied_state().await.unwrap().0, Some(id(2)));
     }
 }

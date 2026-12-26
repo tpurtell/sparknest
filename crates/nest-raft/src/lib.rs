@@ -60,6 +60,20 @@ pub type LogId = openraft::alias::LogIdOf<TypeConfig>;
 pub type Vote = openraft::alias::VoteOf<TypeConfig>;
 pub type Entry = openraft::alias::EntryOf<TypeConfig>;
 
+fn local_gap(node: nest_types::NodeId, msg: String) -> rusqlite::Error {
+    let detail = format!(
+        "node {}: {msg}. Stop this node. With a verified healthy quorum, preserve objects, \
+         set aside raft.sqlite and meta.sqlite (including WAL and SHM) and snapshots/, \
+         then rejoin with fresh metadata. Do not bootstrap.",
+        node.0
+    );
+    tracing::error!("{detail}");
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        Some(detail),
+    )
+}
+
 /// Openraft only checks this with debug assertions. Never acknowledge or
 /// apply a suffix whose missing prefix would be treated as committed.
 fn check_sequence(start: u64, entries: &[Entry]) -> Result<(), String> {

@@ -56,7 +56,7 @@ pub enum Found {
 
 impl LogStore {
     /// Inspect `raft.sqlite` without changing it.
-    pub fn probe(path: &Path) -> rusqlite::Result<Found> {
+    pub fn probe(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Found> {
         if !path.exists() {
             return Ok(Found::Empty);
         }
@@ -78,7 +78,25 @@ impl LogStore {
             |r| r.get(0),
         )?;
         Ok(match (v2, v1) {
-            (Some(v), _) if v == RAFT_FORMAT => Found::Current,
+            (Some(v), _) if v == RAFT_FORMAT => {
+                // Before recovery can select this host as a seed, check even
+                // entries older than last_applied. Purged history is unavailable.
+                let mut expected =
+                    Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index + 1);
+                let mut stmt = c.prepare("SELECT idx FROM log ORDER BY idx")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let index = row.get::<_, i64>(0)? as u64;
+                    if index != expected {
+                        return Err(crate::local_gap(
+                            node,
+                            format!("Raft log gap: expected {expected}, got {index}"),
+                        ));
+                    }
+                    expected += 1;
+                }
+                Found::Current
+            }
             (Some(v), _) => Found::Other(v),
             (None, Some(v)) => Found::Other(v),
             (None, None) if !has_state => Found::Empty,
@@ -86,8 +104,8 @@ impl LogStore {
         })
     }
 
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        match Self::probe(path)? {
+    pub fn open(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Self> {
+        match Self::probe(path, node)? {
             Found::Empty | Found::Current => {}
             Found::Other(v) => {
                 return Err(rusqlite::Error::SqliteFailure(
@@ -207,17 +225,6 @@ impl RaftLogReader<TypeConfig> for LogStore {
             rows.map(|b| dec(&b?)).collect()
         })
         .await
-    }
-
-    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
-        let entries = self.try_get_log_entries(start..end).await?;
-        // A purge can overtake an old replication stream. Alpha.35 treats
-        // an empty read as a heartbeat without advancing prev_log_id.
-        if entries.first().is_some_and(|e| e.index() > start) {
-            return Ok(Vec::new());
-        }
-        crate::check_sequence(start, &entries).map_err(io::Error::other)?;
-        Ok(entries)
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {

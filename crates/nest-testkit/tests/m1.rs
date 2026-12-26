@@ -313,3 +313,88 @@ async fn wiped_node_rejoins_from_snapshot_and_reports_lost_replicas() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn gap_before_applied_refuses_start_and_metadata_only_rejoin_preserves_objects() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 1, "kept.bin", b"kept bytes").await;
+    replicate(&c, &a, 1, 3).await;
+    c.converge().await;
+    let path = c
+        .node(3)
+        .data
+        .store()
+        .path(ObjectKey::new(a.id, a.generation));
+    let dir = c.state_dir(3);
+    c.stop(3).await;
+    let db = rusqlite::Connection::open(dir.join("raft.sqlite")).unwrap();
+    assert_eq!(db.execute("DELETE FROM log WHERE idx=1", []).unwrap(), 1);
+    drop(db);
+    let err = c.try_restart(3).await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("node 3: Raft log gap: expected 1, got 2") && message.contains("rejoin"),
+        "{message}"
+    );
+    c.wait_leader().await;
+    let aside = nest_raft::seed::discard(&dir, "gap").unwrap();
+    assert!(aside.join("raft.sqlite").exists());
+    c.restart(3).await;
+    c.converge().await;
+    assert_eq!(c.lookup(3, FileId::ROOT, "kept.bin").unwrap(), a.id);
+    assert_eq!(std::fs::read(path).unwrap(), b"kept bytes");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn wiped_host_has_everything() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.snapshot_every = 50;
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.converge().await;
+    c.stop(3).await;
+    c.wipe(3);
+    let leader = c.wait_leader().await;
+    for i in 0..120 {
+        c.node(leader)
+            .meta
+            .propose(mkdir(&format!("d{i}")))
+            .await
+            .unwrap();
+    }
+    c.node(leader)
+        .meta
+        .raft()
+        .trigger()
+        .snapshot()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let last = c.node(leader).meta.applied_index();
+    c.node(leader)
+        .meta
+        .raft()
+        .trigger()
+        .purge_log(last)
+        .await
+        .unwrap();
+    c.restart(3).await;
+    // Entries go on while it catches up.
+    for i in 120..140 {
+        let l = c.wait_leader().await;
+        c.node(l)
+            .meta
+            .propose(mkdir(&format!("d{i}")))
+            .await
+            .unwrap();
+    }
+    let want = c.node(leader).meta.applied_index();
+    tokio::time::timeout(Duration::from_secs(20), c.node(3).meta.wait_applied(want))
+        .await
+        .unwrap()
+        .unwrap();
+    for i in 0..140 {
+        assert!(
+            c.lookup(3, FileId::ROOT, &format!("d{i}")).is_some(),
+            "missing d{i}"
+        );
+    }
+}
