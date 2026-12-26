@@ -200,6 +200,18 @@ impl ReadPeers {
         self.check(rpc, peer, lease, guard, false).await
     }
 
+    /// `confirm` for a waiting read, in a task of its own: whoever stops
+    /// waiting leaves the shared check to the others.
+    pub(crate) fn reconfirm(
+        &self,
+        rpc: &nest_rpc::Rpc,
+        peer: NodeId,
+        lease: Duration,
+    ) -> tokio::task::JoinHandle<bool> {
+        let (peers, rpc) = (self.peers.clone(), rpc.clone());
+        tokio::spawn(async move { ReadPeers { peers }.confirm(&rpc, peer, lease, true).await })
+    }
+
     /// A healthy replica may keep answering every read. Give a skipped
     /// peer a chance to rejoin, without waiting or spawning per request.
     pub(crate) fn recover(

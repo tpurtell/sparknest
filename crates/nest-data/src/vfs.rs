@@ -2806,7 +2806,7 @@ impl Vfs {
     /// Wait while one of `holders`, none of which answers, may only be
     /// restarting: until `restart_wait` after the last answer of any of
     /// them, and no later than `give_up`. True once it is worth reading
-    /// again: one answers, or the file has other copies.
+    /// again: one answers, or the file has a copy elsewhere.
     async fn wait_for_restart(
         &self,
         tid: u32,
@@ -2814,36 +2814,70 @@ impl Vfs {
         holders: &[NodeId],
         give_up: Instant,
     ) -> bool {
-        let copies = self.copies_of(fh);
-        loop {
+        let over = || {
             let last = holders.iter().filter_map(|h| self.rpc().last_answer(*h));
-            let until = last.max().map(|t| (t + self.cfg.restart_wait).min(give_up));
-            let left = until.map_or(Duration::ZERO, |t| {
+            last.max().map(|t| t + self.cfg.restart_wait)
+        };
+        let left = |until: Option<Instant>| {
+            until.map_or(Duration::ZERO, |t| {
                 t.saturating_duration_since(Instant::now())
+            })
+        };
+        // Waiting reads share one ping per host. It goes on for the others
+        // when one of them leaves, but not past the wait: a read that comes
+        // then must be able to ask again.
+        let ask = || async {
+            tokio::time::sleep(RESTART_CHECK).await;
+            let limit = self.d.lease().min(left(over()));
+            let pings = holders.iter().map(|h| {
+                let ping = self.read_peers.reconfirm(self.rpc(), *h, limit);
+                Box::pin(async move { ping.await.unwrap_or(false).then_some(()).ok_or(()) })
             });
+            futures::future::select_ok(pings).await.is_ok()
+        };
+        let mut answered = Box::pin(ask());
+        loop {
+            let left = left(over().map(|t| t.min(give_up)));
             if left.is_zero() || self.abandoned(tid) {
                 return false;
             }
-            tokio::time::sleep(RESTART_CHECK.min(left)).await;
-            if self.copies_of(fh) != copies {
-                return true;
-            }
-            // Waiting reads share one ping per host.
-            let limit = self.d.lease().min(left);
-            let answers = holders.iter().map(|h| {
-                let ping = self.read_peers.confirm(self.rpc(), *h, limit, true);
-                Box::pin(async move { ping.await.then_some(()).ok_or(()) })
-            });
-            if futures::future::select_ok(answers).await.is_ok() {
-                return true;
+            // A ping may hang for a lease: look at the rest meanwhile.
+            tokio::select! {
+                back = &mut answered => {
+                    if back && Instant::now() < give_up && !self.abandoned(tid) {
+                        return true;
+                    }
+                    answered = Box::pin(ask());
+                }
+                _ = tokio::time::sleep(RESTART_CHECK.min(left)) => {
+                    if self.servable_without(fh, holders) {
+                        return true;
+                    }
+                }
             }
         }
     }
 
-    /// Who can serve the file behind `fh`, as this host knows it now.
-    fn copies_of(&self, fh: u64) -> Option<(Option<NodeId>, Vec<nest_types::StoreId>)> {
-        let a = self.raw_attr(self.handle(fh).ok()?.file).ok()?;
-        Some((a.owner, self.live_stores(&a).ok()?))
+    /// Whether the file behind `fh` has a copy none of `holders` has, as far
+    /// as this host knows now.
+    fn servable_without(&self, fh: u64, holders: &[NodeId]) -> bool {
+        let Ok(h) = self.handle(fh) else { return false };
+        let Ok(a) = self.raw_attr(h.file) else {
+            return false;
+        };
+        self.read_source(&h, &a).is_some()
+            || self
+                .remote_sources(&a)
+                .is_ok_and(|s| s.iter().any(|n| !holders.contains(n)))
+    }
+
+    /// The hosts a read of this file can go to: its owner while it is being
+    /// written, else those with a copy.
+    fn remote_sources(&self, a: &FileAttr) -> NestResult<Vec<NodeId>> {
+        match (a.gen_state, a.owner) {
+            (GenState::Owned, Some(o)) => Ok(vec![o]),
+            _ => self.holders(a),
+        }
     }
 
     /// Whether nobody needs the answer to thread `tid`'s read any more: this
@@ -3064,10 +3098,7 @@ impl Vfs {
                     }
                 }
             }
-            let sources = match (a.gen_state, a.owner) {
-                (GenState::Owned, Some(o)) => vec![o],
-                _ => self.holders(&a)?,
-            };
+            let sources = self.remote_sources(&a)?;
             if sources.is_empty() {
                 // Either the file really has no live copy, or its state moved
                 // between our two metadata reads: refresh and look again.

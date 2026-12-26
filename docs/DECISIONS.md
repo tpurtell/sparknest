@@ -3663,7 +3663,7 @@ takes 1 to 11 s.
   before. A host that comes and goes costs a wait each time it answered; no
   read waits longer than 15 s for restarts.
 - Waiting reads share one ping per host, and go on as soon as it answers or
-  the file has other copies.
+  the file has another copy. None waits for a hanging ping past the end.
 - A waiting read keeps its io_uring entry. Many of them can hold up listings
   and other reads, but only until the same moment. A one-time wait is
   better than failed jobs; the stall this ADR ended had no such limit.

@@ -798,3 +798,114 @@ async fn a_waiting_read_ends_with_its_process_and_with_the_daemon() {
     );
     ended(waiting, Duration::from_secs(3)).await;
 }
+
+/// Three hosts with a long lease, so that a ping nobody answers hangs for
+/// seconds. The one that will fall silent is not the leader. Returns
+/// (cluster, reader, holder, healthy host).
+async fn slow_pings(wait: Duration) -> (TestCluster, u64, u64, u64) {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.restart_wait = wait;
+    tuning.lease = Duration::from_secs(2);
+    let c = ready_with(3, tuning).await;
+    let healthy = c.wait_leader().await;
+    let reader = healthy % 3 + 1;
+    let holder = reader % 3 + 1;
+    (c, reader, holder, healthy)
+}
+
+/// Whoever joins the wait late, and whatever ping hangs by then, waiting
+/// reads end when the wait does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn waiting_reads_end_on_time_while_a_ping_hangs() {
+    let wait = Duration::from_secs(8);
+    let (c, reader, holder, _) = slow_pings(wait).await;
+    let f = file(&c, holder, "shard", b"remote").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.node(reader).rpc.filter().mute(NodeId(holder));
+    let silent = Instant::now();
+    // From when the first read has found the holder down (5 s) until the
+    // wait is nearly over.
+    let joins = std::iter::once(0).chain((5200..7980).step_by(20));
+    let late = futures::future::join_all(joins.map(|ms| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        let r = v.read(fh, 0, 64).await;
+        assert!(matches!(r, Err(NestError::Unavailable(_))), "{r:?}");
+        // A read may ping once itself before it joins the others.
+        let own = Duration::from_millis(ms) + c.tuning.lease;
+        (ms, silent.elapsed().saturating_sub(wait.max(own)))
+    }))
+    .await;
+    let worst = late.iter().max_by_key(|(_, l)| *l).unwrap();
+    assert!(worst.1 < Duration::from_millis(500), "late: {late:?}");
+}
+
+/// A daemon that ends does not wait for the ping either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn waiting_reads_end_with_the_daemon_while_a_ping_hangs() {
+    let (c, reader, holder, _) = slow_pings(Duration::from_secs(60)).await;
+    let f = file(&c, holder, "shard", b"remote").await;
+    let v = c.node(reader).vfs.clone();
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.node(reader).rpc.filter().mute(NodeId(holder));
+    let read = tokio::spawn({
+        let v = v.clone();
+        async move { v.read(fh, 0, 64).await }
+    });
+    // Found down after 5 s; the next ping then hangs for 2 s.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!read.is_finished());
+    v.end_waits();
+    let r = tokio::time::timeout(Duration::from_millis(400), read)
+        .await
+        .expect("the read waited for the ping");
+    assert!(matches!(r.unwrap(), Err(NestError::Unavailable(_))));
+}
+
+/// A copy made during the last ping before the wait, or during the wait,
+/// ends it. The reader has lost the quorum too, so that this ping, sent once
+/// the quorum is back, takes a whole lease; one of the files gets its copy
+/// every 200 ms meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_new_copy_ends_the_wait() {
+    let (c, reader, holder, healthy) = slow_pings(Duration::from_secs(25)).await;
+    set_wait(&c, Some(20_000)).await;
+    let v = &c.node(reader).vfs;
+    let mut files = Vec::new();
+    for i in 0..24u64 {
+        let f = file(&c, holder, &format!("shard{i}"), b"remote").await;
+        let fh = v.open(f, 0).await.unwrap().0;
+        assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+        files.push((Duration::from_millis(5000 + 200 * i), f, fh));
+    }
+    let filter = c.node(reader).rpc.filter();
+    filter.mute(NodeId(holder));
+    filter.mute(NodeId(healthy));
+    let start = Instant::now();
+    let copier = &c.node(healthy).vfs;
+    let reads = futures::future::join_all(files.iter().map(|&(at, f, fh)| async move {
+        let copy = async {
+            tokio::time::sleep(at).await;
+            copier
+                .replicate_into(f, NodeId(healthy).live_store())
+                .await
+                .unwrap();
+        };
+        let read = async { (v.read(fh, 0, 64).await, start.elapsed()) };
+        let ((r, end), ()) = tokio::join!(read, copy);
+        (at, r.map(|b| b == b"remote"), end)
+    }));
+    let quorum = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        filter.unmute(NodeId(healthy));
+    };
+    let (took, ()) = tokio::join!(reads, quorum);
+    for (at, r, end) in &took {
+        assert!(
+            matches!(r, Ok(true)) && *end < *at + Duration::from_secs(5),
+            "copy at {at:?}: {took:?}"
+        );
+    }
+}
