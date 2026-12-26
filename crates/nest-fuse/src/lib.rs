@@ -210,6 +210,20 @@ impl<B> Default for InodeIo<B> {
 /// other (FOPEN_KEEP_CACHE) fails the open with EIO.
 const PASSTHROUGH_OPEN: FopenFlags = FopenFlags::empty();
 
+/// No FLUSH when a descriptor of this open is closed: only for sealed files
+/// opened for reading, the modes the VFS answers those with. The kernel
+/// waits for a FLUSH even in a process being killed, behind whatever else
+/// the CPU's queue holds, and there is nothing to flush. All it would do is
+/// drop the closing process's `fcntl` locks; RELEASE drops them once the
+/// last descriptor is gone. Those are read locks, and a sealed file has no
+/// writers to keep out.
+fn no_flush(mode: &OpenMode) -> FopenFlags {
+    match mode {
+        OpenMode::Direct => FopenFlags::empty(),
+        OpenMode::Cached | OpenMode::Passthrough(_) => FopenFlags::FOPEN_NOFLUSH,
+    }
+}
+
 /// How to answer one open of an inode.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
@@ -290,7 +304,9 @@ impl Inner {
                 FopenFlags::FOPEN_DIRECT_IO | FopenFlags::FOPEN_PARALLEL_DIRECT_WRITES
             }
             // Through the daemon (a sealed file keeps its pages).
-            OpenMode::Cached | OpenMode::Passthrough(_) => FopenFlags::FOPEN_KEEP_CACHE,
+            OpenMode::Cached | OpenMode::Passthrough(_) => {
+                FopenFlags::FOPEN_KEEP_CACHE | no_flush(mode)
+            }
         }
     }
 
@@ -298,16 +314,17 @@ impl Inner {
     /// the inode is already open in, or, for its first open, the best one:
     /// passthrough when the VFS offers the local file. The kernel accepts no
     /// flags beside FOPEN_PASSTHROUGH but direct I/O and no-flush, so a
-    /// passthrough answer carries none.
+    /// passthrough answer carries at most no-flush.
     fn answer_open(&self, ino: u64, fh: u64, mode: OpenMode, writable: bool, reply: ReplyOpen) {
         let mut io = self.io.lock();
         let st = io.entry(ino).or_default();
         let offered = matches!(mode, OpenMode::Passthrough(_));
+        let passthrough_open = PASSTHROUGH_OPEN | no_flush(&mode);
         match st.answer(offered, self.passthrough.load(Ordering::Relaxed), writable) {
             Answer::Share => {
                 st.opens += 1;
                 let id = st.backing.as_ref().expect("shared backing");
-                return reply.opened_passthrough(FileHandle(fh), PASSTHROUGH_OPEN, id);
+                return reply.opened_passthrough(FileHandle(fh), passthrough_open, id);
             }
             Answer::Busy => {
                 if st.opens == 0 {
@@ -326,7 +343,7 @@ impl Inner {
                     Ok(id) => {
                         st.opens = 1;
                         let id = st.backing.insert(id);
-                        return reply.opened_passthrough(FileHandle(fh), PASSTHROUGH_OPEN, id);
+                        return reply.opened_passthrough(FileHandle(fh), passthrough_open, id);
                     }
                     Err(e) => {
                         if !self.passthrough_warned.swap(true, Ordering::Relaxed) {
@@ -1384,8 +1401,19 @@ mod tests {
 
     #[test]
     fn passthrough_opens_carry_only_flags_the_kernel_accepts() {
-        let sent = PASSTHROUGH_OPEN | FopenFlags::FOPEN_PASSTHROUGH;
+        let sent = PASSTHROUGH_OPEN | FopenFlags::FOPEN_NOFLUSH | FopenFlags::FOPEN_PASSTHROUGH;
         assert!(KERNEL_PASSTHROUGH_MASK.contains(sent), "{sent:?}");
+    }
+
+    #[test]
+    fn only_sealed_files_opened_for_reading_close_without_a_flush() {
+        assert_eq!(no_flush(&OpenMode::Direct), FopenFlags::empty());
+        assert_eq!(no_flush(&OpenMode::Cached), FopenFlags::FOPEN_NOFLUSH);
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            no_flush(&OpenMode::Passthrough(f)),
+            FopenFlags::FOPEN_NOFLUSH
+        );
     }
 
     /// Every open of an inode follows the first until the last closes: one

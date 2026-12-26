@@ -767,3 +767,132 @@ async fn backing_attribute_names_the_local_object_file() {
     .await;
     c.node(1).unmount();
 }
+
+/// Closing a sealed file opened for reading asks the daemon nothing, so it
+/// never waits behind reads of a host that is gone (CuteAFD #1344: killed
+/// servers hung in the FLUSH of files on this very host). Files open for
+/// writing keep their FLUSH.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn closing_a_sealed_file_does_not_wait_behind_stuck_reads() {
+    use std::time::{Duration, Instant};
+    let mut tuning = nest_testkit::fast_tuning();
+    let wait = Duration::from_secs(4);
+    tuning.vfs.restart_wait = wait;
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("caught up", Duration::from_secs(5), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    for (on, name, mib) in [(1, "here", 1), (3, "there", 8)] {
+        let v = c.node(on).vfs.clone();
+        let (a, fh, _) = v
+            .create(FileId::ROOT, name.as_bytes(), 0o644, oflags::WRONLY)
+            .await
+            .unwrap();
+        for i in 0..mib {
+            v.write(fh, i << 20, vec![7; 1 << 20]).await.unwrap();
+        }
+        v.release(fh, None).await;
+        c.eventually("stable", Duration::from_secs(5), |c| {
+            c.attr(on, a.id)
+                .is_some_and(|a| a.gen_state == nest_types::GenState::Stable)
+        })
+        .await;
+        v.seal(a.id, true).await.unwrap();
+    }
+    c.converge().await;
+    let Some(mp) = c.mount(1) else { return };
+    let (here, there, new) = (mp.join("here"), mp.join("there"), mp.join("new"));
+    let (here, there, new) = blocking(move || {
+        let new = File::create(new).unwrap();
+        (File::open(here).unwrap(), File::open(there).unwrap(), new)
+    })
+    .await;
+    c.stop(3).await;
+    // On a thread of its own, which stays on one CPU: so do its requests.
+    let (sealed, written) = std::thread::spawn(move || {
+        // SAFETY: a zeroed cpu_set_t is valid, and only this thread moves.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(libc::sched_getcpu() as usize, &mut set);
+            assert_eq!(libc::sched_setaffinity(0, size_of_val(&set), &set), 0);
+        }
+        // More reads than the CPU's queue has entries.
+        for i in 0..6 {
+            // SAFETY: plain advice on an open descriptor.
+            let r = unsafe {
+                libc::posix_fadvise(
+                    there.as_raw_fd(),
+                    i << 20,
+                    128 << 10,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            assert_eq!(r, 0);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        drop(here);
+        let sealed = t.elapsed();
+        let t = Instant::now();
+        drop(new);
+        (sealed, t.elapsed())
+    })
+    .join()
+    .unwrap();
+    assert!(sealed < Duration::from_millis(500), "waited {sealed:?}");
+    if nest_fuse_uring() {
+        assert!(written > wait / 4, "the queue was not blocked: {written:?}");
+    }
+    c.node(1).unmount();
+}
+
+fn nest_fuse_uring() -> bool {
+    fs::read_to_string("/sys/module/fuse/parameters/enable_uring")
+        .is_ok_and(|s| matches!(s.trim(), "Y" | "1"))
+}
+
+/// Without a FLUSH, a `fcntl` lock on a sealed file goes with the last
+/// descriptor of its open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lock_on_a_sealed_file_ends_with_its_last_descriptor() {
+    let Some((c, mp)) = cluster_with_mount(1).await else {
+        return;
+    };
+    let p = mp.join("blob");
+    let p2 = p.clone();
+    blocking(move || fs::write(p2, b"sealed").unwrap()).await;
+    let id = c.lookup(1, FileId::ROOT, "blob").unwrap();
+    c.eventually("finalized", std::time::Duration::from_secs(3), |c| {
+        c.attr(1, id).unwrap().gen_state == nest_types::GenState::Stable
+    })
+    .await;
+    let v = c.node(1).vfs.clone();
+    v.seal(id, true).await.unwrap();
+    let (other, _) = v.open(id, 0).await.unwrap();
+    let locked = || {
+        v.getlk(other, 1, 0, i64::MAX as u64, true)
+            .unwrap()
+            .is_some()
+    };
+    let (f, dup) = blocking(move || {
+        let f = File::open(p).unwrap();
+        // SAFETY: a zeroed flock is valid; the descriptor is open.
+        unsafe {
+            let mut l: libc::flock = std::mem::zeroed();
+            l.l_type = libc::F_RDLCK as _;
+            assert_eq!(libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &l), 0);
+        }
+        let dup = f.try_clone().unwrap();
+        (f, dup)
+    })
+    .await;
+    assert!(locked());
+    blocking(move || drop(f)).await;
+    assert!(locked(), "a descriptor of the open is left");
+    blocking(move || drop(dup)).await;
+    c.eventually("unlocked", std::time::Duration::from_secs(3), |_| !locked())
+        .await;
+    v.release(other, None).await;
+    c.node(1).unmount();
+}
