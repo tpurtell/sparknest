@@ -4131,3 +4131,8 @@ lets posted reads finish. A mismatch or missing answer takes the normal
 ConnectV path, including with older peers that reject the new Check request.
 The RDMA messages and the lifetime of buffers already posted are unchanged.
 Reads before the session event still rely on ordinary failure detection.
+
+**Rolling upgrades.** A 0.10.3 peer rejects Check. If it opens a new
+session while its link is still healthy, ConnectV replaces that link and
+can flush push transfers already posted to it. Avoid push loads while
+the cluster is running mixed versions.
