@@ -4243,3 +4243,42 @@ when the end of the metadata is lost.
 **Not covered.** Two re-founds from the same metadata, the first one given up
 on the way, have the same count: the applied position decides, with the
 warning.
+
+## ADR-114 — A host left behind by a re-found ends to join (2026-12-26, amends ADR-027 and ADR-111)
+
+**Context.** A cleanly stopped host looks once, at its start, whether a
+cluster runs that was re-founded without it. If none ran at that moment, it
+started in the old cluster and stayed outside until it was restarted by hand.
+A wiped host did the same in a cluster that had been re-founded (#1406).
+
+**Decision.**
+1. **It goes on looking**, every 2 s, until it has caught up in its own
+   cluster. When the cluster that runs is of another re-found, the daemon ends
+   with an error, and systemd starts it again.
+2. **Only a leader that a majority of its voters confirms counts**, as in
+   ADR-111. No answer, a missing leader, or a long catch-up is no reason.
+3. **It writes down first that it is to join**, as a join does. The next start
+   then waits for that cluster (or a majority to recover with). The look at
+   the start waits 1 s per host, less than dialling a dead fabric link takes
+   before the LAN is tried: it could miss the cluster every time, and the
+   daemon would end again and again.
+4. **"Caught up" counts only while its own cluster is seen to run.** Until its
+   first election a host asks the leader its saved vote names. If that one
+   leads the new cluster, its read index does not say so, and is lower than
+   what the host has applied: it takes itself for caught up.
+
+**Open files.** Outside, a host can commit nothing, so it has acknowledged no
+new file and no change of an owner. It can write to files it already owned:
+the bytes are in its store, and the join keeps them. Programs with files open
+get errors, as at any restart. Once a host has caught up it never ends this
+way.
+
+**Alternatives.** Waiting at the start until a cluster runs: a cluster that was
+stopped cleanly would never start. Changing the incarnation in place: metadata,
+Raft state and every service on top would have to be replaced while in use.
+
+**Not covered.** A host that had caught up, was then cut off, and missed a
+re-found stays outside until it is restarted. After the wrong catch-up of point
+4 a host serves from its old metadata until its daemon ends, a few seconds, and
+its requests can reach the new cluster: requests to a leader do not name an
+incarnation.

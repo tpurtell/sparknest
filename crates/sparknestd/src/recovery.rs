@@ -503,12 +503,15 @@ fn under_way<'a>(infos: &'a BTreeMap<u64, Info>, me: u64, local: &Local) -> Opti
         })
 }
 
+fn others(cfg: &Config) -> Vec<u64> {
+    let ids = cfg.cluster.members.iter().map(|m| m.id);
+    ids.filter(|id| *id != cfg.node.id).map(|id| id.0).collect()
+}
+
 /// Returns once the others have gone on without this host: a running cluster
 /// is of another incarnation than `ours`, or `plan` is outdated.
 async fn superseded(cfg: &Config, rpc: &Rpc, ours: Option<&str>, plan: Option<&Plan>) {
-    let me = cfg.node.id;
-    let members = cfg.cluster.members.iter().map(|m| m.id);
-    let peers: Vec<u64> = members.filter(|id| *id != me).map(|id| id.0).collect();
+    let peers = others(cfg);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let infos = infos(rpc, &peers).await;
@@ -517,6 +520,33 @@ async fn superseded(cfg: &Config, rpc: &Rpc, ours: Option<&str>, plan: Option<&P
             return;
         }
     }
+}
+
+/// Returns once a cluster runs that was re-founded without this host, which
+/// found none when it started. Never returns once the host has caught up in
+/// its own cluster: files may be open then.
+///
+/// That it caught up counts only while its own cluster is seen to run. Until
+/// its first election a host asks the leader its saved vote names, and that
+/// one may lead the new cluster by now.
+pub async fn left_behind(cfg: Config, meta: Arc<MetaNode>, caught_up: impl Fn() -> bool) {
+    let (rpc, ours, peers) = (meta.rpc(), meta.incarnation(), others(&cfg));
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let infos = infos(rpc, &peers).await;
+        let own_runs = match live(rpc, &infos).await {
+            Some(i) if i.incarnation != ours => {
+                tracing::warn!(?ours, theirs = ?i.incarnation, "another re-found's cluster runs");
+                return;
+            }
+            Some(_) => true,
+            None => nest_raft::node::leads(rpc, cfg.node.id, Duration::from_secs(2)).await,
+        };
+        if own_runs && caught_up() {
+            break;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Run a step of the recovery that waits for others, unless the cluster has

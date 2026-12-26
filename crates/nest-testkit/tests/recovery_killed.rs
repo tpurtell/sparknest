@@ -100,8 +100,13 @@ fn host() {
                 }
             };
         println!("RUNNING");
-        term.recv().await;
-        node.shutdown().await;
+        let stop = async {
+            term.recv().await;
+        };
+        if let Err(e) = node.run(stop).await {
+            println!("ended: {e:#}");
+            std::process::exit(1);
+        }
         println!("stopped");
     });
     std::process::exit(0);
@@ -1343,6 +1348,70 @@ async fn returning(crashed: bool, step: &'static str, host_1_off: bool) {
     c.restart(3).await;
     let strays: &[u64] = if crashed { &[] } else { &[3] };
     check(&c, &["on1", "on2", "on3", "late"], strays).await;
+}
+
+/// Host 3 was off while the others re-founded the cluster, and starts while
+/// they are off: it finds no cluster and starts in the first one, or without
+/// any state (`wiped`). Once the others run, it ends by itself, once, and
+/// joins them when it is started again (#1406).
+async fn back_before_the_others(wiped: bool) {
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    for i in 1..=2 {
+        write_file(&c, i, &format!("on{i}")).await;
+    }
+    c.converge().await;
+    c.stop(3).await;
+    if wiped {
+        c.wipe(3);
+    }
+    for i in 1..=2 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2]).await;
+    serving(&c).await;
+    write_file(&c, 1, "late").await;
+    let new = c.node(1).meta.incarnation();
+    for i in 1..=2 {
+        c.stop(i).await;
+    }
+    let mut h = Host::start(&c, 3, None);
+    let _logs = Logs::of(
+        format!("back first, wiped {wiped}"),
+        std::slice::from_ref(&h),
+    );
+    h.says("RUNNING").await;
+    // Past its first election and its first look at its objects.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stray(&c, 3);
+    c.restart_many(&[1, 2]).await;
+    serving(&c).await;
+    let mut limit = Limit::new(IN_TIME);
+    let mut ended = 0;
+    loop {
+        if h.ended() {
+            ended += 1;
+            h.again();
+        }
+        let db = nest_meta::open_read(&c.state_dir(3).join("meta.sqlite"));
+        let on = db.ok().and_then(|d| nest_raft::seed::refound_of(&d).ok());
+        let joined = on.flatten() == new && h.runs();
+        limit.check("host 3 joins", joined, || on_disk(&h));
+        if joined {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ended, 1, "starts it took beyond the first");
+    h.stop().await;
+    c.restart(3).await;
+    check(&c, &["on1", "on2", "late"], &[3]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_back_before_the_others_joins_them() {
+    let cases = [false, true].map(|w| (format!("wiped: {w}"), back_before_the_others(w)));
+    run_cases(cases.into()).await;
 }
 
 /// A host that returns to a running cluster, killed at every step.
