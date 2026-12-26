@@ -3,6 +3,44 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Version 0.10.3: release notes
+
+Reads that wait for a host no longer stop everything else on the same CPU,
+and a host notices copies and log entries it has lost. The metadata and Raft
+formats are those of 0.10.0: hosts can be upgraded one at a time from 0.10.0
+or later, and can go back.
+
+### Reads and writes
+
+- Up to 16 reads waiting on one CPU leave room for listings and other reads
+  there (#1346, ADR-106): 18 FUSE entries per CPU instead of 2. The buffers
+  take up to 18 MiB per CPU, 1.1 GiB on a host with 64.
+- Closing a sealed file opened for reading asks the daemon nothing, so a
+  killed process does not hang on it (#1344, ADR-099).
+- Reads and writes wait up to one lease for a file whose owner is just
+  changing, instead of failing (#1340, #1341, ADR-056).
+
+### Copies
+
+- A small file no host can serve holds up no others: a job tries it again
+  after all the rest, and the leader leaves it out of its own passes for 10
+  minutes, then longer each time, up to 6 hours (#1356, ADR-103).
+- A host that starts without objects it is listed with reports them lost,
+  also after its disk was wiped, and creates no empty ones (#1342, ADR-105).
+- `nest fsck -y` keeps the bytes of a damaged last copy before it stops
+  listing it (#1350). It can now answer `outcome_unknown`: see the daemon log.
+
+### Metadata log
+
+- A host refuses log entries that do not follow on from its own, and does
+  not start on a log with a gap (#1348). The message says what to do. Before
+  the upgrade, check that the log has none.
+
+Known limits:
+
+- More than 18 reads waiting on one CPU still hold up the rest there, for up
+  to 15 s when a host has just gone off.
+
 ## 2026-12-26 — Version 0.10.2: release notes
 
 The Hugging Face hub's small files are on every fabric host, and copies,
