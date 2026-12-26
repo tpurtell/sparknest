@@ -686,3 +686,27 @@ async fn concurrent_writers_follow_the_grant_on_a_remote_extra_disk() {
     expected[..2].copy_from_slice(&[9, 8]);
     assert_eq!(read_all(a, f).await, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn disk_init_waits_for_registration_on_the_host() {
+    let c = ready(3).await;
+    let leader = c.wait_leader().await;
+    let host = leader % 3 + 1;
+    let path = disk_dir(&c, host, "lagged");
+    // The leader and the other voter can commit before this host gets
+    // RegisterStore. Let the admin request overtake Raft replication.
+    c.node(host).rpc.filter().slow(
+        NodeId(leader),
+        nest_rpc::service::RAFT,
+        Duration::from_millis(80),
+    );
+    let id = c
+        .node(leader)
+        .placer
+        .add_disk(&format!("n{host}"), &path, None)
+        .await
+        .unwrap();
+    c.heal();
+    assert_eq!(id, NodeId(host).disk_store(1));
+    assert!(c.node(host).data.disk(id).is_some());
+}
