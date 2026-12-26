@@ -1,7 +1,7 @@
 use crate::config::Config;
 use anyhow::Context;
 use nest_data::{DataNode, Vfs, VfsConfig};
-use nest_raft::{MetaNode, MetaNodeConfig};
+use nest_raft::{MetaNode, MetaNodeConfig, step};
 use nest_rpc::{Rpc, RpcConfig};
 use nest_store::ObjectStore;
 use openraft::BasicNode;
@@ -119,10 +119,14 @@ impl Node {
         let lanes_secret = secret.clone();
         std::fs::create_dir_all(&cfg.node.state_dir)
             .with_context(|| format!("creating {}", cfg.node.state_dir.display()))?;
+        // Metadata of a newer release is refused before anything else: a
+        // recovery would move it aside first (ADR-111).
+        let meta_path = cfg.node.state_dir.join("meta.sqlite");
+        nest_meta::schema::check(&meta_path).map_err(anyhow::Error::msg)?;
         // The objects' folder must be this host's (ADR-094), checked before
         // the host binds a port or tells the cluster it is starting.
-        let first_start =
-            nest_raft::seed::applied_of(&cfg.node.state_dir.join("meta.sqlite")).is_none();
+        let first_start = nest_raft::seed::applied_of(&meta_path)?.is_none()
+            && !crate::runstate::metadata_set_aside(&cfg.node.state_dir)?;
         crate::datadir::check(&cfg, first_start)?;
         let rpc = Rpc::bind_with(
             RpcConfig {
@@ -164,36 +168,63 @@ impl Node {
             .unwrap_or_else(crate::runstate::boot_id);
         let (mut runstate, prior) = crate::runstate::RunState::begin(&cfg.node.state_dir, &boot)
             .context("recording the run state")?;
-        if prior.dirty() {
+        if prior == crate::runstate::Prior::Unchecked {
+            tracing::warn!("the recovery of this host was interrupted: carrying on with it");
+        } else if prior.dirty() {
             tracing::warn!(
                 "this host went down while sparknestd was running: unsynced writes may be lost; \
                  it will catch up with the cluster and check its objects before serving"
             );
         }
+        step::at("marked");
+        // An install that was interrupted comes first: nothing here is
+        // judged while the metadata is half gone.
+        if let Some(plan) = runstate.plan().cloned()
+            && crate::recovery::finish_install(&cfg.node.state_dir, &plan)?
+        {
+            runstate.installed(plan.seed == id.0)?;
+        }
         // Before Raft: how to start (normal, join afresh, or re-found).
-        let local = crate::recovery::Local::read(&cfg.node.state_dir, prior.dirty(), id)
+        let local = crate::recovery::Local::read(&cfg.node.state_dir, &runstate, prior.dirty(), id)
             .inspect_err(|_| rpc.shutdown())?;
-        let hello =
-            crate::recovery::Hello::register(&rpc, local.phase(), local.incarnation.clone());
-        let outcome =
-            crate::recovery::decide(&cfg, &rpc, &hello, &local, tuning.recovery_grace).await?;
-        let mut trust_local = !prior.dirty();
-        let mut quarantine = false;
+        let plan = runstate.plan().cloned();
+        let mine = plan.as_ref().filter(|p| p.seed == id.0);
+        let hello = crate::recovery::Hello::register(
+            &rpc,
+            local.phase(),
+            local.incarnation.clone(),
+            local.refounds,
+            mine,
+        );
+        let outcome = crate::recovery::decide(
+            &cfg,
+            &rpc,
+            &hello,
+            &local,
+            plan.as_ref(),
+            tuning.recovery_grace,
+        )
+        .await?;
+        step::at("decided");
+        // From here until the recovery is done, the marker says how far it
+        // is, written before each change it stands for (ADR-111).
         match &outcome {
             crate::recovery::Outcome::Normal => {}
             crate::recovery::Outcome::Join(_) => {
+                runstate.set_aside(None)?;
                 let aside = nest_raft::seed::discard(&cfg.node.state_dir, "join")?;
                 tracing::warn!(aside = %aside.display(), "joining the running cluster afresh");
-                trust_local = false;
-                quarantine = true;
+                runstate.raft_sound()?;
             }
             crate::recovery::Outcome::Refound(plan) => {
+                runstate.set_aside(Some(plan.clone()))?;
+                step::at("written down");
                 crate::recovery::execute(&cfg, &rpc, &hello, plan).await?;
-                runstate.set_refound(Some(plan.id.clone()))?;
-                trust_local = false;
-                quarantine = true;
+                runstate.installed(plan.seed == id.0)?;
             }
         }
+        let trust_local = prior.checked() && outcome == crate::recovery::Outcome::Normal;
+        step::at("installed");
         // Transfers into the live store write directly, 4 × 4 MiB in flight:
         // enough to saturate raptor's NVMe (6.7 GB/s measured; 3.5 at 1),
         // and nothing floods the page cache loaders rely on.
@@ -244,7 +275,13 @@ impl Node {
         if let crate::recovery::Outcome::Join(inc) = &outcome {
             mc.join_incarnation = inc.clone();
         }
+        let refound = match &outcome {
+            crate::recovery::Outcome::Refound(plan) => Some(plan),
+            _ => None,
+        };
+        mc.founding = refound.is_some_and(|p| p.seed == id.0);
         let meta = MetaNode::start(mc, rpc.clone(), handler).await?;
+        step::at("raft started");
         // A host whose control requests have fallen back to the LAN is not
         // handed leadership (ADR-057): its fabric link is degraded.
         {
@@ -267,7 +304,7 @@ impl Node {
                 )
             })
             .collect();
-        if let crate::recovery::Outcome::Refound(plan) = &outcome
+        if let Some(plan) = refound
             && plan.seed == id.0
         {
             // Found alone, snapshot and drop the log before anyone joins, so
@@ -278,15 +315,10 @@ impl Node {
                 .filter(|(v, _)| **v == id.0)
                 .map(|(v, n)| (*v, n.clone()))
                 .collect();
-            meta.bootstrap(me_only).await?;
-            for _ in 0..600 {
-                if meta.metrics().last_applied.is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            meta.compact_now().await?;
-            meta.expand_to(voters.clone()).await?;
+            let found = meta.found(me_only, &voters);
+            crate::recovery::unless_superseded(&cfg, &rpc, Some(&plan.id), refound, found).await?;
+            step::at("expanded");
+            runstate.plan_done()?;
             tracing::warn!(plan = %plan.id, "founded the new Raft group from this host's metadata");
         }
         hello.running(meta.clone(), meta.incarnation());
@@ -319,13 +351,18 @@ impl Node {
         let recovery = if !trust_local {
             // Unknown objects may be data the metadata forgot unless this
             // host is catching up with the very incarnation it reconciled.
-            let orphans = if quarantine || runstate.refound() != meta.incarnation().as_deref() {
+            let orphans = if runstate.was_set_aside()
+                || runstate.refound() != meta.incarnation().as_deref()
+            {
                 nest_data::fsck::Orphans::Quarantine
             } else {
                 nest_data::fsck::Orphans::Delete
             };
-            let r = Self::recover(&cfg, &data, &vfs, orphans).await?;
-            runstate.set_refound(meta.incarnation())?;
+            let r = Self::recover(&cfg, &data, &vfs, orphans, refound, &mut runstate).await?;
+            step::at("checked");
+            runstate.recovered(meta.incarnation())?;
+            // The copies of seeds: no plan is left that could use them.
+            let _ = std::fs::remove_dir_all(cfg.node.state_dir.join("refound"));
             Some(r)
         } else {
             None
@@ -713,16 +750,27 @@ impl Node {
         data: &Arc<DataNode>,
         vfs: &Arc<Vfs>,
         orphans: nest_data::fsck::Orphans,
+        plan: Option<&crate::recovery::Plan>,
+        runstate: &mut crate::runstate::RunState,
     ) -> anyhow::Result<nest_data::fsck::FsckReport> {
         crate::sdnotify::status("recovering: catching up with the cluster");
-        let mut waited = 0u64;
-        while !data.wait_caught_up(Duration::from_secs(10)).await {
-            waited += 10;
-            tracing::warn!(
-                seconds = waited,
-                "recovery: still waiting to reach the cluster"
-            );
-        }
+        let catch_up = async {
+            let mut waited = 0u64;
+            while !data.wait_caught_up(Duration::from_secs(10)).await {
+                waited += 10;
+                tracing::warn!(
+                    seconds = waited,
+                    "recovery: still waiting to reach the cluster"
+                );
+            }
+            Ok(())
+        };
+        let meta = data.meta();
+        let ours = meta.incarnation();
+        crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), plan, catch_up)
+            .await?;
+        runstate.raft_sound()?;
+        step::at("caught up");
         crate::sdnotify::status("recovering: checking this host's objects (fsck)");
         let report = vfs
             .fsck(&nest_data::fsck::FsckOptions {
@@ -736,6 +784,20 @@ impl Node {
                 stamp: nest_data::fsck::stamp_now(),
             })
             .await?;
+        // Still pending then: the next start finds them, also where a move
+        // that got no answer left them.
+        let unsaved = report.unsaved();
+        for (key, why) in &unsaved {
+            let object = data.store().path(*key);
+            tracing::error!(object = %object.display(), why, "recovery: could not save this object, which the cluster does not know; this host does not serve until it is dealt with. If it stays: repair what keeps it from being read, or move the file to a safe place outside the store. The recovery then goes on by itself");
+        }
+        if let Some((key, why)) = unsaved.first() {
+            anyhow::bail!(
+                "{} objects unknown to the cluster could not be saved to /.lost+found, the first is {}: {why}. The recovery goes on at the next start",
+                unsaved.len(),
+                data.store().path(*key).display()
+            );
+        }
         tracing::info!(
             objects = report.objects,
             findings = report.findings.len(),

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod leadership;
@@ -47,6 +47,9 @@ pub struct MetaNodeConfig {
     /// Joining a running cluster with empty state: its incarnation, until
     /// the snapshot it sends brings it along (ADR-026).
     pub join_incarnation: Option<String>,
+    /// This host founds a new group ([`MetaNode::found`]). Until the other
+    /// voters are in, it alone is a majority, so it answers no client.
+    pub founding: bool,
     /// Leadership handoffs: on shutdown and to the preferred leader.
     pub handoff: HandoffConfig,
 }
@@ -64,6 +67,7 @@ impl MetaNodeConfig {
             propose_deadline: Duration::from_secs(15),
             apply_wait: Duration::from_secs(120),
             join_incarnation: None,
+            founding: false,
             handoff: HandoffConfig::default(),
         }
     }
@@ -105,6 +109,7 @@ pub struct MetaNode {
     /// The re-found this node's metadata descends from (ADR-026).
     incarnation: Option<String>,
     seq: AtomicU64,
+    founding: Arc<AtomicBool>,
     lead: Arc<leadership::State>,
     /// Shared by membership changes (Raft orders them, and one may wait for
     /// a host for as long as it is off), exclusive for the activation.
@@ -119,6 +124,8 @@ struct MetaService {
     /// A leader that has not heard from a quorum for this long refuses new
     /// writes instead of appending entries that may commit much later.
     lease_ms: u64,
+    /// See [`MetaNodeConfig::founding`].
+    founding: Arc<AtomicBool>,
 }
 
 impl Handler for MetaService {
@@ -127,6 +134,7 @@ impl Handler for MetaService {
         let lease_ms = self.lease_ms;
         let log = self.log.clone();
         let sync_wait = self.sync_wait;
+        let founding = self.founding.load(Ordering::SeqCst);
         async move {
             let req: MetaReq = nest_rpc::decode(&body).map_err(|e| e.to_string())?;
             let stale_leader = {
@@ -146,6 +154,7 @@ impl Handler for MetaService {
             };
             let resp = match req {
                 MetaReq::ListingSupport => MetaResp::ListingSupport,
+                _ if founding => MetaResp::NoQuorum,
                 MetaReq::Propose(_) if stale_leader => MetaResp::NoQuorum,
                 MetaReq::Propose(r) => match raft.client_write(r).await {
                     Ok(w) => MetaResp::Written {
@@ -211,6 +220,17 @@ async fn sync_to(
     }
 }
 
+/// Whether `peer` leads a group in which a majority of the voters answer it
+/// now. That it names itself leader does not say so: one that lost contact
+/// with the others goes on naming itself.
+pub async fn leads(rpc: &Rpc, peer: NodeId, timeout: Duration) -> bool {
+    let Ok(body) = nest_rpc::encode(&MetaReq::ReadIndex) else {
+        return false;
+    };
+    let answer = rpc.call(peer, service::META, body.into(), timeout).await;
+    answer.is_ok_and(|b| matches!(nest_rpc::decode(&b), Ok(MetaResp::ReadIndex(_))))
+}
+
 impl MetaNode {
     /// Open local state and start Raft. Handlers for the RAFT and META
     /// services are registered on `rpc`.
@@ -228,9 +248,7 @@ impl MetaNode {
         let sm =
             StateMachine::open(&cfg.dir, cfg.node, handler).context("opening state machine")?;
         let meta_path = sm.meta_path().to_path_buf();
-        let incarnation = nest_meta::open_read(&meta_path)
-            .ok()
-            .and_then(|c| crate::seed::refound_of(&c))
+        let incarnation = crate::seed::refound_of(&nest_meta::open_read(&meta_path)?)?
             .or_else(|| cfg.join_incarnation.clone());
         let config = openraft::Config {
             cluster_name: cfg.cluster.clone(),
@@ -243,9 +261,15 @@ impl MetaNode {
             // power loss under relaxed durability, ADR-026) rejoins and is
             // repaired instead of stopping the leader.
             allow_log_reversion: Some(true),
+            // A leader that resumes its term writes no entry, and its read
+            // index leaves out what its log had not yet committed: a barrier
+            // would return before that is applied. Elected again, it commits
+            // its log first (ADR-111).
+            enable_leader_restore: Some(false),
             ..Default::default()
         }
         .validate()?;
+        let founding = Arc::new(AtomicBool::new(cfg.founding));
         let snap_dir = sm.snap_dir().to_path_buf();
         let lead = Arc::new(leadership::State::new());
         let raft = Raft::new(
@@ -275,6 +299,7 @@ impl MetaNode {
                 log: log_handle,
                 sync_wait: cfg.propose_deadline,
                 lease_ms: cfg.election_max_ms,
+                founding: founding.clone(),
             }),
         );
         // Every member with an address is dialled there, off-grid hosts
@@ -316,6 +341,7 @@ impl MetaNode {
             startup_committed,
             incarnation,
             seq: AtomicU64::new(1),
+            founding,
             lead,
             membership_change: tokio::sync::RwLock::new(()),
         });
@@ -386,6 +412,68 @@ impl MetaNode {
         Ok(())
     }
 
+    /// Found a group from this host's metadata: alone at first, with a
+    /// snapshot and no log before anyone joins, so every other host (taking
+    /// part or late) catches up from a snapshot holding the seeded state,
+    /// never from a log without it. Returns once every host in `voters`
+    /// votes. Run again after it was interrupted, it does the rest.
+    pub async fn found(
+        &self,
+        me: BTreeMap<u64, BasicNode>,
+        voters: &BTreeMap<u64, BasicNode>,
+    ) -> anyhow::Result<()> {
+        self.bootstrap(me).await?;
+        loop {
+            let m = self.metrics();
+            let leads = m.state == openraft::ServerState::Leader;
+            let now = m.committed_membership_config.membership();
+            let have: BTreeSet<u64> = now.voter_ids().collect();
+            // Once others vote, one of them may lead after a restart: then
+            // `finish_joint` ends the change there.
+            let done = now.get_joint_config().len() == 1 || (!leads && m.current_leader.is_some());
+            if done && voters.keys().all(|v| have.contains(v)) {
+                self.founding.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+            if leads && m.last_applied.is_some() {
+                crate::step::at("founded");
+                let r = async {
+                    self.compact_now().await?;
+                    crate::step::at("compacted");
+                    self.expand_to(voters.clone()).await
+                }
+                .await;
+                if let Err(e) = r {
+                    tracing::warn!(error = %format!("{e:#}"), "founding the group: trying again");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// On the leader: end a change of voters whose caller is gone (it ended,
+    /// or lost leadership) between its two steps. Until then the old voters
+    /// and the new ones are both needed; in a group that is being founded
+    /// the old ones are one host.
+    async fn finish_joint(&self) {
+        let m = self.metrics();
+        if m.membership_config.membership().get_joint_config().len() == 1
+            || m.membership_config != m.committed_membership_config
+        {
+            return;
+        }
+        // Held by a change still at work here.
+        let Ok(_guard) = self.membership_change.try_write() else {
+            return;
+        };
+        let to_last = ChangeMembers::AddVoterIds(BTreeSet::new());
+        match self.raft.change_membership(to_last, true).await {
+            Ok(_) => tracing::warn!("finished an interrupted change of voters"),
+            Err(e) => tracing::warn!(error = %e, "an interrupted change of voters stays open"),
+        }
+    }
+
     /// Make every host in `voters` a voter (adding learners first). Returns
     /// once the change commits; absent hosts catch up when they return.
     pub async fn expand_to(&self, voters: BTreeMap<u64, BasicNode>) -> anyhow::Result<()> {
@@ -407,6 +495,7 @@ impl MetaNode {
                 self.raft.add_learner(*id, n.clone(), false).await?;
             }
         }
+        crate::step::at("learners added");
         self.raft
             .change_membership(
                 ChangeMembers::AddVoterIds(voters.keys().copied().collect()),

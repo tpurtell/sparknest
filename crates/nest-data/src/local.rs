@@ -149,6 +149,9 @@ pub struct DataNode {
     /// Tests: how many of the next `try_writing` fail.
     #[cfg(debug_assertions)]
     pub failing_reads: AtomicU64,
+    /// Tests: `lists` fails for this object, once.
+    #[cfg(debug_assertions)]
+    pub failing_list: Mutex<Option<ObjectKey>>,
     pub(crate) st: Mutex<State>,
     /// Who is at which unlisted object.
     pub(crate) claims: Arc<Claims>,
@@ -273,6 +276,8 @@ impl DataNode {
             before_retire: Default::default(),
             #[cfg(debug_assertions)]
             failing_reads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            failing_list: Mutex::new(None),
             st: Mutex::new(State::default()),
             claims: Arc::default(),
             ready_notify: Notify::new(),

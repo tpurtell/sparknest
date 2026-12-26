@@ -4137,6 +4137,96 @@ session while its link is still healthy, ConnectV replaces that link and
 can flush push transfers already posted to it. Avoid push loads while
 the cluster is running mixed versions.
 
+## ADR-111 — A recovery stays pending until it is done (2026-12-26, amends ADR-026 and ADR-027)
+
+`run.json` took the new boot id at the start of the recovery from a host
+crash. A daemon that ended on the way looked like a plain daemon crash at
+its next start, and skipped the rest: it stayed outside the cluster, served
+objects nobody had checked, or was held as a new host (ADR-090).
+
+1. **The marker stays pending** until the recovery fsck is done. It then
+   names no boot (`"boot_id": "recovery pending"`), so 0.10.3 takes it for a
+   host crash too. A clean stop does not end it. The new field `recovery`
+   says how far it came; each change is written down before it is made.
+2. **`set_aside`**: the Raft state may have been moved away. Having no
+   metadata then does not make this a first start, and objects the metadata
+   does not know are kept in `/.lost+found`, also after a restart.
+3. **`plan`**: every host writes the plan down before it changes anything.
+   A host that ended with the seed copied but not installed finishes that
+   first, before the others hear of it: no other host is needed, and its
+   metadata is never half gone when it counts for a plan. The seed host then
+   carries on with its plan and says so from its first answer. The others
+   take part again in a plan their peers have committed, if the seed host is
+   at it, or is the restarted host itself. A host that is committed to a
+   plan does not count towards another one.
+4. **A plan names the incarnation its seed descends from**, in its id
+   (`<own>-<parent>`), as 0.10.3 fixes the fields of the message. A host
+   takes part again only with metadata of that incarnation or of the plan
+   itself. On any other the cluster has gone on since, and the plan would
+   undo that. The seed host gives its plan up when a host of another
+   incarnation is there and none at the plan. A plan made by 0.10.3 names no
+   parent: only hosts that have installed it take part again. The copies of
+   seeds are deleted when the recovery is done.
+5. **`raft_sound`**: the boot in which the Raft state was renewed, or had
+   caught up. If only the daemon ends after that, the host goes on with its
+   Raft state and is there for a majority; the fsck is still to come.
+6. **Every step can be run again.** Seed and metadata appear by rename,
+   whole or not at all. A leader ends a change of voters that was left
+   between its two steps. Until then the old voters are needed as well, and
+   in a group being founded that is one host. While it is alone, that host
+   answers no client: it would be a majority by itself.
+7. **Only a cluster that runs is reason to give anything up.** A leader cut
+   off from the others goes on naming itself. Before a host sets its state
+   aside to join, or leaves the plan it waits for, the leader must confirm
+   itself with a majority of its voters (a read index, which 0.10.3 answers
+   too). Members without a vote do not count, and neither does the asking
+   host. A host that goes on with its own Raft state gives nothing up and
+   takes the leader's word: it may be the one missing for the majority.
+8. **A host that waits for a plan the others have given up** looks every 2 s
+   for such a cluster, or for the signs of point 4, ends with an error and
+   joins, or agrees anew, when systemd starts it again.
+9. **What cannot be read is not absent.** Metadata of a newer release, and
+   metadata or a marker that is there and cannot be read, is refused before
+   the marker, the port or any file is touched. A seed of a newer release is
+   refused before it is installed.
+10. **The fsck counts as done only if no unknown object is left.** Each one
+   is saved in `/.lost+found` (or deleted, where the metadata is complete),
+   or proven gone, or proven listed by now. Any other keeps the recovery
+   pending: one that cannot be read or looked up, that something still
+   uses, or whose listing got no answer, as without a majority. Taken for
+   done, the start after it deleted them. The date of an object does not
+   count here, as the clock may have been wrong. The daemon ends with an
+   error, names each object, why, and what to do, and systemd starts it
+   again. So one unreadable object keeps its host out until it is repaired
+   or moved away by hand. Outside a recovery `nest fsck` keeps its age
+   rule, and reports what it cannot read.
+11. **A restarted leader is elected anew**, also after a plain daemon crash.
+   openraft by default lets it go on in its term. It then writes no entry of
+   its own, and its read index leaves out what its log had not committed. A
+   host that "caught up" there could move an object a second time, and leave
+   a file without a copy in `/.lost+found`. The cost is one election.
+
+**Consequence.** Before it has caught up once, a crashed host waits for a
+running cluster or a majority of recovering hosts, however often its daemon
+is restarted. Restarting it twice used to skip that, at the risk of losing
+committed entries.
+
+**Going back to 0.10.3 while a recovery is pending** works before the state
+is set aside and once the host has caught up. In between, 0.10.3 knows no way
+on, as before: let the recovery finish first.
+
+**Not covered.** A seed host that is gone for good still leaves the others
+waiting until their daemons are restarted. A host stopped between setting
+its state aside and joining needs a majority without it. Which metadata
+seeds a plan is still decided by the applied position alone. The recovery
+fsck looks at the host's own store only: unknown objects on its extra disks
+(ADR-073) are not saved, and a later start deletes them.
+
+`tests/recovery_killed.rs` kills real processes at every step: the seed
+host, another one, or all of them; with three hosts and with a bare
+majority; with a second power cut; and while joining a running cluster. It
+also brings back hosts at an outdated plan, and a leader that was cut off.
+
 ## ADR-112 — Order push rank events behind the join reply (2026-12-26)
 
 In 0.10.3, a push load can rarely fail at startup when the engine sees a
@@ -4146,3 +4236,41 @@ queue Joined, drain the staged events and switch to direct delivery under
 the rank lock. On failure, remove the rank and discard staged events so
 the engine sees only Refused.
 This preserves the wire protocol and keeps the steady-state path unchanged.
+
+## ADR-113 — The latest re-found seeds the next one (2026-12-26, amends ADR-027 and ADR-111)
+
+**Context.** A re-found was seeded from the furthest applied metadata. The
+applied position starts again with each re-found. A host that was off during
+one, and came back after a second power cut on every host, could win with the
+older metadata: names created since the first re-found were lost (#1386).
+
+**Decision.**
+1. **The metadata counts its re-founds**: `sm_state` row `refounds`, raised
+   when a seed is built, together with the id of that re-found. Snapshots
+   carry it. The schema stays as it is.
+2. **HELLO reports the count.** The latest re-found is chosen first, then the
+   furthest applied position in it, then the lowest id.
+3. **Mixed with 0.10.3.** It skips the new field at the end of the greeting
+   and the row in the metadata. When it builds a seed it leaves the row alone:
+   the id then does not match, which counts as one more. Without a row, a
+   re-found cluster counts as one. So the count is a lower bound, and never
+   puts an earlier re-found above a later one. A host on 0.10.3 does not
+   report it. The count belongs to the re-found, so any host of the same one
+   tells it. If none does, only that there was one is known. Metadata gives
+   way only to metadata that is surely later, otherwise the applied position decides
+   as before. The coordinator decides: while that is a host on 0.10.3, the
+   old rule holds.
+4. **Doubt is logged.** Metadata of another re-found that is not known to be
+   earlier than the seed's is named in a warning, with both hosts, by every
+   host of this version that takes part. It is kept in `pre-refound-*` or
+   `pre-join-*`.
+
+**Alternatives.** Starting the new Raft group in a higher term would order the
+positions for 0.10.3 as well, but openraft starts a new group in term 0 and
+refuses to with a vote on disk. A re-found's id names the one before it
+(ADR-111), which orders only those two. Counters such as the file ids go back
+when the end of the metadata is lost.
+
+**Not covered.** Two re-founds from the same metadata, the first one given up
+on the way, have the same count: the applied position decides, with the
+warning.

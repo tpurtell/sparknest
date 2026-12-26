@@ -98,6 +98,11 @@ impl TestCluster {
         Self::start_opts(n, tuning, false).await
     }
 
+    /// The same as [`TestCluster::start`].
+    pub async fn start_on_own_ports(n: u64) -> TestCluster {
+        Self::start(n).await
+    }
+
     /// Start `n` voting nodes that also have a LAN standby (ADR-057): each
     /// listens on every address, members name 127.0.0.1 as `addr` and
     /// 127.0.0.2 as `lan`. [`TestCluster::cut_fabric`] then cuts the
@@ -122,31 +127,25 @@ impl TestCluster {
             split: Default::default(),
             disk_transfers: BTreeMap::new(),
         };
-        if standby {
-            // Pick every node's ports first, so each config names all the
-            // standby addresses (they are only read at start).
-            // Lanes at the control port + 2, as on real hosts, so the
-            // standby lanes are found at `lan` + 2.
-            // Reserve pairs during planning, releasing each just before
-            // starting its node. A later node's control port can
-            // otherwise reuse an earlier node's still-unbound lanes port.
-            let mut reserved = Vec::new();
-            for id in 1..=n {
-                let pair = reserve_port_pair();
-                let (l, p) = pair.ports();
-                reserved.push((id, pair));
-                c.addrs.insert(id, SocketAddr::from(([127, 0, 0, 1], l)));
-                c.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
-            }
-            for (id, pair) in reserved {
-                let listen = c.listen_addr(c.addrs[&id]);
-                drop(pair);
-                c.boot(id, listen).await;
-            }
-        } else {
-            for id in 1..=n {
-                c.boot(id, "127.0.0.1:0".parse().unwrap()).await;
-            }
+        // Pick every node's ports first, so each config names all the
+        // standby addresses (they are only read at start).
+        // Lanes at the control port + 2, as on real hosts, so the
+        // standby lanes are found at `lan` + 2.
+        // Reserve pairs during planning, releasing each just before
+        // starting its node. A later node's control port can
+        // otherwise reuse an earlier node's still-unbound lanes port.
+        let mut reserved = Vec::new();
+        for id in 1..=n {
+            let pair = reserve_port_pair();
+            let (l, p) = pair.ports();
+            reserved.push((id, pair));
+            c.addrs.insert(id, SocketAddr::from(([127, 0, 0, 1], l)));
+            c.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
+        }
+        for (id, pair) in reserved {
+            let listen = c.listen_addr(c.addrs[&id]);
+            drop(pair);
+            c.boot(id, listen).await;
         }
         let members: BTreeMap<u64, BasicNode> = c
             .addrs
@@ -201,6 +200,12 @@ impl TestCluster {
             .await
             .unwrap();
         self.converge().await;
+    }
+
+    /// The kernel boot id node `id` starts with (see
+    /// [`TestCluster::power_loss`]).
+    pub fn boot_id(&self, id: u64) -> String {
+        format!("test-boot-{}", self.boots.get(&id).unwrap_or(&0))
     }
 
     pub fn state_dir(&self, id: u64) -> PathBuf {
@@ -338,7 +343,7 @@ impl TestCluster {
     async fn boot(&mut self, id: u64, listen: SocketAddr) {
         let cfg = self.config(id, listen);
         let mut tuning = self.tuning.clone();
-        tuning.boot_id = Some(format!("test-boot-{}", self.boots.entry(id).or_insert(0)));
+        tuning.boot_id = Some(self.boot_id(id));
         let node = start_node(cfg, tuning).await;
         if self.lan_only.contains(&id) {
             node.rpc.filter().refuse_ip([127, 0, 0, 1].into());
@@ -366,6 +371,10 @@ impl TestCluster {
         &self.nodes[&id]
     }
 
+    pub fn is_offgrid(&self, id: u64) -> bool {
+        self.offgrid.contains(&id)
+    }
+
     pub fn running(&self) -> Vec<u64> {
         self.nodes.keys().copied().collect()
     }
@@ -383,7 +392,7 @@ impl TestCluster {
             .map(|&id| {
                 let cfg = self.config(id, self.listen_addr(self.addrs[&id]));
                 let mut tuning = self.tuning.clone();
-                tuning.boot_id = Some(format!("test-boot-{}", self.boots.entry(id).or_insert(0)));
+                tuning.boot_id = Some(self.boot_id(id));
                 async move { (id, start_node(cfg, tuning).await) }
             })
             .collect();
@@ -407,7 +416,7 @@ impl TestCluster {
     pub fn start_detached(&mut self, id: u64) -> impl std::future::Future<Output = Node> + use<> {
         let cfg = self.config(id, "127.0.0.1:0".parse().unwrap());
         let mut tuning = self.tuning.clone();
-        tuning.boot_id = Some(format!("test-boot-{}", self.boots.entry(id).or_insert(0)));
+        tuning.boot_id = Some(self.boot_id(id));
         async move {
             Node::start(cfg, b"testkit-secret".to_vec(), tuning, false)
                 .await
@@ -420,11 +429,15 @@ impl TestCluster {
     /// connections it opens (as behind NAT).
     pub async fn add_offgrid(&mut self, id: u64) {
         self.offgrid.insert(id);
+        let pair = reserve_port_pair();
+        let (l, p) = pair.ports();
+        self.lanes.insert(id, SocketAddr::from(([127, 0, 0, 1], p)));
         let leader = self.wait_leader().await;
         let meta = self.nodes[&leader].meta.clone();
         let add =
             tokio::spawn(async move { meta.add_node(NodeId(id), String::new(), false).await });
-        self.boot(id, "127.0.0.1:0".parse().unwrap()).await;
+        drop(pair);
+        self.boot(id, SocketAddr::from(([127, 0, 0, 1], l))).await;
         add.await.unwrap().unwrap();
     }
 
@@ -532,7 +545,7 @@ impl TestCluster {
     pub async fn try_restart(&mut self, id: u64) -> anyhow::Result<()> {
         let cfg = self.config(id, self.listen_addr(self.addrs[&id]));
         let mut tuning = self.tuning.clone();
-        tuning.boot_id = Some(format!("test-boot-{}", self.boots.entry(id).or_insert(0)));
+        tuning.boot_id = Some(self.boot_id(id));
         let node = Node::start(cfg, b"testkit-secret".to_vec(), tuning, false).await?;
         self.addrs.insert(id, loopback(node.rpc.local_addr()));
         if let Some(a) = node.vfs.lanes().and_then(|l| l.local_addr()) {
@@ -681,13 +694,34 @@ impl PortPair {
     }
 }
 
+/// The first ports of the blocks for test nodes. Nothing of ours may use
+/// them: servers on the build machine do use 18000 up to 59800 (expert ports
+/// of a lease: 20000 + 200 * slot), and outgoing connections 32768 to 60999.
+const BLOCKS: [u16; 6] = [61_000, 62_000, 63_000, 64_000, 15_000, 16_000];
+const BLOCK: u16 = 1000;
+
+/// Two ports for a node, the second for its lanes at the first plus 2. The
+/// system gives them to nobody else, also while the node is stopped. They
+/// are from a block no other test process uses.
 fn reserve_port_pair() -> PortPair {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    /// The first port of the block, and the socket that keeps it ours.
+    static OURS: LazyLock<(u16, std::net::TcpListener)> = LazyLock::new(|| {
+        BLOCKS
+            .into_iter()
+            .find_map(|p| Some((p, std::net::TcpListener::bind(("127.0.0.77", p)).ok()?)))
+            .expect("a free block of ports: too many test runs at once")
+    });
     loop {
+        // 0, 1, 4, 5, 8, ... after the first four, of which one is OURS.
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) % ((BLOCK - 4) / 2);
+        let port = OURS.0 + 4 + n / 2 * 4 + n % 2;
         let control = tokio::net::TcpSocket::new_v4().unwrap();
-        control.bind(SocketAddr::from(([0; 4], 0))).unwrap();
         let lanes = tokio::net::TcpSocket::new_v4().unwrap();
-        if let Some(port) = control.local_addr().unwrap().port().checked_add(2)
-            && lanes.bind(SocketAddr::from(([0; 4], port))).is_ok()
+        if control.bind(SocketAddr::from(([0; 4], port))).is_ok()
+            && lanes.bind(SocketAddr::from(([0; 4], port + 2))).is_ok()
         {
             return PortPair(control, lanes);
         }
@@ -741,9 +775,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Start a node. A restarted node binds its old port (peers know it), and
-/// in a busy test run another test's outgoing connection may hold that
-/// ephemeral port for a moment: retry the bind rather than fail the test.
+/// Start a node. A restarted node binds its old port (peers know it), which
+/// its last run may still be closing: retry the bind rather than fail.
 async fn start_node(cfg: Config, tuning: Tuning) -> Node {
     let mut tries = 0;
     loop {

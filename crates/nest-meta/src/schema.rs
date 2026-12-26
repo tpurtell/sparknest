@@ -173,6 +173,49 @@ pub fn open_write(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// The metadata at `path`, read-only. None only if there is no such file:
+/// one that cannot be read is an error. A daemon killed while it first
+/// opened a seed leaves a rollback journal, which only a writer can apply.
+pub fn open_existing(path: &Path) -> rusqlite::Result<Option<Connection>> {
+    if let Ok(false) = path.try_exists() {
+        return Ok(None);
+    }
+    let read = |c: Connection| {
+        c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(c)
+    };
+    match open_read(path).and_then(read) {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) => {
+            read(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?)?;
+            open_read(path).and_then(read).map(Some)
+        }
+        r => r.map(Some),
+    }
+}
+
+/// Whether this build can open the metadata at `path`, asked without
+/// changing it. A missing file passes, one that cannot be read does not.
+pub fn check(path: &Path) -> Result<(), String> {
+    let version: i64 = open_existing(path)
+        .and_then(|c| {
+            c.map_or(Ok(0), |c| {
+                c.pragma_query_value(None, "user_version", |r| r.get(0))
+            })
+        })
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "{} has metadata schema {version}, this release knows up to {SCHEMA_VERSION}: \
+             start a newer release here",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Open an in-memory database (tests, snapshot staging).
 pub fn open_memory() -> rusqlite::Result<Connection> {
     let conn = Connection::open_in_memory()?;
@@ -236,6 +279,41 @@ pub(crate) fn enable_listings(c: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_schema_is_refused_also_from_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, cut) = (
+            dir.path().join("meta.sqlite"),
+            dir.path().join("cut.sqlite"),
+        );
+        check(&p).unwrap();
+        let c = open_write(&p).unwrap();
+        check(&p).unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        // As a power cut leaves it: a WAL that was not checkpointed.
+        std::fs::copy(&p, &cut).unwrap();
+        std::fs::copy(
+            dir.path().join("meta.sqlite-wal"),
+            dir.path().join("cut.sqlite-wal"),
+        )
+        .unwrap();
+        for f in [&p, &cut] {
+            let e = check(f).unwrap_err();
+            assert!(e.contains(&format!("schema {}", SCHEMA_VERSION + 1)), "{e}");
+        }
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.sqlite");
+        assert!(open_existing(&p).unwrap().is_none());
+        std::fs::write(&p, "not a database, and long enough to be looked at").unwrap();
+        assert!(open_existing(&p).is_err());
+        assert!(check(&p).unwrap_err().contains("meta.sqlite"));
+    }
 
     #[test]
     fn version_1_databases_migrate_in_place() {

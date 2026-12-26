@@ -632,6 +632,189 @@ async fn a_quarantined_object_is_where_a_lost_answer_listed_it() {
     intact(&c, 4, f, NodeId(4).live_store(), b"stray");
 }
 
+/// The fsck of a host that recovers from a crash.
+fn recovery() -> FsckOptions {
+    FsckOptions {
+        settle_owned: true,
+        ..fsck(Orphans::Quarantine)
+    }
+}
+
+/// An object on n4 that no metadata knows, an hour old.
+fn stray(c: &TestCluster) -> (ObjectKey, std::path::PathBuf) {
+    let key = ObjectKey::new(FileId(9_999_999), Generation(3));
+    let path = c.node(4).data.store().path(key);
+    std::fs::write(&path, b"stray").unwrap();
+    dated(&path, -3600);
+    (key, path)
+}
+
+fn dated(path: &std::path::Path, secs: i64) {
+    let (now, by) = (
+        std::time::SystemTime::now(),
+        Duration::from_secs(secs.unsigned_abs()),
+    );
+    let at = if secs < 0 { now - by } else { now + by };
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(at).unwrap();
+}
+
+/// A recovery fsck on n4 saves the stray object, and nothing is left over.
+async fn saved(c: &TestCluster) {
+    let r = c.node(4).vfs.fsck(&recovery()).await.unwrap();
+    assert_eq!(r.unsaved(), [], "{:?}", r.findings);
+    assert!(
+        matches!(&r.findings[..], [f] if matches!(f.action, Action::Quarantined { .. })),
+        "{:?}",
+        r.findings
+    );
+    c.converge().await;
+    let mut dir = FileId::ROOT;
+    for name in [".lost+found", "run", "n4", "unknown"] {
+        dir = c.lookup(1, dir, name).unwrap();
+    }
+    let f = c.lookup(1, dir, "000000000098967f.3").expect("listed");
+    intact(c, 4, f, NodeId(4).live_store(), b"stray");
+}
+
+/// The clock was wrong when the object was written, or is wrong now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_saves_an_object_dated_in_the_future() {
+    let (c, _) = with_disk().await;
+    dated(&stray(&c).1, 86_400);
+    saved(&c).await;
+}
+
+/// An object that cannot be looked at for a while (here a link to itself is
+/// in its place) is not taken for one that is dealt with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_is_not_done_with_an_object_it_cannot_look_at() {
+    let (c, _) = with_disk().await;
+    let (key, path) = stray(&c);
+    let away = c.state_dir(4).join("away");
+    std::fs::rename(&path, &away).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    // `nest fsck` names it too, whatever its age.
+    let plain = FsckOptions {
+        min_age: Duration::from_secs(600),
+        ..fsck(Orphans::Delete)
+    };
+    for opts in [recovery(), plain] {
+        let r = c.node(4).vfs.fsck(&opts).await.unwrap();
+        let left = r.unsaved();
+        assert!(
+            matches!(left[..], [(k, why)] if k == key && why.contains("cannot look at it")),
+            "{:?}",
+            r.findings
+        );
+    }
+    std::fs::rename(&away, &path).unwrap();
+    saved(&c).await;
+}
+
+/// The metadata cannot be asked about the object, once.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_is_not_done_with_an_object_it_cannot_look_up() {
+    let (c, _) = with_disk().await;
+    let (key, path) = stray(&c);
+    for opts in [recovery(), fsck(Orphans::Delete)] {
+        *c.node(4).data.failing_list.lock() = Some(key);
+        let r = c.node(4).vfs.fsck(&opts).await.unwrap();
+        let left = r.unsaved();
+        assert!(
+            matches!(left[..], [(k, why)] if k == key && why.contains("a read that fails")),
+            "{:?}",
+            r.findings
+        );
+        assert!(path.exists());
+    }
+    saved(&c).await;
+}
+
+/// Something on this host does not let go of the object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_is_not_done_with_an_object_in_use() {
+    let (c, _) = with_disk().await;
+    let n = c.node(4);
+    let (live, store) = (NodeId(4).live_store(), n.data.store().clone());
+    let (key, _) = stray(&c);
+    let used = n.data.try_claim(live, &store, key).unwrap();
+    let r = n.vfs.fsck(&recovery()).await.unwrap();
+    let left = r.unsaved();
+    assert!(
+        matches!(left[..], [(k, why)] if k == key && why.contains("is using it")),
+        "{:?}",
+        r.findings
+    );
+    drop(used);
+    saved(&c).await;
+}
+
+/// Moved to its new place, but the answer to listing it there is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_is_not_done_with_an_object_that_may_be_listed_yet() {
+    let (c, _) = with_disk().await;
+    let n = c.node(4);
+    let (key, path) = stray(&c);
+    for i in 1..=3 {
+        let by = Duration::from_millis(500);
+        c.node(i).rpc.filter().slow(NodeId(4), service::META, by);
+    }
+    let cut = async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        for i in 1..=3 {
+            n.rpc.filter().mute(NodeId(i));
+            n.rpc.filter().mute_lan(NodeId(i));
+        }
+    };
+    let opts = recovery();
+    let (r, ()) = tokio::join!(n.vfs.fsck(&opts), cut);
+    assert_eq!(r.unwrap().unsaved().len(), 1);
+    // The next look in the same run finds it where it was moved to.
+    let r = n.vfs.fsck(&recovery()).await.unwrap();
+    let left = r.unsaved();
+    assert!(
+        matches!(left[..], [(k, why)] if k != key && why.contains("no answer")),
+        "{:?}",
+        r.findings
+    );
+}
+
+/// One object goes and one is listed while the recovery looks: neither
+/// holds it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_is_done_with_what_is_gone_or_listed() {
+    let (c, _) = with_disk().await;
+    let n = c.node(4);
+    let (live, store) = (NodeId(4).live_store(), n.data.store().clone());
+    let f = file(&c, 1, "one", 4096).await;
+    let copy = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    std::fs::write(store.path(copy), [5u8; 4096]).unwrap();
+    let (key, path) = stray(&c);
+    let used = [key, copy].map(|k| n.data.try_claim(live, &store, k).unwrap());
+    let change = async {
+        // The fsck has read both lists and waits for the claims.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_file(&path).unwrap();
+        let list = nest_meta::Command::PublishReplica {
+            file: f,
+            generation: copy.generation,
+            store: live,
+        };
+        n.meta.propose(list).await.unwrap();
+        drop(used);
+    };
+    let opts = recovery();
+    let (r, ()) = tokio::join!(n.vfs.fsck(&opts), change);
+    let r = r.unwrap();
+    assert_eq!(r.objects, 2, "it looked too late");
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    intact(&c, 4, f, live, &[5u8; 4096]);
+}
+
 /// An import into an archive gets no answer, the retry cannot place its
 /// file, and then the first commit comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
