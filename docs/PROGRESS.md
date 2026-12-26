@@ -3,23 +3,53 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
-## 2026-12-26 — Unreleased, replica listings (#1360, ADR-107)
+## 2026-12-26 — Next version, unreleased: release notes
 
-After upgrading every host, use `nest cluster activate-listings` to
-protect restored copies against delayed retirements. Check activation
-with `nest cluster ls`. Activation prevents rollback to 0.10.3. A
-0.10.3 host added offline may report running with Raft stopped until
-upgraded. After a power cut on an activated cluster, 0.10.3 hosts can
-move seed metadata to `pre-refound-*` before stopping.
+Loading a model from one host is faster when several hosts do it, and
+removing a copy first makes sure that another one can be read. Hosts can be
+upgraded one at a time from 0.10.3, and can go back, until
+`nest cluster activate-listings` is run.
 
-## 2026-12-26 — Large served reads leave the completion thread (#1367)
+### Reads
 
-- One thread per RDMA device read every file other hosts asked for. Reads
-  of 256 KiB and more now go to at most 8 kernel workers (ADR-108):
-  4.8 -> 9.3 GB/s for two readers on one machine (benchmarks/M16).
-- The counters page shows how busy that thread is and how long requests
-  wait for it.
-- Open: the same between real hosts.
+- Large reads other hosts ask for are done by up to 8 kernel worker threads
+  per RDMA device, no longer by the one thread that also sends the answers
+  (#1367, ADR-108): 4.8 -> 9.3 GB/s for two readers on one machine
+  (benchmarks/M16). Not measured between real hosts yet.
+- The counters page shows how busy that thread is and how long requests wait
+  for it.
+- A copy whose size is not the committed one is not served, but read from
+  another host (#1358). It stays on disk for recovery.
+
+### Copies
+
+- Evict, offload and drain ask another holder for the last byte first, and
+  refuse if none has it (#1345). So does `nest cluster remove
+  --forget-copies`, for each file. The message names the holders to bring
+  back.
+- A write from another host goes to an owner that has shown it holds the
+  file.
+- `nest fsck -y` keeps the bytes of a damaged copy in `/.lost+found` also
+  when other copies are listed but none of them can be read.
+- A small file is held back only when no source could serve it, whatever
+  words are in its name (#1356).
+
+### Metadata (#1360, ADR-107)
+
+- `nest cluster activate-listings` gives every listed copy an identity, so a
+  removal that arrives late cannot hit a copy made since. Nothing starts it
+  by itself. `nest cluster ls` and `nest status` show whether it is active.
+- It needs every member up and on this version, and there is no way back to
+  0.10.3 afterwards (schema 4).
+
+Known limits:
+
+- While hosts still run 0.10.3, a new host cannot ask them: it refuses to
+  evict a copy whose other holders are all on 0.10.3. Upgrade those first,
+  or evict afterwards. Hosts on 0.10.3 evict as before, without asking.
+- After activation, a 0.10.3 host added while it was off may report running
+  with its Raft stopped until it is upgraded. After a power cut such hosts
+  can move their metadata to `pre-refound-*` before they stop.
 
 ## 2026-12-26 — Version 0.10.3: release notes
 

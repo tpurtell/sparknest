@@ -138,6 +138,61 @@ async fn many_lost_with_one_host_off() {
     println!("{n} lost copies retired in {:?}", t.elapsed());
 }
 
+/// An eviction asks another holder for the bytes first (#1345). A copy
+/// listed here again meanwhile is not the one it was asked to remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn eviction_spares_a_copy_listed_while_it_asks_another_holder() {
+    use nest_meta::Command;
+    let c = ready(2).await;
+    c.activate_listings().await;
+    let v = c.node(1).vfs.clone();
+    let (a, fh, _) = v
+        .create(FileId::ROOT, b"f", 0o644, nest_data::vfs::oflags::WRONLY)
+        .await
+        .unwrap();
+    v.write(fh, 0, b"0123456789".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(5), |c| {
+        c.attr(1, a.id)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    c.node(2).vfs.replicate_here(a.id).await.unwrap();
+    c.converge().await;
+    let (file, generation, store) = (a.id, a.generation, NodeId(1).live_store());
+    let listed = || {
+        let r = c.node(1).meta.open_reader().unwrap();
+        query::listing(&r, file, generation, store).unwrap()
+    };
+    let before = listed().unwrap();
+    // n2 answers n1 only after a second.
+    let filter = c.node(2).rpc.filter().clone();
+    filter.slow(NodeId(1), nest_rpc::service::DATA, Duration::from_secs(1));
+    let evict = tokio::spawn(async move { v.evict_here(file).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let again = [
+        Command::RetireListing {
+            file,
+            generation,
+            store,
+            allow_last: false,
+            listing: before,
+        },
+        Command::PublishReplica {
+            file,
+            generation,
+            store,
+        },
+    ];
+    for cmd in again {
+        c.node(1).meta.propose(cmd).await.unwrap();
+    }
+    assert!(!evict.is_finished(), "it did not ask n2");
+    assert_eq!(evict.await.unwrap(), Err(NestError::Stale));
+    assert!(listed().is_some_and(|l| l != before));
+}
+
 async fn cli(c: &TestCluster, id: u64, args: &[&str], success: bool) -> String {
     let out = tokio::process::Command::new(std::env::var_os("NEST_TEST_CLI").unwrap())
         .arg("--socket")
