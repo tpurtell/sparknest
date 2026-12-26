@@ -414,8 +414,14 @@ impl From<NestError> for ReadFailure {
     }
 }
 
+enum Probe {
+    Confirmed,
+    Unsupported,
+}
+
 pub struct Vfs {
     read_peers: remote::ReadPeers,
+    retiring: Mutex<HashSet<(nest_types::StoreId, ObjectKey)>>,
     ending: std::sync::atomic::AtomicBool,
     // prepare_remote also runs on FUSE threads outside the runtime.
     rt: Option<tokio::runtime::Handle>,
@@ -494,6 +500,19 @@ fn io(e: std::io::Error) -> NestError {
 
 fn sql(e: rusqlite::Error) -> NestError {
     NestError::Io(format!("metadata: {e}"))
+}
+
+// Local to the host handling eviction. A gateway cannot mark another
+// gateway or fence a delayed proposal after a restart (#1360).
+struct Retirement<'a> {
+    vfs: &'a Vfs,
+    copy: (nest_types::StoreId, ObjectKey),
+}
+
+impl Drop for Retirement<'_> {
+    fn drop(&mut self) {
+        self.vfs.retiring.lock().remove(&self.copy);
+    }
 }
 
 /// Decrements the in-flight read count for a file when dropped.
@@ -581,6 +600,7 @@ impl Vfs {
     pub fn new(d: Arc<DataNode>, cfg: VfsConfig) -> Arc<Vfs> {
         let vfs = Arc::new_cyclic(|weak| Vfs {
             read_peers: Default::default(),
+            retiring: Default::default(),
             ending: Default::default(),
             rt: tokio::runtime::Handle::try_current().ok(),
             local_read_bytes: AtomicU64::new(0),
@@ -1614,8 +1634,13 @@ impl Vfs {
                 }
                 // A grant also retires the copies we tried to promote.
                 // Preserve the holder's error if the file did not change.
-                Err(_) if self.attr_moved(&a)? => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.refresh().await;
+                    if self.attr_moved(&a)? {
+                        continue;
+                    }
+                    return Err(e);
+                }
             };
             let r = self
                 .propose(Command::AcquireOwner {
@@ -1641,27 +1666,38 @@ impl Vfs {
     }
 
     /// Prefer this node (it holds the content, or the content is being
-    /// discarded); otherwise a reachable node holding a live copy, so a large
-    /// file is never moved just to edit it.
+    /// discarded), then a reachable node with a verified primary. During
+    /// rolling upgrades an older holder may require copying the file here.
     async fn choose_owner(&self, a: &FileAttr, discard: bool) -> NestResult<NodeId> {
         let me = self.me();
-        if discard || a.size == 0 || self.d.servable(ObjectKey::new(a.id, a.generation)) {
+        if discard || a.size == 0 {
             return Ok(me);
         }
         // Held only on one of this host's disks: that copy becomes the
         // working object once it is in the live store (ADR-073).
-        if self.holds_live(a) && self.pull_to_live(a).await.is_ok() {
+        if self.holds_live(a)
+            && self.pull_to_live(a).await.is_ok()
+            && matches!(
+                self.confirm_store(a, me.live_store(), me).await,
+                Ok(Probe::Confirmed)
+            )
+        {
             return Ok(me);
         }
         // A holder can be an archive gateway or serve only an extra
         // disk. Only a primary replica can become the working object.
         let stores = self.live_stores(a)?;
+        let mut legacy = false;
         let mut disks = Vec::new();
         for h in self.remote_hosts(a, &stores) {
             if !stores.contains(&h.live_store()) {
                 disks.push(h);
-            } else if self.call(h, &DataReq::Ping).await.is_ok() {
-                return Ok(h);
+            } else {
+                match self.confirm_store(a, h.live_store(), h).await {
+                    Ok(Probe::Confirmed) => return Ok(h),
+                    Ok(Probe::Unsupported) => legacy = true,
+                    Err(_) => {}
+                }
             }
         }
         // Give a local disk copy longer than a ping, and only make it
@@ -1673,9 +1709,25 @@ impl Vfs {
         let mut last_error = NestError::Unavailable("no reachable node holds this file".into());
         for h in disks {
             match remote::call(self.rpc(), h, &req, COPY_RECOVERY_WAIT).await {
-                Ok(DataResp::Done) => return Ok(h),
+                Ok(DataResp::Done) => match self.confirm_store(a, h.live_store(), h).await {
+                    Ok(Probe::Confirmed) => return Ok(h),
+                    Ok(Probe::Unsupported) => legacy = true,
+                    Err(e) => last_error = e,
+                },
                 Ok(_) => last_error = NestError::Io(format!("unexpected reply from node {h}")),
                 Err(e) => last_error = e,
+            }
+        }
+        // 0.10.2 cannot identify the store behind Read. Its answer may
+        // come from a disk or archive even if that primary is missing.
+        // Only for a legacy writer, copy first and verify our own primary.
+        if legacy {
+            self.replicate_here(a.id).await?;
+            if matches!(
+                self.confirm_store(a, me.live_store(), me).await?,
+                Probe::Confirmed
+            ) {
+                return Ok(me);
             }
         }
         Err(last_error)
@@ -2307,6 +2359,15 @@ impl Vfs {
                 }
             }
             DataReq::Ping => Ok(DataResp::Done),
+            DataReq::ProbeReplica {
+                file,
+                generation,
+                store,
+                size,
+            } => self
+                .probe_replica(ObjectKey::new(file, generation), store, size)
+                .await
+                .map(DataResp::Data),
             DataReq::PrepareOwner { file, generation } => match self.raw_attr(file) {
                 Ok(a)
                     if a.generation == generation
@@ -4322,6 +4383,143 @@ impl Vfs {
         }
     }
 
+    // A normal Read may silently use another disk or even the archive
+    // being evicted. Open the named object afresh, including for empty files.
+    async fn probe_replica(
+        &self,
+        key: ObjectKey,
+        store: nest_types::StoreId,
+        size: u64,
+    ) -> NestResult<Vec<u8>> {
+        if self.retiring.lock().contains(&(store, key)) {
+            return Err(NestError::Busy("copy being evicted".into()));
+        }
+        let d = self.d.clone();
+        tokio::task::spawn_blocking(move || {
+            if store.host().is_some_and(|h| h != d.id())
+                || !d.may_serve_now(store, key)
+                || !d.lists(store, key)?
+            {
+                return Err(NestError::Stale);
+            }
+            let st = d.store_for(store).ok_or(NestError::NotFound)?;
+            let f = st.open_read(key).map_err(io)?;
+            if f.metadata().map_err(io)?.len() != size {
+                return Err(NestError::Stale);
+            }
+            pread(&f, size.saturating_sub(1), 1)
+        })
+        .await
+        .expect("blocking task")
+    }
+
+    async fn confirm_store(
+        &self,
+        a: &FileAttr,
+        store: nest_types::StoreId,
+        host: NodeId,
+    ) -> NestResult<Probe> {
+        let (file, generation, size) = (a.id, a.generation, a.size);
+        let result = if host == self.me() {
+            self.probe_replica(ObjectKey::new(file, generation), store, size)
+                .await
+                .map(DataResp::Data)
+        } else {
+            let req = DataReq::ProbeReplica {
+                file,
+                generation,
+                store,
+                size,
+            };
+            // The DATA handler reports an undecodable request as an RPC
+            // error. Application failures travel in DataResp::Err.
+            match nest_rpc::typed::call(
+                self.rpc(),
+                host,
+                nest_rpc::service::DATA,
+                &req,
+                self.cfg.rpc_timeout,
+            )
+            .await
+            {
+                Err(nest_rpc::RpcError::Remote(_)) => return Ok(Probe::Unsupported),
+                other => other.map_err(remote::rpc_err),
+            }
+        };
+        match result? {
+            DataResp::Err(e) => Err(e),
+            DataResp::Data(bytes) if bytes.len() == usize::from(size != 0) => Ok(Probe::Confirmed),
+            _ => Err(NestError::Stale),
+        }
+    }
+
+    pub(crate) async fn confirm_other(
+        &self,
+        a: &FileAttr,
+        retiring: nest_types::StoreId,
+    ) -> NestResult<()> {
+        let mut stores = self.live_stores(a)?;
+        if stores.iter().all(|s| *s == retiring) && self.refresh().await {
+            stores = self.live_stores(a)?;
+        }
+        let mut failed = Vec::new();
+        let mut candidates = Vec::new();
+        for store in stores {
+            if store == retiring {
+                continue;
+            }
+            let hosts = match store.host() {
+                Some(h) => vec![h],
+                None => self
+                    .d
+                    .archive_row(store)
+                    .map(|(_, cfg)| cfg.gateways)
+                    .unwrap_or_default(),
+            };
+            candidates.extend(hosts.iter().map(|&h| (store, h)));
+            failed.push((store, hosts));
+        }
+        candidates.sort_by_cached_key(|&(_, h)| (h != self.me(), !self.rpc().connected(h)));
+        let rpc = self.rpc();
+        for (store, host) in candidates {
+            if host != self.me()
+                && (self.read_peers.down(rpc, host) || !rpc.connected(host))
+                && !self.read_peers.probe(rpc, host, self.d.lease()).await
+            {
+                continue;
+            }
+            match self.confirm_store(a, store, host).await {
+                Ok(Probe::Confirmed) => return Ok(()),
+                Ok(Probe::Unsupported) => {}
+                Err(NestError::Unavailable(_)) if host != self.me() => {
+                    // A dead connection may still appear connected. Share
+                    // the failed ping and its retry timer across files.
+                    self.read_peers.probe(rpc, host, self.d.lease()).await;
+                }
+                Err(_) => {}
+            }
+        }
+        if failed.is_empty() {
+            return Err(NestError::Busy("last live copy".into()));
+        }
+        let stores = self.q(query::stores)?;
+        let names = failed
+            .into_iter()
+            .map(|(s, hosts)| {
+                let name = stores
+                    .iter()
+                    .find(|r| r.id == s)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("unknown store");
+                format!("{name} ({hosts:?})")
+            })
+            .collect::<Vec<_>>();
+        Err(NestError::Unavailable(format!(
+            "no readable copy confirmed on {}",
+            names.join(", ")
+        )))
+    }
+
     /// Remove this node's copy of `file` (refused for the last live copy).
     pub async fn evict_here(&self, file: FileId) -> NestResult<bool> {
         self.evict_from(file, self.me().live_store()).await
@@ -4335,6 +4533,16 @@ impl Vfs {
         generation: Generation,
         store: nest_types::StoreId,
     ) -> NestResult<()> {
+        let a = self.raw_attr(file)?;
+        if a.generation != generation || a.gen_state != GenState::Stable {
+            return Err(NestError::NotFound);
+        }
+        let copy = (store, ObjectKey::new(file, generation));
+        if !self.retiring.lock().insert(copy) {
+            return Err(NestError::Busy("copy being evicted".into()));
+        }
+        let _retiring = Retirement { vfs: self, copy };
+        self.confirm_other(&a, store).await?;
         self.propose(Command::RetireReplica {
             file,
             generation,
@@ -4356,17 +4564,10 @@ impl Vfs {
                 m.remove(&key);
             }
         }
-        let me_store = store;
-        if !self.q(|c| query::has_live_replica(c, file, a.generation, me_store))? {
+        if !self.q(|c| query::has_live_replica(c, file, a.generation, store))? {
             return Ok(false);
         }
-        self.propose(Command::RetireReplica {
-            file,
-            generation: a.generation,
-            store: me_store,
-            allow_last: false,
-        })
-        .await?;
+        self.evict_generation(file, a.generation, store).await?;
         Ok(true)
     }
 

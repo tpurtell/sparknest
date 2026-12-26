@@ -549,3 +549,153 @@ async fn concurrent_first_writes_from_several_hosts() {
         assert_eq!(read_all(&c, 1, f).await.len(), 1 + 8 * 64, "round {round}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_eviction_requires_readable_survivor() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "keep", b"complete").await;
+    let key = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    replicate(&c, f, 1, 2).await;
+    let v = &c.node(1).vfs;
+    let source = NodeId(1).live_store();
+    let path = c.node(2).data.store().path(key);
+    std::fs::write(&path, b"short").unwrap();
+    assert!(v.evict_here(f).await.is_err());
+    std::fs::remove_file(path).unwrap();
+    assert!(v.evict_generation(f, key.generation, source).await.is_err());
+    assert_eq!(read_all(&c, 1, f).await, b"complete");
+    replicate(&c, f, 1, 3).await;
+    v.evict_generation(f, key.generation, source).await.unwrap();
+    c.converge().await;
+    assert_eq!(read_all(&c, 3, f).await, b"complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_skips_missing_owner() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "edit", b"complete").await;
+    replicate(&c, f, 1, 2).await;
+    let v = &c.node(3).vfs;
+    let first = v.read_order(f).unwrap()[0];
+    let key = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    std::fs::remove_file(c.node(first.0).data.store().path(key)).unwrap();
+    let (fh, _) = v.open(f, RW).await.unwrap();
+    v.write(fh, 0, b"C".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    wait_stable(&c, f).await;
+    assert_eq!(read_all(&c, 3, f).await, b"Complete");
+}
+
+type DataReply = futures::future::BoxFuture<'static, Result<bytes::Bytes, String>>;
+
+// Simulate the 0.10.2 DATA decoder while retaining the real old requests.
+fn legacy_data(c: &TestCluster, node: u64) {
+    let rpc = &c.node(node).rpc;
+    let old = Arc::new(std::sync::OnceLock::<Arc<dyn nest_rpc::Handler>>::new());
+    let next = old.clone();
+    let handler = rpc
+        .register(
+            nest_rpc::service::DATA,
+            Arc::new(move |peer: NodeId, body: bytes::Bytes| -> DataReply {
+                if body.first() == Some(&9) {
+                    Box::pin(async { Err("encoding error: unknown variant".into()) })
+                } else {
+                    next.get().unwrap().call(peer, body)
+                }
+            }),
+        )
+        .unwrap();
+    assert!(old.set(handler).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_legacy_writer_and_strict_eviction() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "legacy", b"complete").await;
+    let g = file(&c, 2, "keep", b"keep").await;
+    replicate(&c, g, 2, 1).await;
+    legacy_data(&c, 1);
+    let v = &c.node(2).vfs;
+    assert!(v.evict_here(g).await.is_err());
+    let (fh, _) = v.open(f, RW).await.unwrap();
+    v.write(fh, 0, b"C".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    wait_stable(&c, f).await;
+    assert_eq!(read_all(&c, 2, f).await, b"Complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_offline_is_not_retried_for_every_file() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "offline", b"keep").await;
+    replicate(&c, f, 1, 3).await;
+    // Keep the socket up, but blackhole DATA so each uncached request
+    // would take the full three-second RPC timeout.
+    let rpc = &c.node(3).rpc;
+    let original = rpc
+        .register(
+            nest_rpc::service::DATA,
+            Arc::new(|_: NodeId, _: bytes::Bytes| -> DataReply {
+                Box::pin(std::future::pending())
+            }),
+        )
+        .unwrap();
+    let v = &c.node(1).vfs;
+    let start = std::time::Instant::now();
+    for _ in 0..8 {
+        assert!(v.evict_here(f).await.is_err());
+    }
+    let elapsed = start.elapsed();
+    rpc.register(nest_rpc::service::DATA, original);
+    eprintln!("eight refusals took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(7), "{elapsed:?}");
+    assert_eq!(read_all(&c, 1, f).await, b"keep");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_offload_reports_legacy_gateway_refusal() {
+    let c = ready(3).await;
+    let p = &c.node(1).placer;
+    c.eventually("names", Duration::from_secs(8), |_| {
+        p.nodes()
+            .is_ok_and(|nodes| nodes.iter().any(|h| h.name == "n1"))
+    })
+    .await;
+    let path = c.state_dir(1).join("archive");
+    std::fs::create_dir_all(&path).unwrap();
+    p.add_store("scratch", path.to_str().unwrap(), &["n1".into()])
+        .await
+        .unwrap();
+    let f = file(&c, 2, "offload", b"complete").await;
+    legacy_data(&c, 1);
+    let sel = nest_place::Selector::parse("/offload", "/hub").unwrap();
+    let id = p.offload(sel, "scratch".into(), 1).await.unwrap();
+    c.eventually("offload", Duration::from_secs(15), |_| {
+        p.job(id).is_some_and(|j| j.finished)
+    })
+    .await;
+    let error = p.job(id).unwrap().error.unwrap();
+    assert!(
+        error.contains("refused 1 eviction") && error.contains("scratch"),
+        "{error}"
+    );
+    assert!(
+        c.node(2)
+            .data
+            .store()
+            .exists(ObjectKey::new(f, c.attr(2, f).unwrap().generation))
+    );
+
+    // n1 can still serve Read through the archive after its listed
+    // primary disappears. A writer must not grant that primary ownership.
+    replicate(&c, f, 2, 1).await;
+    let key = ObjectKey::new(f, c.attr(2, f).unwrap().generation);
+    std::fs::remove_file(c.node(1).data.store().path(key)).unwrap();
+    std::fs::remove_file(c.node(2).data.store().path(key)).unwrap();
+    let v = &c.node(3).vfs;
+    let (fh, _) = v.open(f, RW).await.unwrap();
+    v.write(fh, 0, b"C".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    wait_stable(&c, f).await;
+    assert_eq!(read_all(&c, 3, f).await, b"Complete");
+}

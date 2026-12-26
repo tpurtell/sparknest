@@ -521,6 +521,14 @@ async fn forgetting_a_lost_hosts_copies_keeps_last_copies() {
     assert!(c.node(1).placer.forget_copies(&n3).await.is_err());
 
     c.stop(3).await;
+    let key = nest_store::ObjectKey::new(shared, c.attr(1, shared).unwrap().generation);
+    let path = c.node(1).data.store().path(key);
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let (retired, kept) = c.node(1).placer.forget_copies(&n3).await.unwrap();
+    assert_eq!(retired, 0);
+    assert!(kept.contains(&shared) && kept.contains(&only));
+    std::fs::write(&path, saved).unwrap();
     let (retired, kept) = c.node(1).placer.forget_copies(&n3).await.unwrap();
     assert_eq!((retired, kept), (1, vec![only]));
     c.converge().await;

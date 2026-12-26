@@ -1756,6 +1756,20 @@ async fn cluster_role(State(api): State<Api>, Json(r): Json<RoleReq>) -> R<serde
     })))
 }
 
+fn kept_copies_message(count: usize, first: &str) -> String {
+    format!(
+        "Could not confirm another copy for {count} file records (first: {first}). Bring the other holders online and retry."
+    )
+}
+
+#[test]
+fn unconfirmed_copies_prompt_recovery() {
+    let message = kept_copies_message(2, "/data/example");
+    assert!(message.contains("2 file records (first: /data/example)"));
+    assert!(message.contains("Bring the other holders online and retry"));
+    assert!(!message.contains("remove") && !message.contains("last copy"));
+}
+
 async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<serde_json::Value> {
     let h = api
         .placer
@@ -1770,13 +1784,14 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
     let mut forgot = json!(null);
     if r.forget_copies {
         let (retired, kept) = api.placer.forget_copies(&h).await?;
-        if !kept.is_empty() {
-            return Err(bad(format!(
-                "{} held the last copy of {} files (first: file {}); remove them, then retry",
-                h.name,
-                kept.len(),
-                kept[0].0
-            )));
+        if let Some(first) = kept.first() {
+            let label = api
+                .conn()
+                .ok()
+                .and_then(|c| query::path_of(&c, *first).ok().flatten())
+                .map(|path| String::from_utf8_lossy(&path).into_owned())
+                .unwrap_or_else(|| format!("file {}", first.0));
+            return Err(bad(kept_copies_message(kept.len(), &label)));
         }
         forgot = json!(retired);
     }

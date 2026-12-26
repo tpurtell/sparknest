@@ -1126,3 +1126,17 @@ async fn fsck_cancel_then_restart_keeps_last_bytes() {
     c.converge().await;
     assert_eq!(saved_bytes(&c), b"0123");
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_salvages_partial_when_another_is_missing() {
+    let c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "only.bin", b"0123456789").await;
+    replicate(&c, &a, 3, 1).await;
+    c.converge().await;
+    let key = ObjectKey::new(a.id, a.generation);
+    std::fs::remove_file(c.node(1).data.store().path(key)).unwrap();
+    std::fs::write(c.node(3).data.store().path(key), b"0123").unwrap();
+    c.node(3).vfs.fsck(&repair_opts()).await.unwrap();
+    assert_eq!(saved_bytes(&c), b"0123");
+}

@@ -687,14 +687,24 @@ impl Vfs {
         // the task. It still owns the claim until local apply or shutdown.
         let budget = d.meta().propose_deadline();
         let vfs = self.arc();
-        let recovery = (other == 0).then(|| format!("/.lost+found/{}", opts.stamp));
+        // An unreachable copy may return. Save the partial object but
+        // keep the normal last-copy guard and do not report a definite loss.
+        let salvage = other == 0
+            || (damaged.is_some_and(|size| size != 0)
+                && match self.raw_attr(key.file) {
+                    Ok(a) if a.generation == key.generation => {
+                        self.confirm_other(&a, live).await.is_err()
+                    }
+                    _ => return failed("generation changed; retry fsck"),
+                });
+        let recovery = salvage.then(|| format!("/.lost+found/{}", opts.stamp));
         let unknown = Action::OutcomeUnknown { recovery };
         let stopped = unknown.clone();
         let opts = opts.clone();
         let task = tokio::spawn(async move {
             // Invalidation queues deletion as soon as retirement applies.
             // Publish salvage first, leaving the listed source intact on error.
-            let to = if other == 0 && damaged.is_some_and(|size| size != 0) {
+            let to = if salvage && damaged.is_some_and(|size| size != 0) {
                 match vfs
                     .quarantine(&claim, Some(path.clone()), &opts, true)
                     .await
@@ -723,6 +733,8 @@ impl Vfs {
             if other == 0 {
                 tracing::error!(?key, %path, ?to, "fsck: data LOST");
                 Action::Lost { to }
+            } else if let Some(to) = to {
+                Action::Quarantined { to }
             } else {
                 tracing::info!(?key, %path, "fsck: retired copy");
                 Action::Retired
