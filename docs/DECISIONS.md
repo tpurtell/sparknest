@@ -4021,3 +4021,22 @@ reads on each CPU left 28 MiB of payload pages resident at depth 18.
 Sixteen simultaneous reads on each CPU in turn left 137 MiB. The kernel
 split those reads into 128 KiB requests. These measurements understate
 the possible footprint with 1 MiB requests.
+
+## ADR-107 — Retire the observed listing (2026-12-26, amends ADR-105)
+
+A host can restart while its loss report waits to reach the log. Even a
+successful retry can fall out of the deduplication window. The command now
+names the incarnation of the copy at (file, generation, store). A mismatch
+leaves the copy and the object alone. An import or disk finalize can move
+the primary listing it just made in that same batch.
+
+Schema 4 adds a listing stamp. Until activation all stamps are zero, exported
+Raft snapshots use schema 3 and retirement has the old replay risk. On a
+loss report or fsck retirement the leader checks every voter and learner for
+support. If any is old or unreachable the cluster keeps the old protocol.
+Otherwise one replicated entry starts the counter everywhere. An insert or
+store adoption advances it. A repeat publication keeps the existing stamp.
+
+Upgrade all hosts, including off-grid learners. A migrated local database
+requires a schema 4 reader. After activation, every joining host must be
+reachable for the capability check. Do not downgrade a member in place.

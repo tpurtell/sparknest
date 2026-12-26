@@ -1489,15 +1489,16 @@ impl Placer {
         if forget_copies {
             let copies = query::store_inventory(&self.conn()?, id).map_err(sql)?;
             for chunk in copies.chunks(1024) {
-                let cmds = chunk
-                    .iter()
-                    .map(|&(file, generation)| Command::RetireReplica {
-                        file,
-                        generation,
-                        store: id,
-                        allow_last: false,
-                    })
-                    .collect();
+                let cmds = {
+                    let c = self.conn()?;
+                    chunk
+                        .iter()
+                        .map(|&(file, generation)| {
+                            query::retirement(&c, file, generation, id, false)
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(sql)?
+                };
                 if let nest_meta::Reply::Batch(rs) =
                     self.vfs.data().meta().propose(Command::Batch(cmds)).await?
                 {
@@ -4466,15 +4467,16 @@ impl Placer {
         tracing::warn!(host = %host.name, copies = copies.len(), "forgetting a lost host's copies");
         let (mut retired, mut kept) = (0, Vec::new());
         for chunk in copies.chunks(1024) {
-            let cmds = chunk
-                .iter()
-                .map(|&(file, generation, store)| Command::RetireReplica {
-                    file,
-                    generation,
-                    store,
-                    allow_last: false,
-                })
-                .collect();
+            let cmds = {
+                let c = self.conn()?;
+                chunk
+                    .iter()
+                    .map(|&(file, generation, store)| {
+                        query::retirement(&c, file, generation, store, false)
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql)?
+            };
             match self.vfs.data().meta().propose(Command::Batch(cmds)).await? {
                 nest_meta::Reply::Batch(rs) => {
                     for (r, &(file, _, _)) in rs.into_iter().zip(chunk) {

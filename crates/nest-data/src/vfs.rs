@@ -4335,14 +4335,8 @@ impl Vfs {
         generation: Generation,
         store: nest_types::StoreId,
     ) -> NestResult<()> {
-        self.propose(Command::RetireReplica {
-            file,
-            generation,
-            store,
-            allow_last: false,
-        })
-        .await
-        .map(|_| ())
+        let cmd = self.q(|c| query::retirement(c, file, generation, store, false))?;
+        self.propose(cmd).await.map(|_| ())
     }
 
     /// Remove `store`'s copy of `file` (refused for the last live copy).
@@ -4360,13 +4354,8 @@ impl Vfs {
         if !self.q(|c| query::has_live_replica(c, file, a.generation, me_store))? {
             return Ok(false);
         }
-        self.propose(Command::RetireReplica {
-            file,
-            generation: a.generation,
-            store: me_store,
-            allow_last: false,
-        })
-        .await?;
+        let cmd = self.q(|c| query::retirement(c, file, a.generation, me_store, false))?;
+        self.propose(cmd).await?;
         Ok(true)
     }
 

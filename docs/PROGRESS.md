@@ -3,6 +3,12 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Unreleased, replica listings (#1360, ADR-107)
+
+Retirement checks the listing identity after all members confirm support.
+Schema 4 prevents an in-place downgrade. Pre-activation Raft snapshots
+remain readable by schema 3 hosts.
+
 ## 2026-12-26 — Version 0.10.3: release notes
 
 Reads that wait for a host no longer stop everything else on the same CPU,

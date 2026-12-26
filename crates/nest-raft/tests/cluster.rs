@@ -310,3 +310,39 @@ async fn duplicate_requests_apply_once() {
         assert_eq!(count, 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_gate_includes_learners_and_survives_restart() {
+    let mut c = Cluster::new(3, 100).await;
+    let leader = c.wait_leader().await;
+    let m = c.nodes[&leader].meta.clone();
+    m.add_node(NodeId(4), String::new(), false).await.unwrap();
+    let follower = &c.nodes[&(leader % 3 + 1)].meta;
+    follower.barrier().await.unwrap();
+    assert!(!follower.ensure_listing_ids().await);
+    assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
+    m.remove_node(NodeId(4)).await.unwrap();
+    // Simulate an old but reachable member rejecting an unknown RPC.
+    use futures::FutureExt;
+    let other = &c.nodes[&((leader + 1) % 3 + 1)].rpc;
+    let handler = other
+        .register(
+            nest_rpc::service::META,
+            Arc::new(|_: NodeId, _: bytes::Bytes| {
+                async { Err("unknown request".to_owned()) }.boxed()
+            }),
+        )
+        .unwrap();
+    assert!(!follower.ensure_listing_ids().await);
+    other.register(nest_rpc::service::META, handler);
+    assert!(follower.ensure_listing_ids().await);
+    c.converge().await;
+    for n in c.nodes.values() {
+        assert!(query::listing_ids_enabled(&n.meta.open_reader().unwrap()).unwrap());
+    }
+    assert!(m.add_node(NodeId(4), String::new(), false).await.is_err());
+    let id = follower.id().0;
+    c.stop(id).await;
+    c.restart(id).await;
+    assert!(c.nodes[&id].meta.ensure_listing_ids().await);
+}

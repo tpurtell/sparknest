@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// Bumped whenever the schema changes. Snapshots carry the version so a node
 /// never installs a snapshot it cannot read.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Migrations from version N to N+1, applied in order at open.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -33,6 +33,21 @@ CREATE TABLE IF NOT EXISTS groups (
     name    TEXT PRIMARY KEY,
     members TEXT NOT NULL
 ) WITHOUT ROWID;
+"#,
+    ),
+    (
+        3,
+        r#"
+-- All pre-activation listings start at zero. The replicated barrier
+-- creates the counter, so differing upgrade dates cannot affect it.
+ALTER TABLE replicas ADD COLUMN listing INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER stamp_listing AFTER INSERT ON replicas
+WHEN EXISTS (SELECT 1 FROM kv WHERE k='listing_id')
+BEGIN
+    UPDATE kv SET v=v+1 WHERE k='listing_id';
+    UPDATE replicas SET listing=(SELECT v FROM kv WHERE k='listing_id')
+      WHERE file=NEW.file AND gen=NEW.gen AND store=NEW.store;
+END;
 "#,
     ),
 ];
@@ -179,7 +194,8 @@ pub fn open_read(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn init(conn: &Connection) -> rusqlite::Result<()> {
+/// Run the same migrations on a restored database as on startup.
+pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match version {
         0 => {
@@ -206,6 +222,18 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
             )),
         )),
     }
+}
+
+/// While older members may still receive a snapshot, export the actual
+/// v3 schema. Only called on the private VACUUM output, never live state.
+pub fn prepare_snapshot(conn: &Connection) -> rusqlite::Result<()> {
+    if !crate::query::listing_ids_enabled(conn)? {
+        conn.execute_batch(
+            "BEGIN; DROP TRIGGER stamp_listing;
+            ALTER TABLE replicas DROP COLUMN listing; PRAGMA user_version=3; COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

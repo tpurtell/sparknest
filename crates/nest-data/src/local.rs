@@ -1298,10 +1298,8 @@ impl DataNode {
     }
 
     /// Retire one lost copy, holding its claim until the answer is here,
-    /// however long that takes: nobody puts the copy back before. That holds
-    /// within this process and while the request is remembered; a request
-    /// left over from before a restart, or older than that, could still hit
-    /// a restored copy (#1360).
+    /// however long that takes. On upgraded clusters the listing identity
+    /// also fences delayed requests across restart and dedup pruning.
     async fn retire_lost(&self, store: StoreId, k: ObjectKey) {
         if !self.lost(store, k) {
             return;
@@ -1331,6 +1329,13 @@ impl DataNode {
     ) -> Option<nest_types::NestResult<Claim>> {
         let k = claim.key();
         let mut stop = self.stopping.subscribe();
+        self.meta().ensure_listing_ids().await;
+        let retire = match self
+            .with_reader(|c| query::retirement(c, k.file, k.generation, store, allow_last))
+        {
+            Ok(cmd) => cmd,
+            Err(e) => return Some(Err(nest_types::NestError::Io(e.to_string()))),
+        };
         #[cfg(debug_assertions)]
         {
             let hook = self.before_retire.0.lock().unwrap().take();
@@ -1338,12 +1343,6 @@ impl DataNode {
                 f();
             }
         }
-        let retire = nest_meta::Command::RetireReplica {
-            file: k.file,
-            generation: k.generation,
-            store,
-            allow_last,
-        };
         tokio::select! {
             biased;
             // Unanswered: this process never touches the key again.

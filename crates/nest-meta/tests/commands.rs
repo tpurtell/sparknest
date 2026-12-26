@@ -661,6 +661,7 @@ fn stores_register() {
 #[test]
 fn a_host_adopts_an_archive_and_the_archive_is_gone() {
     let mut db = Db::new();
+    db.ok(Command::EnableListingIds);
     let reg =
         |db: &mut Db, name: &str, class, node: Option<u64>| match db.ok(Command::RegisterStore {
             name: name.into(),
@@ -733,13 +734,11 @@ fn a_host_adopts_an_archive_and_the_archive_is_gone() {
     ));
     // (Each file also has the copy its writer, node 1, made.)
     assert_eq!(db.stores(a), vec![1, nas.0]);
-    db.ok(Command::RetireReplica {
-        file: b,
-        generation: Generation(1),
-        store: host,
-        allow_last: false,
-    });
+    db.ok(query::retirement(&db.c, b, Generation(1), host, false).unwrap());
 
+    let prior = query::listing(&db.c, b, Generation(1), nas)
+        .unwrap()
+        .unwrap();
     // Adopted: every copy is the host's, the archive is gone, and nothing
     // asks anyone to delete an object.
     let (r, fx) = db.run(Command::AdoptStore {
@@ -755,6 +754,12 @@ fn a_host_adopts_an_archive_and_the_archive_is_gone() {
         }]
     );
     assert_eq!(db.stores(a), vec![1, host.0]);
+    assert!(
+        query::listing(&db.c, b, Generation(1), host)
+            .unwrap()
+            .unwrap()
+            > prior
+    );
     assert_eq!(db.stores(b), vec![1, host.0]);
     assert!(query::stores(&db.c).unwrap().iter().all(|s| s.id != nas));
     assert_eq!(
@@ -974,4 +979,56 @@ fn rename_in(db: &mut Db, dir: FileId, from: &str, to: &str) {
         flags: RenameFlags::default(),
         now,
     });
+}
+
+#[test]
+fn listing_activation_fences_legacy_requests_and_preserves_disk_finalize() {
+    let mut db = Db::new();
+    let f = db.file(ROOT, "f", 1, 4);
+    let primary = NodeId(1).live_store();
+    let old = query::retirement(&db.c, f.id, f.generation, primary, true).unwrap();
+    db.ok(Command::EnableListingIds);
+    assert_eq!(db.run(old), (Err(NestError::Stale), vec![]));
+    let a = db.create(ROOT, "a", 1);
+    let disk = NodeId(1).disk_store(1);
+    let now = db.now();
+    let batch = Command::Batch(vec![
+        Command::Finalize {
+            file: a.id,
+            epoch: a.epoch,
+            size: 2,
+            mtime: now,
+            now,
+        },
+        Command::PublishReplica {
+            file: a.id,
+            generation: a.generation,
+            store: disk,
+        },
+        Command::RetireReplica {
+            file: a.id,
+            generation: a.generation,
+            store: primary,
+            allow_last: true,
+        },
+    ]);
+    assert!(matches!(db.ok(batch.clone()),Reply::Batch(r) if r.iter().all(Result::is_ok)));
+    assert_eq!(db.stores(a.id), vec![disk.0]);
+    let stamp = |db: &Db, store| {
+        query::listing(&db.c, a.id, a.generation, store)
+            .unwrap()
+            .unwrap()
+    };
+    let id = stamp(&db, disk);
+    assert!(id > 0);
+    db.ok(Command::EnableListingIds);
+    db.ok(Command::PublishReplica {
+        file: a.id,
+        generation: a.generation,
+        store: primary,
+    });
+    assert!(stamp(&db, primary) > id);
+    db.ok(batch);
+    assert_eq!(stamp(&db, disk), id);
+    assert!(stamp(&db, primary) > id);
 }

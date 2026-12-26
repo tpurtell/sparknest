@@ -406,6 +406,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             }
             let mut c = db.lock();
             c.restore(MAIN_DB, &incoming, None::<fn(rusqlite::backup::Progress)>)?;
+            nest_meta::schema::init(&c)?;
             c.execute_batch(SM_SCHEMA)?;
             let fp = snap_dir.join(format!("snapshot-{id}.sqlite"));
             std::fs::rename(&incoming, &fp).map_err(|e| {
@@ -467,6 +468,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             src.execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
             drop(src);
             let c = Connection::open(&tmp)?;
+            nest_meta::schema::prepare_snapshot(&c)?;
             let (last, _) = read_applied(&c)?;
             let id = format!(
                 "{}-{}-{:08x}",
@@ -582,4 +584,143 @@ async fn compact_now_retries_after_an_older_build_finishes() {
     assert!(n.metrics().purged.unwrap().index() >= target);
     n.shutdown().await;
     rpc.shutdown();
+}
+
+#[tokio::test]
+async fn delayed_retirement_cannot_remove_a_restored_listing() {
+    use crate::Vote;
+    use nest_meta::{Command, query};
+    use nest_types::{FileId, Generation, NestError, NodeId, StoreId, Timestamp};
+    let node = NodeId(1);
+    let file = FileId(2);
+    let generation = Generation(1);
+    let store = StoreId(1);
+    let listing = |c: &Connection| query::listing(c, file, generation, store).unwrap().unwrap();
+    let entry = |index, seq, cmd| Entry {
+        log_id: LogId::new(*Vote::new_committed(1, 1).leader_id(), index),
+        payload: EntryPayload::Normal(Request {
+            client: 1,
+            seq,
+            cmd,
+        }),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let open = || StateMachine::open(dir.path(), node, Arc::new(|_: &SmEvent| {})).unwrap();
+    let mut sm = open();
+    let backup = Command::PublishReplica {
+        file,
+        generation,
+        store: StoreId(2),
+    };
+    apply_entries(
+        node,
+        &mut sm.db.lock(),
+        vec![
+            entry(0, 0, Command::ReserveFileIds { count: 1 }),
+            entry(
+                1,
+                1,
+                Command::Import {
+                    parent: FileId::ROOT,
+                    name: b"f".to_vec(),
+                    file,
+                    perm: 0o600,
+                    size: 1,
+                    mtime: Timestamp(1),
+                    node,
+                    sealed: false,
+                    now: Timestamp(1),
+                },
+            ),
+            entry(2, 2, backup),
+        ],
+    )
+    .unwrap();
+
+    // A mixed cluster still sends snapshots a 0.10.2 host can open.
+    let snap = sm
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
+    let incoming = dir.path().join("incoming");
+    std::fs::copy(&snap.snapshot.0, &incoming).unwrap();
+    assert_eq!(
+        Connection::open(&incoming)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    sm.install_snapshot(&snap.meta, SnapshotFile(incoming))
+        .await
+        .unwrap();
+    assert_eq!(listing(&sm.db.lock()), 0);
+
+    let old = Command::RetireListing {
+        file,
+        generation,
+        store,
+        allow_last: true,
+        listing: 0,
+    };
+    let (responses, _, _) = apply_entries(
+        node,
+        &mut sm.db.lock(),
+        vec![
+            entry(3, 3, Command::EnableListingIds),
+            entry(4, 4, old.clone()),
+            entry(
+                5,
+                5,
+                Command::PublishReplica {
+                    file,
+                    generation,
+                    store,
+                },
+            ),
+            entry(
+                6,
+                6,
+                Command::RetireListing {
+                    file,
+                    generation,
+                    store: StoreId(2),
+                    allow_last: false,
+                    listing: 0,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(responses.iter().all(|r| r.0.is_ok()));
+    let restored = listing(&sm.db.lock());
+    assert_ne!(restored, 0);
+    drop(sm);
+    let sm = open();
+    let mut c = sm.db.lock();
+    // First arrival of a different request held before append across restart.
+    let (r, fx, _) = apply_entries(node, &mut c, vec![entry(7, 7, old.clone())]).unwrap();
+    assert_eq!(r[0].0, Err(NestError::Stale));
+    assert!(fx.is_empty());
+    let end = (DEDUP_WINDOW as u64 / 1024 + 1) * 1024;
+    for start in (8..=end).step_by(4096) {
+        let blanks = (start..=(start + 4095).min(end))
+            .map(|i| Entry {
+                log_id: LogId::new(*Vote::new_committed(1, 1).leader_id(), i),
+                payload: EntryPayload::Blank,
+            })
+            .collect();
+        apply_entries(node, &mut c, blanks).unwrap();
+    }
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM sm_dedup", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let (r, fx, _) = apply_entries(node, &mut c, vec![entry(end + 1, 4, old)]).unwrap();
+    assert_eq!(r[0].0, Err(NestError::Stale));
+    assert!(fx.is_empty());
+    assert_eq!(listing(&c), restored);
 }
