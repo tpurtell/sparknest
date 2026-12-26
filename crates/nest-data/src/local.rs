@@ -155,7 +155,8 @@ pub struct DataNode {
     /// Set once this node has passed a leader read barrier after start:
     /// before that its view may predate invalidations and it serves nothing.
     caught_up: std::sync::atomic::AtomicBool,
-    /// Set once `spawn_first_check` is past its wait.
+    /// Set once `spawn_first_check` is past its wait, or a crashed host is
+    /// admitted: from then on a snapshot is reconciled when it arrives.
     checked: std::sync::atomic::AtomicBool,
     /// False while a host that crashed is being checked (fsck): it serves
     /// nothing until admitted.
@@ -792,6 +793,8 @@ impl DataNode {
 
     /// Start serving (after the recovery fsck of a host that crashed).
     pub fn admit(&self) {
+        // The fsck was its first check; a later snapshot gets its own.
+        self.checked.store(true, Ordering::SeqCst);
         self.admitted.store(true, Ordering::SeqCst);
     }
 
@@ -1230,8 +1233,13 @@ impl DataNode {
     /// Whether a copy found missing has been put there since, or its disk
     /// cannot tell now (a long list takes a while to report).
     fn back(&self, store: StoreId, k: ObjectKey) -> bool {
-        self.store_for(store)
-            .is_none_or(|s| s.size(k).is_ok_and(|n| n > 0))
+        let Some(st) = self.store_for(store) else {
+            return true;
+        };
+        match self.with_reader(|c| query::getattr(c, k.file)) {
+            Ok(a) => !gone(st.size(k), a.map_or(0, |a| a.size)),
+            Err(_) => true,
+        }
     }
 
     /// Metadata says we hold these copies but the disk does not: stop
@@ -1344,6 +1352,15 @@ pub fn pick_by_room(room: &[(StoreId, u64)], policy: nest_types::NewFiles, roll:
                 .expect("some room")
                 .0
         }
+    }
+}
+
+/// Whether a listed copy is gone: its object is not there, or has none of
+/// the file's `size` bytes. A disk that fails to answer proves neither.
+fn gone(found: std::io::Result<u64>, size: u64) -> bool {
+    match found {
+        Ok(n) => n == 0 && size > 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -1501,7 +1518,7 @@ async fn worker(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_by_room;
+    use super::{gone, pick_by_room};
     use nest_types::{NewFiles, StoreId};
 
     #[test]
@@ -1526,6 +1543,23 @@ mod tests {
             pick_by_room(&[(StoreId(1), 0), (StoreId(2), 0)], NewFiles::Weighted, 0.5),
             StoreId(1)
         );
+    }
+
+    #[test]
+    fn only_an_absent_or_empty_object_is_gone() {
+        use std::io::{Error, ErrorKind};
+        assert!(gone(Err(ErrorKind::NotFound.into()), 10));
+        assert!(gone(Err(ErrorKind::NotFound.into()), 0));
+        assert!(gone(Ok(0), 10));
+        assert!(!gone(Ok(0), 0), "an empty file's copy is empty");
+        assert!(!gone(Ok(4), 10), "some bytes: for fsck");
+        assert!(!gone(Ok(10), 10));
+        for e in [libc_eio(), ErrorKind::PermissionDenied.into()] {
+            assert!(!gone(Err(e), 10), "a disk error proves nothing");
+        }
+        fn libc_eio() -> Error {
+            Error::from_raw_os_error(5)
+        }
     }
 
     #[test]

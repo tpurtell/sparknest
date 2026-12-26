@@ -419,10 +419,13 @@ impl ObjectStore {
                     tracing::warn!(path = %e.path().display(), "unrecognized file in object store");
                     continue;
                 };
-                out.push(ObjectInfo {
-                    key,
-                    size: e.metadata()?.len(),
-                });
+                let size = match e.metadata() {
+                    Ok(m) => m.len(),
+                    // Removed since the directory was read.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                out.push(ObjectInfo { key, size });
             }
         }
         out.sort_by_key(|o| o.key);

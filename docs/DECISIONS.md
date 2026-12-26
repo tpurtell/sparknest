@@ -3930,11 +3930,14 @@ allowed (#1342).
    deleting) waits until the host has applied what was committed when a
    leader first answered. That target does not move. Then the disk is
    compared with the metadata once more and missing copies are retired.
-   Reads do not wait for this. A crashed host has its fsck (ADR-027).
+   Reads do not wait for this. A host that crashed has its fsck instead
+   (ADR-027) and is admitted after it. From then on, on every host, a
+   snapshot that arrives is followed by the same comparison.
 2. A working object is created only while the host owns that generation.
 3. A copy counts as missing if its object is not there, or is empty while
    the file is not. Any other wrong size is left to fsck, which keeps the
-   bytes when no other copy is listed.
+   bytes when no other copy is listed. A disk that answers with an error
+   proves nothing: the copy stays listed.
 
 **Not covered.** The last-copy check still trusts the list, so a copy on a
 host that is off, or wiped and not back yet, counts.

@@ -498,6 +498,38 @@ async fn reconcile_leaves_unfinished_objects_alone() {
     assert_eq!(read(&c, 1, old.id).await, b"X123");
 }
 
+/// A host that crashed has its fsck in place of the first check. A snapshot
+/// that reaches it later, while it runs, must be reconciled all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn crashed_node_reports_lost_replicas_after_a_later_snapshot() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 1, "big.bin", b"0123456789").await;
+    replicate(&c, &a, 1, 3).await;
+    c.converge().await;
+    c.power_loss(3, None).await;
+    c.restart(3).await; // returns once its fsck is done and it is admitted
+    assert!(c.node(3).recovery.is_some(), "a crash start");
+    assert_eq!(listed(&c, a.id), [1, 3], "its copy was fine");
+
+    c.partition(&[3], &[1, 2]);
+    c.eventually("a leader without node 3", Duration::from_secs(8), |c| {
+        c.node(1).meta.leader().is_some_and(|l| l != NodeId(3))
+    })
+    .await;
+    let key = ObjectKey::new(a.id, a.generation);
+    std::fs::remove_file(c.node(3).data.store().path(key)).unwrap();
+    for i in 0..20 {
+        let r = c.node(1).meta.propose(mkdir(&format!("d{i}"))).await;
+        r.unwrap();
+    }
+    let leader = c.node(1).meta.leader().unwrap().0;
+    c.node(leader).meta.compact_now().await.unwrap();
+    assert!(c.node(3).meta.metrics().snapshot.is_none());
+    c.heal();
+    real_copy_survives(&c, &a, "big.bin").await;
+    assert!(c.node(3).meta.metrics().snapshot.is_some(), "by a snapshot");
+}
+
 /// Write and remove a file through node `on`; the object goes too.
 async fn write_and_remove(c: &TestCluster, on: u64, name: &str) -> NestResult<()> {
     let v = &c.node(on).vfs;
