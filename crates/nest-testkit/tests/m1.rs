@@ -399,14 +399,23 @@ async fn wiped_host_catches_up_after_purge_beyond_one_replication_window() {
     }
     let last = c.node(leader).meta.applied_index();
     let raft = c.node(leader).meta.raft().clone();
-    raft.trigger().snapshot().await.unwrap();
-    raft.wait(Some(Duration::from_secs(10)))
-        .metrics(
-            |m| m.snapshot.is_some_and(|s| s.index >= last),
-            "snapshot covers stopped node's backlog",
-        )
-        .await
-        .unwrap();
+    // A trigger is dropped while an automatic snapshot is being built.
+    let mut covered = false;
+    for _ in 0..50 {
+        raft.trigger().snapshot().await.unwrap();
+        covered = raft
+            .wait(Some(Duration::from_millis(500)))
+            .metrics(
+                |m| m.snapshot.is_some_and(|s| s.index >= last),
+                "snapshot covers stopped node's backlog",
+            )
+            .await
+            .is_ok();
+        if covered {
+            break;
+        }
+    }
+    assert!(covered, "no snapshot covers {last}");
     c.node(leader)
         .meta
         .raft()
