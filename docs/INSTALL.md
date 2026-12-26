@@ -210,9 +210,9 @@ or when a release changes the Raft format:
 - **How to see it:** `nest cluster ls` on a fabric host does not list the
   off-grid host. Its own log repeats "recovery: still waiting to reach the
   cluster".
-- **Add it again:** run this once for each missing off-grid host, on a
-  running fabric host (raptor, say). ID is the host's `node.id` in its
-  `node.toml`:
+- **Restarting the host does not help then.** Add it again: run this once for
+  each missing off-grid host, on a running fabric host (raptor, say). ID is
+  the host's `node.id` in its `node.toml`:
 
       nest cluster add ID IP:7400 --offgrid   # its LAN address
       nest cluster add ID --offgrid           # behind NAT: it dials in

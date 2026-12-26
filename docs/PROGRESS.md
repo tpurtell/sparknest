@@ -111,7 +111,8 @@ upgraded one at a time from 0.10.3, and can go back, until
 - A host that missed a re-found because it was cut off, started before the
   others, or came back wiped no longer stays outside: once the cluster runs,
   its daemon ends with an error, is started again by systemd, and joins
-  (#1406, ADR-114).
+  (#1406, ADR-114). This is for fabric hosts. Off-grid hosts also have to be
+  added again, see "Known limits".
 
 ### Order of the upgrade (ADR-113)
 
@@ -148,6 +149,12 @@ stays in `pre-refound-*` or `pre-join-*`.
 
 Known limits:
 
+- After a power cut on all hosts, off-grid hosts (no vote) stay outside the
+  re-founded cluster, and a restart does not help (#1422). 0.10.3 has the same
+  fault. Run on a running fabric host, once for each off-grid host:
+  `nest cluster add ID IP:7400 --offgrid`, or without the address for a host
+  behind NAT: `nest cluster add ID --offgrid`. Its files are intact. See
+  INSTALL.md, "Off-grid hosts after a power cut on all hosts".
 - While hosts still run 0.10.3, a new host cannot ask them: it refuses to
   evict a copy whose other holders are all on 0.10.3. Upgrade those first,
   or evict afterwards. Hosts on 0.10.3 evict as before, without asking. An
