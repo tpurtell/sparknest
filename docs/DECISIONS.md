@@ -4116,3 +4116,54 @@ fails can still serve the same range from another host. Try the remote
 holders once in read order and require the planned generation and exact
 length. This can cost an extra network hop. A lost source still ends the
 load. There is no new message or source replacement protocol.
+
+## ADR-111 — A recovery stays pending until it is done (2026-12-26, amends ADR-026 and ADR-027)
+
+`run.json` took the new boot id at the start of the recovery from a host
+crash. A daemon that ended on the way looked like a plain daemon crash at
+its next start, and skipped the rest: it stayed outside the cluster, served
+objects nobody had checked, or was held as a new host (ADR-090).
+
+1. **The marker stays pending** until the recovery fsck is done. It then
+   names no boot (`"boot_id": "recovery pending"`), so 0.10.3 takes it for a
+   host crash too. A clean stop does not end it. The new field `recovery`
+   says how far it came; each change is written down before it is made.
+2. **`set_aside`**: the Raft state may have been moved away. Having no
+   metadata then does not make this a first start, and objects the metadata
+   does not know are kept in `/.lost+found`, also after a restart.
+3. **`founding`**: the plan whose seed this host is. It carries on with that
+   plan at its next start, unless a cluster runs. The others need not write
+   it down: a restarted host takes part again in a plan its peers have
+   committed, if the seed host is at it, or is the restarted host itself.
+   A host that is committed to a plan does not count towards another one.
+4. **`raft_sound`**: the boot in which the Raft state was renewed, or had
+   caught up. If only the daemon ends after that, the host goes on with its
+   Raft state and is there for a majority; the fsck is still to come.
+5. **Every step can be run again.** Seed and metadata appear by rename,
+   whole or not at all. A leader ends a change of voters that was left
+   between its two steps. Until then the old voters are needed as well, and
+   in a group being founded that is one host.
+6. **A host that waits for a plan the others have given up** (its seed host
+   is gone, a majority was restarted and re-founded) looks every 2 s for a
+   running cluster of another incarnation, ends with an error and joins when
+   systemd starts it again.
+7. **The schema is checked first**: metadata of a newer release is refused
+   before the marker, the port or any file is touched, and a seed of a newer
+   release before it is installed.
+
+**Consequence.** Before it has caught up once, a crashed host waits for a
+running cluster or a majority of recovering hosts, however often its daemon
+is restarted. Restarting it twice used to skip that, at the risk of losing
+committed entries.
+
+**Going back to 0.10.3 while a recovery is pending** works before the state
+is set aside and once the group is founded. In between, 0.10.3 knows no way
+on, as before: let the recovery finish first.
+
+**Not covered.** A seed host that is gone for good still leaves the others
+waiting until their daemons are restarted. Which metadata seeds a plan is
+still decided by the applied position alone.
+
+`tests/recovery_killed.rs` kills real processes at every step: the seed
+host, another one, or all of them; with three hosts and with a bare
+majority; with a second power cut; and while joining a running cluster.

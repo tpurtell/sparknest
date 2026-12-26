@@ -173,6 +173,22 @@ pub fn open_write(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// Whether this build can open the metadata at `path`, asked without
+/// changing it. A missing or unreadable file passes: it has no newer schema.
+pub fn check(path: &Path) -> Result<(), String> {
+    let version = open_read(path)
+        .and_then(|c| c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))
+        .unwrap_or(0);
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "{} has metadata schema {version}, this release knows up to {SCHEMA_VERSION}: \
+             start a newer release here",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Open an in-memory database (tests, snapshot staging).
 pub fn open_memory() -> rusqlite::Result<Connection> {
     let conn = Connection::open_in_memory()?;
@@ -236,6 +252,31 @@ pub(crate) fn enable_listings(c: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_schema_is_refused_also_from_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, cut) = (
+            dir.path().join("meta.sqlite"),
+            dir.path().join("cut.sqlite"),
+        );
+        check(&p).unwrap();
+        let c = open_write(&p).unwrap();
+        check(&p).unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        // As a power cut leaves it: a WAL that was not checkpointed.
+        std::fs::copy(&p, &cut).unwrap();
+        std::fs::copy(
+            dir.path().join("meta.sqlite-wal"),
+            dir.path().join("cut.sqlite-wal"),
+        )
+        .unwrap();
+        for f in [&p, &cut] {
+            let e = check(f).unwrap_err();
+            assert!(e.contains(&format!("schema {}", SCHEMA_VERSION + 1)), "{e}");
+        }
+    }
 
     #[test]
     fn version_1_databases_migrate_in_place() {

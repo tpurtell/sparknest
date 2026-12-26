@@ -143,6 +143,7 @@ pub(super) fn watch_preferred(node: &Arc<MetaNode>) {
                 ready_since = None;
                 continue;
             }
+            n.finish_joint().await;
             let Some(p) = n.preferred_leader().await else {
                 ready_since = None;
                 continue;

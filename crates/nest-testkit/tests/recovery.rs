@@ -215,3 +215,53 @@ async fn host_absent_during_refound_joins_the_new_incarnation() {
     assert!(c.lookup(3, FileId::ROOT, "during").is_some());
     assert_eq!(read_all(&c, 3, f).await, b"before");
 }
+
+/// Metadata of a newer release after a power cut on every host: refused
+/// before the recovery touches anything (#1381). The newer release, or this
+/// one once the metadata is one it knows, then recovers as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn metadata_of_a_newer_release_is_refused_untouched() {
+    let mut c = ready(3).await;
+    let f = write_file(&c, 1, "kept").await;
+    let schema = |c: &TestCluster, i, v: Option<i64>| -> i64 {
+        let db = rusqlite::Connection::open(c.state_dir(i).join("meta.sqlite")).unwrap();
+        if let Some(v) = v {
+            db.pragma_update(None, "user_version", v).unwrap();
+        }
+        db.pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    let mut ours = 0;
+    let files = |c: &TestCluster, i| {
+        let mut l: Vec<_> = std::fs::read_dir(c.state_dir(i))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        l.sort();
+        let marker = std::fs::read_to_string(c.state_dir(i).join("run.json")).unwrap();
+        (l, marker)
+    };
+    let mut before = vec![];
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+        ours = schema(&c, i, None);
+        schema(&c, i, Some(99));
+        before.push(files(&c, i));
+    }
+    for i in 1..=3 {
+        let e = tokio::time::timeout(Duration::from_secs(5), c.try_restart(i))
+            .await
+            .expect("refused at once")
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("metadata schema 99"), "{e:#}");
+        assert_eq!(files(&c, i), before[i as usize - 1], "n{i}");
+    }
+    for i in 1..=3 {
+        schema(&c, i, Some(ours));
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    assert!(c.node(1).prior.dirty());
+    c.wait_leader().await;
+    c.converge().await;
+    assert_eq!(read_all(&c, 3, f).await, b"kept");
+}

@@ -40,13 +40,14 @@ pub fn refound_of(c: &Connection) -> Option<String> {
 /// bookkeeping cleared, marked with this build's Raft format and `refound`.
 /// Returns its SHA-256 (hex).
 pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
-    let _ = std::fs::remove_file(out);
+    let tmp = out.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
     {
         let src = Connection::open_with_flags(meta, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        src.execute("VACUUM INTO ?1", params![out.to_string_lossy()])?;
+        src.execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
     }
     {
-        let c = Connection::open(out)?;
+        let c = Connection::open(&tmp)?;
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
              DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id');
@@ -63,7 +64,19 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         // Rollback journal while we hold it: one self-contained file.
         c.pragma_update(None, "journal_mode", "DELETE")?;
     }
+    put(&tmp, out)?;
     sha256_file(out)
+}
+
+/// Sync `tmp` and rename it to `to`, so that `to` is there whole or not at
+/// all.
+pub fn put(tmp: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::File::open(tmp)?.sync_all()?;
+    std::fs::rename(tmp, to)?;
+    match to.parent() {
+        Some(d) => std::fs::File::open(d)?.sync_all(),
+        None => Ok(()),
+    }
 }
 
 pub fn sha256_file(p: &Path) -> anyhow::Result<String> {
@@ -83,7 +96,8 @@ pub fn sha256_file(p: &Path) -> anyhow::Result<String> {
 }
 
 /// Move this host's Raft and metadata state aside (kept for inspection) and
-/// install `seed` as its metadata. Objects are untouched.
+/// install `seed` as its metadata. Objects are untouched. Run again after
+/// it was interrupted, it does the rest.
 pub fn install(dir: &Path, seed: &Path, refound: &str) -> anyhow::Result<PathBuf> {
     let aside = dir.join(format!("pre-refound-{refound}"));
     std::fs::create_dir_all(&aside)?;
@@ -99,19 +113,30 @@ pub fn install(dir: &Path, seed: &Path, refound: &str) -> anyhow::Result<PathBuf
         let p = dir.join(name);
         if p.exists() {
             std::fs::rename(&p, aside.join(name))?;
+            crate::step::at(name);
         }
     }
-    std::fs::copy(seed, dir.join("meta.sqlite"))?;
-    std::fs::File::open(dir.join("meta.sqlite"))?.sync_all()?;
-    std::fs::File::open(dir)?.sync_all()?;
+    crate::step::at("moved aside");
+    let tmp = dir.join("meta.sqlite.tmp");
+    std::fs::copy(seed, &tmp)?;
+    put(&tmp, &dir.join("meta.sqlite"))?;
     Ok(aside)
 }
 
 /// Move this host's Raft and metadata state aside so it can join an
 /// existing cluster empty (the leader sends a snapshot).
 pub fn discard(dir: &Path, why: &str) -> anyhow::Result<PathBuf> {
-    let aside = dir.join(format!("pre-{why}-{}", std::process::id()));
-    std::fs::create_dir_all(&aside)?;
+    // A folder of its own each time: one that was interrupted, or an
+    // earlier process with this id, may have left one.
+    let mut n = std::process::id() as u64;
+    let aside = loop {
+        let aside = dir.join(format!("pre-{why}-{n}"));
+        match std::fs::create_dir(&aside) {
+            Ok(()) => break aside,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     for name in [
         "raft.sqlite",
         "raft.sqlite-wal",
@@ -124,6 +149,7 @@ pub fn discard(dir: &Path, why: &str) -> anyhow::Result<PathBuf> {
         let p = dir.join(name);
         if p.exists() {
             std::fs::rename(&p, aside.join(name))?;
+            crate::step::at(name);
         }
     }
     Ok(aside)

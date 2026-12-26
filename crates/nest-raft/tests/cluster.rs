@@ -409,3 +409,63 @@ async fn stalled_voter_add_prevents_activation_but_not_other_membership_changes(
     m.remove_node(NodeId(4)).await.unwrap();
     m.activate_listings().await.unwrap();
 }
+
+/// The host that founds a group ends between the two steps that make the
+/// others voters (#1381): whoever leads finishes the change, or the founder
+/// stays needed for every majority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_interrupted_change_of_voters_is_finished() {
+    let mut c = Cluster {
+        dir: tempfile::tempdir().unwrap(),
+        addrs: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        snapshot_every: 100_000,
+    };
+    for id in 1..=3 {
+        c.start(id, "127.0.0.1:0".parse().unwrap()).await;
+    }
+    let node = |id: u64, c: &Cluster| BasicNode {
+        addr: c.addrs[&id].to_string(),
+    };
+    let one = c.nodes[&1].meta.clone();
+    assert!(
+        one.bootstrap(BTreeMap::from([(1, node(1, &c))]))
+            .await
+            .unwrap()
+    );
+    c.wait_leader().await;
+    for id in 2..=3 {
+        one.raft()
+            .add_learner(id, node(id, &c), true)
+            .await
+            .unwrap();
+    }
+    let configs = |m: &Arc<MetaNode>| {
+        let m = m.metrics().committed_membership_config;
+        m.membership().get_joint_config().len()
+    };
+    let raft = one.raft().clone();
+    let change = tokio::spawn(async move {
+        let all = openraft::ChangeMembers::AddVoterIds([1, 2, 3].into());
+        raft.change_membership(all, false).await
+    });
+    let effective = |m: &Arc<MetaNode>| m.metrics().membership_config;
+    while effective(&one).membership().get_joint_config().len() == 1 {
+        tokio::task::yield_now().await;
+    }
+    change.abort();
+    assert!(change.await.unwrap_err().is_cancelled());
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let mut joint = false;
+    loop {
+        let m = one.metrics().committed_membership_config;
+        joint |= configs(&one) == 2;
+        if joint && configs(&one) == 1 && m.membership().voter_ids().count() == 3 {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "still {m:?}, {joint}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    c.stop(1).await;
+    c.wait_leader().await;
+}

@@ -21,8 +21,14 @@
 //! majority of members accepted. Hosts that do not answer HELLO (an older
 //! build still running Raft, or down) never count, so an accidental upgrade
 //! of a minority waits instead of taking the cluster.
+//!
+//! A daemon may end at any point of this and start again (ADR-111). The host
+//! whose metadata seeds a plan writes the plan down before it changes
+//! anything and carries on with it; every other host takes part again in the
+//! plan its peers are carrying out, or joins the cluster once that runs.
 
 use crate::config::Config;
+use crate::runstate::RunState;
 use anyhow::Context;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -113,19 +119,34 @@ pub struct Hello {
 }
 
 impl Hello {
-    pub fn register(rpc: &Rpc, phase: Phase, incarnation: Option<String>) -> Hello {
+    /// `founding`: the plan this host was founding the group of when it
+    /// ended. The others must hear of it with the first answer, or they
+    /// could agree on another one.
+    pub fn register(
+        rpc: &Rpc,
+        phase: Phase,
+        incarnation: Option<String>,
+        founding: Option<&Plan>,
+    ) -> Hello {
         let h = Hello {
             st: Arc::new(Mutex::new(State {
                 phase,
                 incarnation,
-                accepted: None,
-                committed: false,
+                accepted: founding.map(|p| (p.clone(), Instant::now())),
+                committed: founding.is_some(),
                 seed: None,
                 meta: None,
             })),
         };
         rpc.register(service::HELLO, Arc::new(h.clone()));
         h
+    }
+
+    /// Take part again in `plan`, which the others have committed.
+    fn adopt(&self, plan: &Plan) {
+        let mut st = self.st.lock();
+        st.accepted = Some((plan.clone(), Instant::now()));
+        st.committed = true;
     }
 
     /// Raft is up: report the leader from now on.
@@ -263,25 +284,28 @@ pub struct Local {
     pub disk: Found,
     pub applied: Option<(u64, u64)>,
     pub incarnation: Option<String>,
+    /// A recovery that was interrupted had set the state aside.
+    pub set_aside: bool,
+}
+
+/// The re-found the metadata in `dir` descends from.
+fn incarnation(dir: &Path) -> Option<String> {
+    let c = nest_meta::open_read(&dir.join("meta.sqlite")).ok()?;
+    nest_raft::seed::refound_of(&c)
 }
 
 impl Local {
-    pub fn read(dir: &Path, dirty: bool, node: nest_types::NodeId) -> anyhow::Result<Local> {
+    pub fn read(dir: &Path, run: &RunState, dirty: bool, node: NodeId) -> anyhow::Result<Local> {
         let disk =
             LogStore::probe(&dir.join("raft.sqlite"), node).context("inspecting raft.sqlite")?;
         let meta = dir.join("meta.sqlite");
         let applied = nest_raft::seed::applied_of(&meta);
-        let incarnation = rusqlite::Connection::open_with_flags(
-            &meta,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()
-        .and_then(|c| nest_raft::seed::refound_of(&c));
         Ok(Local {
             dirty,
             disk,
             applied,
-            incarnation,
+            incarnation: incarnation(dir),
+            set_aside: run.was_set_aside(),
         })
     }
 
@@ -316,13 +340,64 @@ fn live(infos: &BTreeMap<u64, Info>) -> Option<&Info> {
     })
 }
 
+/// A plan the others are carrying out, which this host took part in before
+/// it was restarted. The seed host must still be at it, or be this one.
+fn under_way(infos: &BTreeMap<u64, Info>, me: u64) -> Option<&Plan> {
+    let committed = |i: &Info| i.committed && matches!(i.phase, Phase::Recovering { .. });
+    infos
+        .values()
+        .filter(|i| committed(i))
+        .filter_map(|i| i.accepted.as_ref())
+        .find(|p| {
+            p.participants.contains(&me)
+                && (p.seed == me
+                    || infos
+                        .get(&p.seed)
+                        .is_some_and(|s| committed(s) && s.accepted.as_ref() == Some(*p)))
+        })
+}
+
+/// Returns once a running cluster is of another incarnation than `ours`:
+/// the others re-founded it without this host.
+pub async fn superseded(cfg: &Config, rpc: &Rpc, ours: Option<&str>) {
+    let me = cfg.node.id;
+    let members = cfg.cluster.members.iter().map(|m| m.id);
+    let peers: Vec<u64> = members.filter(|id| *id != me).map(|id| id.0).collect();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if live(&infos(rpc, &peers).await).is_some_and(|i| i.incarnation.as_deref() != ours) {
+            return;
+        }
+    }
+}
+
+/// Run a step of the recovery that waits for others, unless the cluster has
+/// been re-founded meanwhile. The error ends the daemon; started again, it
+/// joins that cluster.
+pub async fn unless_superseded<T>(
+    cfg: &Config,
+    rpc: &Rpc,
+    ours: Option<&str>,
+    step: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        r = step => r,
+        () = superseded(cfg, rpc, ours) => anyhow::bail!(
+            "the cluster was re-founded without this host while it recovered: \
+             start again to join it"
+        ),
+    }
+}
+
 /// Decide how to start (see the module docs). Waits as long as it takes
-/// for a majority when a re-found is needed.
+/// for a majority when a re-found is needed. `founding`: the plan this host
+/// was founding the group of when it ended.
 pub async fn decide(
     cfg: &Config,
     rpc: &Rpc,
     hello: &Hello,
     local: &Local,
+    founding: Option<&Plan>,
     grace: Duration,
 ) -> anyhow::Result<Outcome> {
     let me = cfg.node.id.0;
@@ -340,8 +415,12 @@ pub async fn decide(
         .map(|m| m.id.0)
         .filter(|id| *id != me)
         .collect();
-    let fresh = local.disk == Found::Empty && local.applied.is_none();
-    let settled = local.disk == Found::Current && !local.dirty;
+    let fresh = local.disk == Found::Empty && local.applied.is_none() && !local.set_aside;
+    // State started anew in a recovery counts once the group has filled it.
+    let settled = local.disk == Found::Current
+        && !local.dirty
+        && founding.is_none()
+        && (!local.set_aside || local.applied.is_some());
     if fresh || peers.is_empty() {
         return Ok(Outcome::Normal);
     }
@@ -381,6 +460,11 @@ pub async fn decide(
                 }
             });
         }
+        if let Some(p) = founding.or_else(|| under_way(&infos, me)) {
+            tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
+            hello.adopt(p);
+            return Ok(Outcome::Refound(p.clone()));
+        }
         // A plan committed by a coordinator, including us.
         {
             let st = hello.st.lock();
@@ -393,7 +477,11 @@ pub async fn decide(
         let mut here: Vec<(u64, Option<(u64, u64)>)> = infos
             .iter()
             .filter_map(|(id, i)| match &i.phase {
-                Phase::Recovering { applied, .. } if i.raft_format == nest_raft::RAFT_FORMAT => {
+                // One that has committed to a plan accepts no other; it
+                // may wait for a seed host that is gone.
+                Phase::Recovering { applied, .. }
+                    if i.raft_format == nest_raft::RAFT_FORMAT && !i.committed =>
+                {
                     Some((*id, *applied))
                 }
                 _ => None,
@@ -516,18 +604,22 @@ async fn propose(rpc: &Rpc, hello: &Hello, plan: &Plan, need: usize) -> Option<P
 }
 
 /// Carry out a committed plan up to installing the seed; the caller then
-/// starts Raft (the seed host founds the group).
+/// starts Raft (the seed host founds the group). What an earlier run of the
+/// daemon has done of it stays.
 pub async fn execute(cfg: &Config, rpc: &Rpc, hello: &Hello, plan: &Plan) -> anyhow::Result<()> {
     let dir = &cfg.node.state_dir;
     let me = cfg.node.id.0;
     let work = dir.join("refound");
     std::fs::create_dir_all(&work)?;
     let seed_path = work.join(format!("seed-{}.sqlite", plan.id));
+    let installed = incarnation(dir).as_ref() == Some(&plan.id);
     if plan.seed == me {
-        let meta = dir.join("meta.sqlite");
-        let (m, s, id) = (meta.clone(), seed_path.clone(), plan.id.clone());
-        let sha =
-            tokio::task::spawn_blocking(move || nest_raft::seed::build(&m, &s, &id)).await??;
+        let (m, s, id) = (dir.join("meta.sqlite"), seed_path.clone(), plan.id.clone());
+        let sha = tokio::task::spawn_blocking(move || match s.exists() {
+            true => nest_raft::seed::sha256_file(&s),
+            false => nest_raft::seed::build(&m, &s, &id),
+        })
+        .await??;
         let len = std::fs::metadata(&seed_path)?.len();
         hello.st.lock().seed = Some((
             SeedInfo {
@@ -537,9 +629,15 @@ pub async fn execute(cfg: &Config, rpc: &Rpc, hello: &Hello, plan: &Plan) -> any
             },
             seed_path.clone(),
         ));
-    } else {
-        fetch_seed(rpc, plan, &seed_path).await?;
+    } else if !installed && !seed_path.exists() {
+        let fetch = fetch_seed(rpc, plan, &seed_path);
+        unless_superseded(cfg, rpc, Some(&plan.id), fetch).await?;
     }
+    if installed {
+        return Ok(());
+    }
+    nest_meta::schema::check(&seed_path).map_err(anyhow::Error::msg)?;
+    nest_raft::step::at("seed ready");
     let (d, s, id) = (dir.clone(), seed_path.clone(), plan.id.clone());
     let aside =
         tokio::task::spawn_blocking(move || nest_raft::seed::install(&d, &s, &id)).await??;
@@ -576,13 +674,15 @@ async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
         }
     }
-    let to2 = to.to_path_buf();
-    tokio::task::spawn_blocking(move || std::fs::write(&to2, &buf)).await??;
-    let got = nest_raft::seed::sha256_file(to)?;
+    let tmp = to.with_extension("tmp");
+    let tmp2 = tmp.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&tmp2, &buf)).await??;
+    let got = nest_raft::seed::sha256_file(&tmp)?;
     anyhow::ensure!(
         got == info.sha256,
         "seed checksum mismatch ({got} != {}): not installing",
         info.sha256
     );
+    nest_raft::seed::put(&tmp, to)?;
     Ok(())
 }

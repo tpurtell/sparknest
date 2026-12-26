@@ -386,6 +386,67 @@ impl MetaNode {
         Ok(())
     }
 
+    /// Found a group from this host's metadata: alone at first, with a
+    /// snapshot and no log before anyone joins, so every other host (taking
+    /// part or late) catches up from a snapshot holding the seeded state,
+    /// never from a log without it. Returns once every host in `voters`
+    /// votes. Run again after it was interrupted, it does the rest.
+    pub async fn found(
+        &self,
+        me: BTreeMap<u64, BasicNode>,
+        voters: &BTreeMap<u64, BasicNode>,
+    ) -> anyhow::Result<()> {
+        self.bootstrap(me).await?;
+        loop {
+            let m = self.metrics();
+            let leads = m.state == openraft::ServerState::Leader;
+            let now = m.committed_membership_config.membership();
+            let have: BTreeSet<u64> = now.voter_ids().collect();
+            // Once others vote, one of them may lead after a restart: then
+            // `finish_joint` ends the change there.
+            let done = now.get_joint_config().len() == 1 || (!leads && m.current_leader.is_some());
+            if done && voters.keys().all(|v| have.contains(v)) {
+                return Ok(());
+            }
+            if leads && m.last_applied.is_some() {
+                crate::step::at("founded");
+                let r = async {
+                    self.compact_now().await?;
+                    crate::step::at("compacted");
+                    self.expand_to(voters.clone()).await
+                }
+                .await;
+                if let Err(e) = r {
+                    tracing::warn!(error = %format!("{e:#}"), "founding the group: trying again");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// On the leader: end a change of voters whose caller is gone (it ended,
+    /// or lost leadership) between its two steps. Until then the old voters
+    /// and the new ones are both needed; in a group that is being founded
+    /// the old ones are one host.
+    async fn finish_joint(&self) {
+        let m = self.metrics();
+        if m.membership_config.membership().get_joint_config().len() == 1
+            || m.membership_config != m.committed_membership_config
+        {
+            return;
+        }
+        // Held by a change still at work here.
+        let Ok(_guard) = self.membership_change.try_write() else {
+            return;
+        };
+        let to_last = ChangeMembers::AddVoterIds(BTreeSet::new());
+        match self.raft.change_membership(to_last, true).await {
+            Ok(_) => tracing::warn!("finished an interrupted change of voters"),
+            Err(e) => tracing::warn!(error = %e, "an interrupted change of voters stays open"),
+        }
+    }
+
     /// Make every host in `voters` a voter (adding learners first). Returns
     /// once the change commits; absent hosts catch up when they return.
     pub async fn expand_to(&self, voters: BTreeMap<u64, BasicNode>) -> anyhow::Result<()> {
@@ -407,6 +468,7 @@ impl MetaNode {
                 self.raft.add_learner(*id, n.clone(), false).await?;
             }
         }
+        crate::step::at("learners added");
         self.raft
             .change_membership(
                 ChangeMembers::AddVoterIds(voters.keys().copied().collect()),
