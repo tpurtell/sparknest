@@ -34,6 +34,11 @@ upgraded one at a time from 0.10.3, and can go back, until
 - When it is unknown whether a host took landing slots back, the load ends and
   names that host. The slots could belong to another writer already.
 
+### Rank startup (#1382, ADR-112)
+
+- A rank now receives its join acknowledgement before the first filled slot,
+  even when the hub starts the load before its reply reaches the rank host.
+
 ### Copies
 
 - Evict, offload and drain ask another holder for the last byte first, and
