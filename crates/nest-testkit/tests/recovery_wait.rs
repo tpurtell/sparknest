@@ -880,8 +880,19 @@ async fn a_host_that_stays_off_is_waited_for_once() {
         }
     }))
     .await;
+    let last = c.node(reader).rpc.last_answer(NodeId(holder)).unwrap();
+    // The last answer is kept in whole milliseconds, rounded down.
+    let earliest = stopping + wait - Duration::from_millis(1);
     for (i, end) in ends.iter().enumerate() {
-        assert!(*end >= stopping + wait, "read {i} gave up early");
+        assert!(
+            *end >= earliest,
+            "read {i} gave up {:?} early, {:?} after the last answer, which came {:?} after \
+             the stop began (or {:?} before it)",
+            earliest - *end,
+            end.saturating_duration_since(last),
+            last.saturating_duration_since(stopping),
+            stopping.saturating_duration_since(last)
+        );
         let late = end.saturating_duration_since(stopped + wait);
         assert!(late < 2 * c.tuning.lease, "read {i} ended {late:?} late");
     }

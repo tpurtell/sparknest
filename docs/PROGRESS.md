@@ -73,8 +73,38 @@ upgraded one at a time from 0.10.3, and can go back, until
   keeps it pending. Unknown files saved to `/.lost+found` stay on the disk
   that held them.
 - A host that was off while the others re-founded the cluster no longer wins
-  with its older metadata after the next power cut (#1386, ADR-113). While the
-  host with the lowest id still runs 0.10.3, it can; the others then log it.
+  with its older metadata after the next power cut (#1386, ADR-113). For the
+  upgrade itself see "Order of the upgrade" below.
+
+### Order of the upgrade (ADR-113)
+
+What can go wrong: the power fails on every host, one host misses the
+re-found, the power fails again everywhere, and that host is there this time.
+If a host on 0.10.3 makes the plan, the metadata with the furthest applied
+position wins, which can be that of the host that was off. Files created
+since the first re-found are then no longer listed. The hosts on this version
+that take part log "but that of NAME may be newer". The metadata that lost
+stays in `pre-refound-*` or `pre-join-*`.
+
+- **Who plans:** the fabric host with the lowest id among those that are
+  recovering, once a majority of the fabric hosts is there and either all of
+  them are or 10 s have passed. It need not be the leader. Off-grid hosts
+  never plan. By the list in ENVIRONMENT.md: raptor (1), and without it
+  ostrich (2), dodo (3), emu (4), kiwi (5), rhea (6), moa (7).
+- **Upgrade in the order of the ids, raptor first.** The planner is then on
+  0.10.3 only when none of the upgraded fabric hosts takes part. Off-grid
+  hosts can come at any time before activation.
+- **Do not start a host that was off while the others recover from a power
+  cut.** Wait until `nest status` shows a leader and the running hosts; the
+  host then joins that cluster, with either version. This matters also with a
+  new planner: a host on 0.10.3 does not say how often its metadata was
+  re-founded, so if the cluster had been re-founded before, the applied
+  position can still decide.
+- **Upgrade a host that was off for long as its first step**, before its
+  daemon starts, if that is possible.
+- **After a power cut during the upgrade**, look for "may be newer" in the
+  logs before anything is written. Keep the `pre-refound-*` and `pre-join-*`
+  folders until every host is upgraded and the files are checked.
 
 Known limits:
 
