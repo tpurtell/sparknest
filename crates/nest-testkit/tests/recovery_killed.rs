@@ -144,14 +144,16 @@ impl Host {
         config.node.counters_listen = Some("127.0.0.1:0".parse().unwrap());
         // On real hosts the config also names members without a vote.
         for &i in c.running().iter().filter(|i| c.is_offgrid(**i)) {
-            config.cluster.members.push(sparknestd::config::Member {
-                id: NodeId(i),
-                name: format!("n{i}"),
-                addr: c.node(i).rpc.local_addr(),
-                voter: false,
-                lanes: None,
-                lan: None,
-            });
+            if !config.cluster.members.iter().any(|m| m.id == NodeId(i)) {
+                config.cluster.members.push(sparknestd::config::Member {
+                    id: NodeId(i),
+                    name: format!("n{i}"),
+                    addr: c.node(i).rpc.local_addr(),
+                    voter: false,
+                    lanes: None,
+                    lan: None,
+                });
+            }
         }
         std::fs::write(&config.cluster.secret_file, b"testkit-secret").unwrap();
         std::fs::write(&cfg, toml::to_string(&config).unwrap()).unwrap();
@@ -833,9 +835,11 @@ async fn legacy_client(incarnation: Option<String>) -> nest_rpc::Rpc {
         committed: false,
         seed: None,
         refounds: None,
+        carries_learners: false,
     }))
     .unwrap();
-    // 0.10.3 Info ends at seed, before the optional refound count.
+    // 0.10.3 Info ends at seed, before `refounds` and `carries_learners`.
+    assert_eq!(response.pop(), Some(0));
     assert_eq!(response.pop(), Some(0));
     rpc.register(
         nest_rpc::service::HELLO,
@@ -1584,4 +1588,417 @@ async fn extra_disk_survives_a_kill_and_reconcile() {
     let copies = nest_meta::query::replicas(&reader, saved.file).unwrap();
     assert_eq!(copies.iter().map(|r| r.store).collect::<Vec<_>>(), [disk]);
     check(&c, &[], &[2]).await;
+}
+
+/// A seed host killed mid-founding (or followed by a second power cut) still
+/// reinstates the off-grid learner when recovery finishes (#1422).
+async fn offgrid_survives_kill(step: &'static str, cut_again: bool) {
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    c.add_offgrid(4).await;
+    serving(&c).await;
+    for i in 1..=4 {
+        write_file(&c, i, &format!("on{i}")).await;
+    }
+    c.converge().await;
+    // Host 2 holds `late`, so it seeds the re-found.
+    for i in [1, 3] {
+        c.stop(i).await;
+    }
+    let d1 = c.save_disk(1);
+    let d3 = c.save_disk(3);
+    c.restart_many(&[1, 3]).await;
+    serving(&c).await;
+    write_file(&c, 2, "late").await;
+    c.power_loss(1, Some(&d1)).await;
+    c.power_loss(3, Some(&d3)).await;
+    c.power_loss(2, None).await;
+    c.power_loss(4, None).await;
+
+    let mut hosts: Vec<Host> = [1, 2, 3, 4]
+        .iter()
+        .map(|&i| Host::start(&c, i, (i == 2).then_some(step)))
+        .collect();
+    let _logs = Logs::of(
+        format!("offgrid kill at {step:?}, again {cut_again}"),
+        &hosts,
+    );
+    killed(&mut hosts[1], step).await;
+    if cut_again {
+        for h in &mut hosts {
+            h.kill();
+            h.boot += "-again";
+        }
+        for h in &mut hosts {
+            h.again();
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hosts[1].again();
+    }
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&[1, 2, 3, 4]).await;
+    check(&c, &["on1", "on2", "on3", "on4", "late"], &[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn killed_in_a_refound_keeps_offgrid_learners() {
+    let mut cases = vec![];
+    for &(step, cut_again) in &[
+        ("written down", false),
+        ("founded", false),
+        ("founded", true),
+        ("compacted", true),
+        ("learners added", false),
+        ("learners added", true),
+        ("expanded", false),
+    ] {
+        cases.push((
+            format!("seed killed at {step:?}, cut_again={cut_again}"),
+            offgrid_survives_kill(step, cut_again),
+        ));
+    }
+    run_cases(cases).await;
+}
+
+/// Outage with an off-grid learner (4) across mixed 0.10.3 and new builds
+/// (`NEST_OLD_DAEMON`). `old` names which hosts run 0.10.3; `list_in_configs`
+/// controls whether fabric configs also list host 4 (`voter = false`);
+/// `lan_addr` registers host 4 with its LAN address (like kakapo/maxq/NAS)
+/// instead of dial-in NAT; `behind` rolls those voters' disks back before
+/// writing `ahead` so the remaining voters are strictly further applied.
+async fn offgrid_outage_mix(
+    older: PathBuf,
+    boot: String,
+    old: Vec<u64>,
+    list_in_configs: bool,
+    lan_addr: bool,
+    behind: Vec<u64>,
+    expect_auto: bool,
+) {
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    c.set_list_offgrid(list_in_configs);
+    if lan_addr {
+        c.add_offgrid_at(4).await;
+    } else {
+        c.add_offgrid(4).await;
+    }
+    serving(&c).await;
+    for i in 1..=4 {
+        write_file(&c, i, &format!("on{i}")).await;
+    }
+    c.converge().await;
+
+    let mut saved = vec![];
+    if !behind.is_empty() {
+        for &i in &behind {
+            c.stop(i).await;
+            saved.push((i, c.save_disk(i)));
+        }
+        c.restart_many(&behind).await;
+        serving(&c).await;
+        let writer = [1, 2, 3]
+            .into_iter()
+            .find(|i| !behind.contains(i))
+            .expect("a voter not rolled back");
+        write_file(&c, writer, "ahead").await;
+        c.converge().await;
+    }
+    // Cut links before stopping each host so sequential shutdowns do not
+    // trigger a leadership handoff or extra election term between them.
+    c.partition(&[1], &[2, 3]);
+    c.partition(&[2], &[3]);
+    for (i, d) in &saved {
+        c.power_loss(*i, Some(d)).await;
+    }
+    for i in [1, 2, 3, 4] {
+        if !saved.iter().any(|(s, _)| *s == i) {
+            c.power_loss(i, None).await;
+        }
+    }
+
+    let mut hosts = vec![];
+    for i in [1, 2, 3, 4] {
+        let first = old.contains(&i).then_some("marked");
+        hosts.push(Host::start_in(&c, i, boot.clone(), first));
+    }
+    let _logs = Logs::of(
+        format!("old={old:?} listed={list_in_configs} lan={lan_addr} behind={behind:?}"),
+        &hosts,
+    );
+    for (idx, h) in hosts.iter_mut().enumerate() {
+        let id = (idx + 1) as u64;
+        if old.contains(&id) {
+            killed(h, "marked").await;
+            h.older = Some(older.clone());
+            h.again();
+        }
+    }
+
+    if expect_auto {
+        all_run(&mut hosts).await;
+        for h in hosts {
+            h.stop().await;
+        }
+        c.restart_many(&[1, 2, 3, 4]).await;
+        let mut files = vec!["on1", "on2", "on3", "on4"];
+        if !behind.is_empty() {
+            files.push("ahead");
+        }
+        check(&c, &files, &[]).await;
+        let m = c.node(1).meta.metrics().membership_config;
+        let n4 = m
+            .nodes()
+            .find(|(id, _)| **id == 4)
+            .map(|(_, n)| n.addr.clone())
+            .expect("n4 in membership");
+        let want_addr = if lan_addr {
+            c.fabric_addr(4).to_string()
+        } else {
+            String::new()
+        };
+        assert_eq!(n4, want_addr);
+    } else {
+        // Voters recover, while an older (0.10.3) seed did not carry learner 4
+        // and learner 4 never bypasses membership to add itself.
+        all_run(&mut hosts[..3]).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            !hosts[3].runs(),
+            "off-grid host must not self-admit when a 0.10.3 seed dropped it"
+        );
+        // Any new voter that participated warns about the older seed.
+        if [1, 2, 3].iter().any(|i| !old.contains(i)) {
+            let warned = (0..3).any(|idx| {
+                !old.contains(&((idx + 1) as u64))
+                    && hosts[idx]
+                        .text()
+                        .contains("non-voting members are not carried over")
+            });
+            assert!(warned, "expected older-seed warning on new voter");
+        }
+        // Host 4 is still inside `Node::start` (waiting to reach the cluster),
+        // before `host()` enters its SIGTERM loop, so kill it directly.
+        let mut offgrid = hosts.pop().unwrap();
+        offgrid.kill();
+        for h in hosts {
+            h.stop().await;
+        }
+        c.restart_many(&[1, 2, 3]).await;
+        serving(&c).await;
+        let leader = c.wait_leader().await;
+        assert!(
+            !c.node(leader)
+                .meta
+                .metrics()
+                .membership_config
+                .nodes()
+                .any(|(id, _)| *id == 4)
+        );
+        // Manual `nest cluster add` still brings it back with its file intact.
+        let addr = if lan_addr {
+            c.fabric_addr(4).to_string()
+        } else {
+            String::new()
+        };
+        let meta = c.node(leader).meta.clone();
+        let add = tokio::spawn(async move { meta.add_node(NodeId(4), addr, false).await });
+        c.restart(4).await;
+        add.await.unwrap().unwrap();
+        let mut files = vec!["on1", "on2", "on3", "on4"];
+        if !behind.is_empty() {
+            files.push("ahead");
+        }
+        check(&c, &files, &[]).await;
+    }
+}
+
+/// Outage with an off-grid host across 0.10.3 / new version mixes (#1422).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
+async fn outage_with_offgrid_in_mixed_versions() {
+    let older = PathBuf::from(std::env::var_os("NEST_OLD_DAEMON").unwrap());
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string();
+    let cases = vec![
+        // All new, LAN-addressed (kakapo/maxq/NAS style), unlisted and listed.
+        (
+            "all new, LAN, unlisted".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![],
+                false,
+                true,
+                vec![],
+                true,
+            ),
+        ),
+        (
+            "all new, NAT, listed".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![],
+                true,
+                false,
+                vec![],
+                true,
+            ),
+        ),
+        // Fabric voters new, off-grid host still on 0.10.3.
+        (
+            "voters new, off-grid 0.10.3".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![4],
+                false,
+                true,
+                vec![],
+                true,
+            ),
+        ),
+        // Mixed voters following upgrade order (raptor=1 new, 2 & 3 on 0.10.3).
+        (
+            "mixed voters (1 new, 2+3 old), off-grid new".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2, 3],
+                false,
+                true,
+                vec![],
+                true,
+            ),
+        ),
+        // Tie-breaker: 1 (new) rolled back; 2 (0.10.3) and 3 (new) tied -> 3 seeds!
+        (
+            "mixed voters tie prefers new seed (2 old, 3 new)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2],
+                true,
+                true,
+                vec![1],
+                true,
+            ),
+        ),
+        // 0.10.3 voter strictly ahead (1 and 3 rolled back) -> 2 must seed; new voters warn.
+        (
+            "mixed voters (2 old strictly ahead)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2],
+                false,
+                true,
+                vec![1, 3],
+                false,
+            ),
+        ),
+        // Only off-grid host new (all voters 0.10.3): does not self-add.
+        (
+            "only off-grid new (voters all 0.10.3)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![1, 2, 3],
+                false,
+                true,
+                vec![],
+                false,
+            ),
+        ),
+    ];
+    run_cases(cases).await;
+}
+
+/// Outage with an off-grid host across 0.11.0 (2ab0ca3, which already reports
+/// `refounds` without carrying learners) and this build (#1422, ADR-118).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires NEST_0110_DAEMON (0.11.0 at 2ab0ca3)"]
+async fn outage_with_offgrid_in_mixed_0_11_0() {
+    let older = PathBuf::from(std::env::var_os("NEST_0110_DAEMON").unwrap());
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string();
+    let cases = vec![
+        // Fabric voters new, off-grid host still on 0.11.0.
+        (
+            "voters new, off-grid 0.11.0".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![4],
+                false,
+                true,
+                vec![],
+                true,
+            ),
+        ),
+        // Mixed voters following upgrade order (raptor=1 new, 2 & 3 on 0.11.0).
+        (
+            "mixed voters (1 new, 2+3 on 0.11.0), off-grid new".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2, 3],
+                false,
+                true,
+                vec![],
+                true,
+            ),
+        ),
+        // Tie-breaker against 0.11.0 (which also reports `refounds`): 1 (new)
+        // rolled back; 2 (0.11.0) and 3 (new) tied -> `carries_learners` picks 3!
+        (
+            "mixed voters tie prefers new seed over 0.11.0 (2 old, 3 new)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2],
+                true,
+                true,
+                vec![1],
+                true,
+            ),
+        ),
+        // 0.11.0 voter strictly ahead -> 2 must seed; upgraded voters warn even
+        // though 2 reported `refounds`.
+        (
+            "mixed voters (2 on 0.11.0 strictly ahead)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![2],
+                false,
+                true,
+                vec![1, 3],
+                false,
+            ),
+        ),
+        // Only off-grid host new (all voters 0.11.0): does not self-add.
+        (
+            "only off-grid new (voters all 0.11.0)".into(),
+            offgrid_outage_mix(
+                older.clone(),
+                boot.clone(),
+                vec![1, 2, 3],
+                false,
+                true,
+                vec![],
+                false,
+            ),
+        ),
+    ];
+    run_cases(cases).await;
 }

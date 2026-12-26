@@ -86,6 +86,9 @@ pub struct TestCluster {
     split: std::collections::BTreeSet<u64>,
     /// `node.disk_transfers` per node (unset: the default).
     disk_transfers: BTreeMap<u64, usize>,
+    /// Whether fabric hosts' generated configs also list off-grid hosts
+    /// (`voter = false`). Default false, matching `scripts/add-offgrid.sh`.
+    list_offgrid: bool,
 }
 
 impl TestCluster {
@@ -126,6 +129,7 @@ impl TestCluster {
             standby,
             split: Default::default(),
             disk_transfers: BTreeMap::new(),
+            list_offgrid: false,
         };
         // Pick every node's ports first, so each config names all the
         // standby addresses (they are only read at start).
@@ -233,6 +237,11 @@ impl TestCluster {
         self.disk_transfers.insert(id, n);
     }
 
+    /// Whether fabric hosts' configs also list off-grid hosts (`voter = false`).
+    pub fn set_list_offgrid(&mut self, on: bool) {
+        self.list_offgrid = on;
+    }
+
     /// Where node `id` listens for an address of it: every address when
     /// there is a standby.
     fn listen_addr(&self, a: SocketAddr) -> SocketAddr {
@@ -296,7 +305,7 @@ impl TestCluster {
                     .iter()
                     .filter(|(i, _)| match self.listed.get(&id) {
                         Some(l) => l.contains(i),
-                        None => **i == id || !self.offgrid.contains(i),
+                        None => self.list_offgrid || **i == id || !self.offgrid.contains(i),
                     })
                     .map(|(i, a)| {
                         let on_lan = self.standby && self.offgrid.contains(&id);

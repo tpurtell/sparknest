@@ -8,6 +8,7 @@
 //! machines start byte-identical.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The applied position recorded in a `meta.sqlite` of any Raft format:
@@ -55,6 +56,64 @@ pub fn refounds_of(c: &Connection) -> anyhow::Result<u64> {
     Ok(if of == id { n } else { n + 1 })
 }
 
+/// Non-voting members (learners) carried over by a re-found seed, when the
+/// row belongs to this metadata's current re-found.
+pub fn learners_of(c: &Connection) -> anyhow::Result<BTreeMap<u64, String>> {
+    let Some(id) = refound_of(c)? else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(row) = state(c, "refound_learners")? else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok((of, learners)) = postcard::from_bytes::<(String, BTreeMap<u64, String>)>(&row) else {
+        tracing::warn!(
+            "cannot decode carried refound_learners row: not carrying non-voting members across re-found"
+        );
+        return Ok(BTreeMap::new());
+    };
+    Ok(if of == id { learners } else { BTreeMap::new() })
+}
+
+/// Non-voting members (learners) known to `c`: from openraft's committed
+/// `membership` row, or carried forward from `refound_learners` if this
+/// database came from an interrupted re-found that never progressed past
+/// its one-voter index-0 bootstrap.
+pub fn known_learners(c: &Connection) -> anyhow::Result<BTreeMap<u64, String>> {
+    let carried = learners_of(c)?;
+    let Some(raw) = state(c, "membership")? else {
+        return Ok(carried);
+    };
+    let fmt = crate::state_machine::sm_format(c)?;
+    if fmt != Some(crate::RAFT_FORMAT) {
+        tracing::warn!(
+            disk_format = ?fmt,
+            raft_format = crate::RAFT_FORMAT,
+            "cannot read membership of another Raft format: not carrying non-voting members across re-found"
+        );
+        return Ok(BTreeMap::new());
+    }
+    type Stored = openraft::alias::StoredMembershipOf<crate::TypeConfig>;
+    let Ok(sm) = postcard::from_bytes::<Stored>(&raw) else {
+        tracing::warn!(
+            "cannot decode committed membership row: not carrying non-voting members across re-found"
+        );
+        return Ok(BTreeMap::new());
+    };
+    // Index 0 of a re-found is the seed host's temporary one-voter bootstrap
+    // before `expand_to` adds the other voters and carried learners together.
+    let initial_refound_bootstrap = sm.log_id().is_some_and(|l| l.index() == 0)
+        && sm.membership().learner_ids().next().is_none()
+        && !carried.is_empty();
+    if initial_refound_bootstrap {
+        return Ok(carried);
+    }
+    let mem = sm.membership();
+    Ok(mem
+        .learner_ids()
+        .filter_map(|id| mem.get_node(&id).map(|n| (id, n.addr.clone())))
+        .collect())
+}
+
 /// Build a seed from `meta` into `out`: a consistent copy with the Raft
 /// bookkeeping cleared, marked with this build's Raft format and `refound`.
 /// Returns its SHA-256 (hex).
@@ -70,9 +129,10 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         // Built again from its own metadata, it is still the same re-found.
         let again = refound_of(&c)?.as_deref() == Some(refound);
         let refounds = refounds_of(&c)? + if again { 0 } else { 1 };
+        let learners = known_learners(&c)?;
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
-             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id');
+             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id', 'refound_learners');
              DROP TABLE IF EXISTS sm_dedup;",
         )?;
         c.execute(
@@ -87,6 +147,12 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
             "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refounds', ?1)",
             params![postcard::to_stdvec(&(refounds, refound))?],
         )?;
+        if !learners.is_empty() {
+            c.execute(
+                "INSERT INTO sm_state (k, v) VALUES ('refound_learners', ?1)",
+                params![postcard::to_stdvec(&(refound, &learners))?],
+            )?;
+        }
         // Rollback journal while we hold it: one self-contained file.
         c.pragma_update(None, "journal_mode", "DELETE")?;
     }
@@ -217,5 +283,191 @@ mod tests {
         // Re-founded by 0.10.3 only.
         older("a", "r1");
         assert_eq!(count("a"), 1);
+    }
+
+    #[test]
+    fn carries_known_learners_and_drops_removed_ones() {
+        use openraft::BasicNode;
+        use std::collections::BTreeSet;
+
+        type Stored = openraft::alias::StoredMembershipOf<crate::TypeConfig>;
+        type Mem = openraft::Membership<u64, BasicNode>;
+
+        let d = tempfile::tempdir().unwrap();
+        let path = |n: &str| d.path().join(n);
+        let put_membership = |p: &Path, index: u64, voters: &[u64], nodes: &[(u64, &str)]| {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+            let voter_set: BTreeSet<u64> = voters.iter().copied().collect();
+            let node_map: BTreeMap<u64, BasicNode> = nodes
+                .iter()
+                .map(|(id, addr)| {
+                    (
+                        *id,
+                        BasicNode {
+                            addr: (*addr).into(),
+                        },
+                    )
+                })
+                .collect();
+            let mem = Mem::new(vec![voter_set], node_map).unwrap();
+            let log_id = crate::LogId::new(*crate::Vote::new_committed(1, 1).leader_id(), index);
+            let stored = Stored::new(Some(log_id), mem);
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('raft_format', ?1)",
+                params![postcard::to_stdvec(&crate::RAFT_FORMAT).unwrap()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('membership', ?1)",
+                params![postcard::to_stdvec(&stored).unwrap()],
+            )
+            .unwrap();
+        };
+        let learners = |n: &str| learners_of(&Connection::open(path(n)).unwrap()).unwrap();
+
+        // Pre-outage metadata with voters {1,2,3}, NAT learner 4 and LAN learner 5.
+        put_membership(
+            &path("a"),
+            10,
+            &[1, 2, 3],
+            &[
+                (1, "10.0.0.1:7400"),
+                (2, "10.0.0.2:7400"),
+                (3, "10.0.0.3:7400"),
+                (4, ""),
+                (5, "172.22.2.5:7400"),
+            ],
+        );
+        let want: BTreeMap<u64, String> = [(4, "".into()), (5, "172.22.2.5:7400".into())].into();
+        build(&path("a"), &path("s1"), "r1").unwrap();
+        assert_eq!(learners("s1"), want);
+
+        // Rebuilding from a seed before Raft wrote any membership keeps the learners.
+        build(&path("s1"), &path("s2"), "r2").unwrap();
+        assert_eq!(learners("s2"), want);
+
+        // Rebuilding from an interrupted index-0 bootstrap keeps the learners too.
+        put_membership(&path("s2"), 0, &[2], &[(2, "10.0.0.2:7400")]);
+        build(&path("s2"), &path("s3"), "r3").unwrap();
+        assert_eq!(learners("s3"), want);
+
+        // Once membership advances (index > 0) without learner 4 (removed), 4 is gone.
+        put_membership(
+            &path("s3"),
+            5,
+            &[1, 2, 3],
+            &[
+                (1, "10.0.0.1:7400"),
+                (2, "10.0.0.2:7400"),
+                (3, "10.0.0.3:7400"),
+                (5, "172.22.2.5:7400"),
+            ],
+        );
+        build(&path("s3"), &path("s4"), "r4").unwrap();
+        assert_eq!(learners("s4"), [(5, "172.22.2.5:7400".into())].into());
+
+        // Removing the last learner clears refound_learners altogether.
+        put_membership(
+            &path("s4"),
+            6,
+            &[1, 2, 3],
+            &[
+                (1, "10.0.0.1:7400"),
+                (2, "10.0.0.2:7400"),
+                (3, "10.0.0.3:7400"),
+            ],
+        );
+        build(&path("s4"), &path("s5"), "r5").unwrap();
+        assert!(learners("s5").is_empty());
+
+        // An intermediate 0.10.3 re-found changes refound_id without updating
+        // refound_learners: the stale row from an earlier re-found is ignored.
+        {
+            let c = Connection::open(path("s1")).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refound_id', ?1)",
+                params![b"r-old".as_slice()],
+            )
+            .unwrap();
+        }
+        assert!(learners("s1").is_empty());
+        build(&path("s1"), &path("s6"), "r6").unwrap();
+        assert!(learners("s6").is_empty());
+
+        // Format mismatch or an unreadable membership row must fail closed
+        // (empty), never resurrecting a host removed since an earlier re-found.
+        put_membership(
+            &path("fmt_mismatch"),
+            10,
+            &[1, 2, 3],
+            &[
+                (1, "10.0.0.1:7400"),
+                (2, "10.0.0.2:7400"),
+                (3, "10.0.0.3:7400"),
+                (4, ""),
+                (5, "172.22.2.5:7400"),
+            ],
+        );
+        build(&path("fmt_mismatch"), &path("r_carried"), "r1").unwrap();
+        assert_eq!(learners("r_carried"), want);
+        // Remove 4 after r1, then bump/change raft_format so membership cannot
+        // be decoded in this build's format.
+        put_membership(
+            &path("r_carried"),
+            12,
+            &[1, 2, 3],
+            &[
+                (1, "10.0.0.1:7400"),
+                (2, "10.0.0.2:7400"),
+                (3, "10.0.0.3:7400"),
+                (5, "172.22.2.5:7400"),
+            ],
+        );
+        std::fs::copy(path("r_carried"), path("r_corrupt")).unwrap();
+        {
+            let c = Connection::open(path("r_carried")).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('raft_format', ?1)",
+                params![postcard::to_stdvec(&(crate::RAFT_FORMAT + 1)).unwrap()],
+            )
+            .unwrap();
+        }
+        build(&path("r_carried"), &path("s_other_fmt"), "r2").unwrap();
+        assert!(learners("s_other_fmt").is_empty());
+        {
+            let c = Connection::open(path("r_corrupt")).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('membership', ?1)",
+                params![b"not valid postcard".as_slice()],
+            )
+            .unwrap();
+        }
+        build(&path("r_corrupt"), &path("s_corrupt"), "r2").unwrap();
+        assert!(learners("s_corrupt").is_empty());
+
+        // An unreadable `refound_learners` row warns and falls back to empty
+        // instead of failing daemon startup or re-found.
+        std::fs::copy(path("s1"), path("bad_carried")).unwrap();
+        {
+            let c = Connection::open(path("bad_carried")).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refound_id', ?1)",
+                params![b"r1".as_slice()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refound_learners', ?1)",
+                params![&[0xffu8][..]],
+            )
+            .unwrap();
+            assert!(learners_of(&c).unwrap().is_empty());
+            assert!(known_learners(&c).unwrap().is_empty());
+        }
+        build(&path("bad_carried"), &path("s_bad_carried"), "r3").unwrap();
+        assert!(learners("s_bad_carried").is_empty());
     }
 }

@@ -123,13 +123,23 @@ pub struct Info {
     pub seed: Option<SeedInfo>,
     /// How often the cluster was re-founded up to the metadata on disk, at
     /// least. `None`: a host on 0.10.3, whose answer ends before this field,
-    /// or one that runs. Stays last, so that 0.10.3 can skip it.
+    /// or one that runs. Stays before newer trailing fields so 0.10.3 and
+    /// 0.11.0 can skip what follows.
     #[serde(deserialize_with = "none_if_absent")]
     pub refounds: Option<u64>,
+    /// Whether this build carries non-voting members across a re-found
+    /// (ADR-118). `false`: a host on 0.10.3 or 0.11.0, whose answer ends
+    /// before this field. Stays last so older builds can skip it.
+    #[serde(deserialize_with = "false_if_absent")]
+    pub carries_learners: bool,
 }
 
 fn none_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     Ok(Option::deserialize(d).unwrap_or(None))
+}
+
+fn false_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(bool::deserialize(d).unwrap_or(false))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -235,6 +245,7 @@ impl Hello {
             committed: st.committed,
             seed: st.seed.as_ref().map(|(s, _)| s.clone()),
             refounds: st.refounds,
+            carries_learners: true,
         }
     }
 }
@@ -394,6 +405,9 @@ pub struct Local {
     pub incarnation: Option<String>,
     /// See [`Info::refounds`].
     pub refounds: u64,
+    /// Non-voting members (learners) recorded in the local metadata before
+    /// recovery, used only to warn if an older seed drops them.
+    pub learners: Vec<u64>,
     /// A recovery that was interrupted had set the state aside.
     pub set_aside: bool,
 }
@@ -412,13 +426,21 @@ impl Local {
             LogStore::probe(&dir.join("raft.sqlite"), node).context("inspecting raft.sqlite")?;
         let meta = dir.join("meta.sqlite");
         let applied = nest_raft::seed::applied_of(&meta)?;
+        let existing = nest_meta::schema::open_existing(&meta)?;
+        let (refounds, learners) = match existing {
+            Some(c) => (
+                nest_raft::seed::refounds_of(&c)?,
+                nest_raft::seed::known_learners(&c)?.into_keys().collect(),
+            ),
+            None => (0, vec![]),
+        };
         Ok(Local {
             dirty,
             disk,
             applied,
             incarnation: incarnation(dir)?,
-            refounds: nest_meta::schema::open_existing(&meta)?
-                .map_or(Ok(0), |c| nest_raft::seed::refounds_of(&c))?,
+            refounds,
+            learners,
             set_aside: run.was_set_aside(),
         })
     }
@@ -499,7 +521,8 @@ fn older(a: &Info, b: &Info) -> bool {
 
 /// Whose metadata seeds a new group: the furthest applied one, unless others
 /// are surely of a later re-found; then the furthest applied of those, and so
-/// on. Lowest id on ties.
+/// on. On exact ties, prefer a build that carries non-voting members across a
+/// re-found (ADR-118) over 0.10.3 or 0.11.0, then lowest id.
 fn choose_seed(here: &BTreeMap<u64, Info>) -> Option<u64> {
     let applied = |i: &Info| match i.phase {
         Phase::Recovering { applied, .. } => applied,
@@ -508,7 +531,12 @@ fn choose_seed(here: &BTreeMap<u64, Info>) -> Option<u64> {
     let furthest = |than: Option<&Info>| {
         here.iter()
             .filter(|(_, i)| than.is_none_or(|t| older(t, i)))
-            .max_by(|a, b| applied(a.1).cmp(&applied(b.1)).then(b.0.cmp(a.0)))
+            .max_by(|a, b| {
+                applied(a.1)
+                    .cmp(&applied(b.1))
+                    .then(a.1.carries_learners.cmp(&b.1.carries_learners))
+                    .then(b.0.cmp(a.0))
+            })
     };
     let mut seed = furthest(None)?;
     while let Some(later) = furthest(Some(seed.1)) {
@@ -544,6 +572,30 @@ fn warn_in_doubt(cfg: &Config, here: &BTreeMap<u64, Info>, plan: &Plan) {
              are lost; its metadata stays in its state folder, under pre-refound-* or pre-join-*"
         );
     }
+}
+
+/// Warn when a host without ADR-118 support (0.10.3 or 0.11.0) seeds the
+/// re-found while this host knew non-voting members: it clears `membership`
+/// and does not reinstate learners.
+fn warn_older_seed(cfg: &Config, local: &Local, here: &BTreeMap<u64, Info>, plan: &Plan) {
+    if plan.seed == cfg.node.id.0
+        || here.get(&plan.seed).is_none_or(|i| i.carries_learners)
+        || local.learners.is_empty()
+    {
+        return;
+    }
+    let name = |id: u64| {
+        let m = cfg.cluster.members.iter().find(|m| m.id.0 == id);
+        m.map_or(format!("host {id}"), |m| m.name.clone())
+    };
+    let seed = name(plan.seed);
+    tracing::warn!(
+        plan = %plan.id,
+        seed = plan.seed,
+        learners = ?local.learners,
+        "re-founding from the metadata of {seed} (an older release): non-voting members are \
+         not carried over by it and may need `nest cluster add`"
+    );
 }
 
 /// A plan the others are carrying out, which this host took part in before
@@ -715,6 +767,7 @@ pub async fn decide(
         if let Some(p) = mine.or_else(|| under_way(&infos, me, local)) {
             tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
             warn_in_doubt(cfg, &here, p);
+            warn_older_seed(cfg, local, &infos, p);
             hello.adopt(p);
             return Ok(Outcome::Refound(p.clone()));
         }
@@ -725,6 +778,7 @@ pub async fn decide(
         };
         if let Some((p, _)) = committed {
             warn_in_doubt(cfg, &here, &p);
+            warn_older_seed(cfg, local, &infos, &p);
             return Ok(Outcome::Refound(p));
         }
         // Only voters re-found (an off-grid learner never seeds, ADR-047).
@@ -749,6 +803,7 @@ pub async fn decide(
                 };
                 if let Some(p) = propose(rpc, hello, &plan, need).await {
                     warn_in_doubt(cfg, &here, &p);
+                    warn_older_seed(cfg, local, &infos, &p);
                     return Ok(Outcome::Refound(p));
                 }
             }
@@ -962,15 +1017,62 @@ mod tests {
             committed: false,
             seed: None,
             refounds,
+            carries_learners: refounds.is_some(),
         }
     }
 
     /// The seed among hosts 1, 2, ... and the hosts in doubt.
     fn seed(hosts: &[Info]) -> (u64, Vec<u64>) {
-        let mut here = (1..).zip(hosts.iter().cloned()).collect();
+        let mut here: BTreeMap<u64, Info> = (1..).zip(hosts.iter().cloned()).collect();
         share_counts(&mut here);
         let s = choose_seed(&here).unwrap();
         (s, in_doubt(&here, s))
+    }
+
+    #[test]
+    fn ties_prefer_a_build_that_carries_learners() {
+        let v0103 = |of, at| info(of, None, at);
+        let v0110 = |of, n, at| {
+            let mut i = info(of, Some(n), at);
+            i.carries_learners = false;
+            i
+        };
+        let new = |of, n, at| info(of, Some(n), at);
+        // Exact tie in the same incarnation: prefer the newer host (3) over 0.10.3 (2).
+        assert_eq!(
+            seed(&[
+                new(None, 0, (1, 5)),
+                v0103(None, (1, 9)),
+                new(None, 0, (1, 9))
+            ]),
+            (3, vec![])
+        );
+        // Exact tie against 0.11.0 (which also reports refounds): still prefer 3.
+        assert_eq!(
+            seed(&[
+                new(None, 0, (1, 5)),
+                v0110(None, 0, (1, 9)),
+                new(None, 0, (1, 9))
+            ]),
+            (3, vec![])
+        );
+        // Strictly further metadata on 0.10.3 or 0.11.0 still wins.
+        assert_eq!(
+            seed(&[
+                new(None, 0, (1, 5)),
+                v0103(None, (1, 10)),
+                new(None, 0, (1, 9))
+            ]),
+            (2, vec![])
+        );
+        assert_eq!(
+            seed(&[
+                new(None, 0, (1, 5)),
+                v0110(None, 0, (1, 10)),
+                new(None, 0, (1, 9))
+            ]),
+            (2, vec![])
+        );
     }
 
     #[test]
@@ -1093,9 +1195,9 @@ mod tests {
     }
 
     #[test]
-    fn the_greeting_works_with_0_10_3() {
+    fn the_greeting_works_with_0_10_3_and_0_11_0() {
         #[derive(Serialize, Deserialize)]
-        struct OldInfo {
+        struct Info0103 {
             version: String,
             raft_format: u32,
             phase: Phase,
@@ -1105,20 +1207,58 @@ mod tests {
             seed: Option<SeedInfo>,
         }
         #[derive(Serialize, Deserialize)]
-        enum OldResp {
-            Info(Box<OldInfo>),
+        enum Resp0103 {
+            Info(Box<Info0103>),
         }
+        #[derive(Serialize, Deserialize)]
+        struct Info0110 {
+            version: String,
+            raft_format: u32,
+            phase: Phase,
+            incarnation: Option<String>,
+            accepted: Option<Plan>,
+            committed: bool,
+            seed: Option<SeedInfo>,
+            #[serde(deserialize_with = "none_if_absent")]
+            refounds: Option<u64>,
+        }
+        #[derive(Serialize, Deserialize)]
+        enum Resp0110 {
+            Info(Box<Info0110>),
+        }
+
         let ours = info(Some("a"), Some(3), (1, 5));
+        assert!(ours.carries_learners);
         let bytes = nest_rpc::encode(&HelloResp::Info(Box::new(ours.clone()))).unwrap();
-        let OldResp::Info(old) = nest_rpc::decode(&bytes).unwrap();
+
+        // 0.10.3 decodes our greeting and skips both trailing fields.
+        let Resp0103::Info(old) = nest_rpc::decode(&bytes).unwrap();
         assert_eq!(
             (&old.phase, &old.incarnation),
             (&ours.phase, &ours.incarnation)
         );
-        let bytes = nest_rpc::encode(&OldResp::Info(old)).unwrap();
-        let HelloResp::Info(got) = nest_rpc::decode(&bytes).unwrap() else {
+        let old_bytes = nest_rpc::encode(&Resp0103::Info(old)).unwrap();
+        let HelloResp::Info(got) = nest_rpc::decode(&old_bytes).unwrap() else {
             panic!("not an Info");
         };
-        assert_eq!((got.phase, got.refounds), (ours.phase, None));
+        assert_eq!(
+            (got.phase, got.refounds, got.carries_learners),
+            (ours.phase.clone(), None, false)
+        );
+
+        // 0.11.0 decodes our greeting with refounds intact and skips carries_learners.
+        let Resp0110::Info(mid) = nest_rpc::decode(&bytes).unwrap();
+        assert_eq!(
+            (&mid.phase, &mid.incarnation, mid.refounds),
+            (&ours.phase, &ours.incarnation, Some(3))
+        );
+        let mid_bytes = nest_rpc::encode(&Resp0110::Info(mid)).unwrap();
+        let HelloResp::Info(got) = nest_rpc::decode(&mid_bytes).unwrap() else {
+            panic!("not an Info");
+        };
+        assert_eq!(
+            (got.phase, got.refounds, got.carries_learners),
+            (ours.phase, Some(3), false)
+        );
     }
 }

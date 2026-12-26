@@ -325,11 +325,23 @@ impl Node {
                 .filter(|(v, _)| **v == id.0)
                 .map(|(v, n)| (*v, n.clone()))
                 .collect();
-            let found = meta.found(me_only, &voters);
+            let learners: BTreeMap<u64, BasicNode> = meta
+                .open_reader()
+                .map_err(anyhow::Error::from)
+                .and_then(|c| nest_raft::seed::learners_of(&c))?
+                .into_iter()
+                .filter(|(l, _)| !voters.contains_key(l))
+                .map(|(l, addr)| (l, BasicNode { addr }))
+                .collect();
+            let found = meta.found(me_only, &voters, &learners);
             crate::recovery::unless_superseded(&cfg, &rpc, Some(&plan.id), refound, found).await?;
             step::at("expanded");
             runstate.plan_done()?;
-            tracing::warn!(plan = %plan.id, "founded the new Raft group from this host's metadata");
+            tracing::warn!(
+                plan = %plan.id,
+                learners = ?learners.keys().collect::<Vec<_>>(),
+                "founded the new Raft group from this host's metadata"
+            );
         }
         hello.running(meta.clone(), meta.incarnation());
         if bootstrap && offgrid {

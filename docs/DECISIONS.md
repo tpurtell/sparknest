@@ -4395,3 +4395,70 @@ share the ping. Later readers in the burst skip it after failure. A
 successful check or reconnection clears that limit. Ordinary checks still
 run on their own schedule. This can hide healing until the short deadline
 plus 500 ms, but avoids repeatedly charging a burst queued on one CPU.
+
+## ADR-118 — Carry non-voting members across a re-found (2026-12-27, amends ADR-026 and ADR-047)
+
+**Context.** When a full outage re-founds the cluster, `seed::build` clears
+openraft's `sm_state['membership']` row and the seed host founds the new
+group from `cfg.cluster.members` filtered to voters only. Off-grid hosts
+(non-voting learners, which are usually omitted from fabric configs or
+marked `voter = false`) are left out of the new Raft group: they see the
+new incarnation, set their old state aside to join afresh, and then wait
+forever until an operator runs `nest cluster add` (#1422).
+
+**Decision.** The re-found carries non-voting members from the seed's
+committed Raft membership, never from `node.toml` and never on a learner's
+own word.
+1. Before `seed::build` clears `sm_state['membership']`, it reads the
+   non-voting learners (`id -> BasicNode.addr`, preserving empty addresses
+   for dial-in NAT hosts and LAN addresses for LAN off-grid hosts) and
+   records them in `sm_state['refound_learners']`, tagged with the new
+   `refound_id`. If the database came from an interrupted re-found that
+   never advanced past its one-voter index-0 bootstrap, the existing
+   `refound_learners` for the current `refound_id` is carried forward. Once
+   Raft membership advances past index 0, `sm_state['membership']` is
+   authoritative again, so removing a learner with `nest cluster remove`
+   drops it permanently. A stale `refound_learners` row whose tag does not
+   match `refound_id` (after an intermediate 0.10.3 or 0.11.0 re-found) is
+   ignored. If `sm_state['membership']` is present but belongs to another
+   `RAFT_FORMAT` or cannot be decoded, `known_learners` fails closed
+   (returns empty and warns) rather than falling back to an older
+   `refound_learners` row that could resurrect a removed host.
+2. During `MetaNode::found`, `expand_to` adds all missing voters and
+   carried learners together in a single `ChangeMembers::AddNodes` entry
+   before promoting the voters (`AddVoterIds`). Offline learners do not
+   block founding and catch up via snapshot whenever they start later.
+   `nest-rpc` adopts a peer's live non-standby inbound connection when
+   `forget_peer` clears a config address for a dial-in NAT learner, so a
+   NAT host listed in fabric `node.toml` does not stall when another voter
+   takes leadership without an outgoing connection to it.
+3. `HELLO Info` appends a trailing `carries_learners: bool` field
+   (defaulting to `false` when absent, skipped by 0.10.3 and 0.11.0). On
+   exact `(refounds, applied)` ties in `choose_seed`, a host reporting
+   `carries_learners` is preferred over 0.10.3 or 0.11.0 so mixed-version
+   re-founds preserve learners whenever doing so does not sacrifice newer
+   metadata. When a 0.10.3 or 0.11.0 host must seed (strictly further
+   applied, or chosen by an older planner), upgraded participants log a
+   warning that non-voting members were not carried over.
+
+**Rollback of a recent removal.** Because carried learners come from the
+seed's applied membership, if a full power loss under relaxed durability
+rolls back every surviving voter past a recent `nest cluster remove`, that
+host returns along with the rest of the rolled-back metadata; check
+`nest cluster ls` after an outage if a host was removed shortly before.
+
+**Why not let returning off-grid hosts ask the leader to add them.** A host
+removed with `nest cluster remove` while offline (or cut off before
+receiving `RemoveNodes`) still holds its pre-removal membership locally,
+and an all-0.10.3 or all-0.11.0 re-found deletes `sm_state['membership']`
+on the voters too. Allowing a non-voter to self-admit across a re-found
+would let removed hosts sneak back in and would contradict ADR-116's
+cross-incarnation connection fencing.
+
+**Mixed clusters.** Ships after 0.11.0 (0.11.1+). No Raft `Command`, schema
+version, or `Plan` wire field changes. 0.10.3 and 0.11.0 voters ignore
+unknown `sm_state` keys and replicate learners added by an upgraded seed;
+0.10.3 and 0.11.0 off-grid hosts rejoin an upgraded seed automatically.
+Only a re-found seeded by 0.10.3 or 0.11.0 itself still requires
+`nest cluster add --offgrid` for off-grid hosts, matching ADR-113's upgrade
+order (off-grid first, then fabric hosts by id).

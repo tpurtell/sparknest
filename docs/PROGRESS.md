@@ -3,6 +3,18 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — Carry off-grid hosts across a re-found (after 0.11.0; #1422, ADR-118)
+
+A re-found seed now preserves the cluster's committed non-voting learners
+(both LAN-addressed and dial-in NAT) in `sm_state['refound_learners']` and
+reinstates them alongside the voters when founding the new Raft group.
+Off-grid hosts rejoin automatically after a power cut — including hosts
+that were offline during the outage — while off-grid hosts removed with
+`nest cluster remove` stay out. Ships in the release after 0.11.0
+(0.11.0 remains frozen at `2ab0ca3`); a re-found seeded by 0.10.3 or
+0.11.0 still requires `nest cluster add --offgrid` and triggers a warning
+on upgraded voters.
+
 ## 2026-12-27 — First read after an outage (#1420, ADR-117)
 
 After all replicas went silent on open connections, the first read after

@@ -6,8 +6,8 @@ use nest_types::NodeId;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -82,6 +82,9 @@ pub(crate) struct Inner {
     addrs: parking_lot::RwLock<HashMap<NodeId, SocketAddr>>,
     pinned: parking_lot::RwLock<HashMap<NodeId, SocketAddr>>,
     conns: Mutex<HashMap<NodeId, ConnSlot>>,
+    /// Latest non-standby inbound connection accepted from each peer: adopted
+    /// if the peer later becomes dial-in only (`forget_peer`, ADR-047).
+    inbound: Mutex<HashMap<NodeId, Weak<Conn>>>,
     /// Standby addresses and each such peer's path state (ADR-057).
     pub(crate) paths: Paths,
     /// Primary dials in progress to peers with a standby, shared by every
@@ -377,6 +380,15 @@ impl Conn {
                     KIND_REQ if f.service == SVC_STANDBY => {
                         // The peer dialled this as its standby to us: it is
                         // ours to the peer too.
+                        let mut inbound = inner.inbound.lock();
+                        if inbound
+                            .get(&peer)
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|c| Arc::ptr_eq(&c, &this))
+                        {
+                            inbound.remove(&peer);
+                        }
+                        drop(inbound);
                         inner.paths.accepted_standby(peer, this.clone());
                         let _ = tx.try_send(reply(f.id));
                     }
@@ -553,6 +565,7 @@ impl Rpc {
             addrs: Default::default(),
             pinned: Default::default(),
             conns: Default::default(),
+            inbound: Default::default(),
             paths: Default::default(),
             dials: Default::default(),
             filter: Filter::default(),
@@ -880,9 +893,20 @@ impl Rpc {
         {
             return Ok(c.clone());
         }
-        let addr = self
-            .peer_addr(peer)
-            .ok_or_else(|| RpcError::Unreachable(peer, crate::NOT_DIALLED_IN.into()))?;
+        let Some(addr) = self.peer_addr(peer) else {
+            if let Some(c) = self
+                .inner
+                .inbound
+                .lock()
+                .get(&peer)
+                .and_then(Weak::upgrade)
+                .filter(|c| c.alive() && !c.is_standby())
+            {
+                *slot = Some(c.clone());
+                return Ok(c);
+            }
+            return Err(RpcError::Unreachable(peer, crate::NOT_DIALLED_IN.into()));
+        };
         let c = Conn::open(&self.inner, peer, addr, false).await?;
         *slot = Some(c.clone());
         Ok(c)
@@ -927,6 +951,7 @@ impl Rpc {
     pub fn shutdown(&self) {
         self.inner.shutdown.send_replace(true);
         self.inner.conns.lock().clear();
+        self.inner.inbound.lock().clear();
         self.inner.paths.clear();
     }
 }
@@ -966,6 +991,12 @@ async fn serve(inner: Arc<Inner>, mut s: TcpStream) {
     let Some(conn) = Conn::start(&inner, peer, s, false) else {
         return;
     };
+    {
+        let mut inbound = inner.inbound.lock();
+        if !conn.is_standby() {
+            inbound.insert(peer, Arc::downgrade(&conn));
+        }
+    }
     // A peer we cannot dial (no address: it is behind NAT) is reached over
     // the connection it opened; the newest one wins. Peers we can dial keep
     // their own outgoing connection for our requests.
@@ -1609,5 +1640,37 @@ mod tests {
         assert!(!p.standby_up && !p.on_standby, "{p:?}");
         // The primary, and one standby attempt.
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    /// A dial-in peer (NAT) may have been listed with an address in
+    /// `node.toml` before Raft membership clears it via `forget_peer`. Its
+    /// already-open inbound connection must be adopted instead of stranding it.
+    #[tokio::test]
+    async fn inbound_connection_is_used_after_forgetting_peer() {
+        let a = node(1, b"s").await;
+        let b = node(2, b"s").await;
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = dead.local_addr().unwrap();
+        drop(dead);
+        a.set_peer(NodeId(2), nowhere);
+        b.pin_peer(NodeId(1), a.local_addr());
+        let t = Duration::from_secs(2);
+        // B dials into A while A still thinks B has `nowhere`.
+        assert_eq!(
+            &b.call(NodeId(1), 7, Bytes::from_static(b"hi"), t)
+                .await
+                .unwrap()[..],
+            b"1<-2:hi"
+        );
+        // Raft membership tells A that B is dial-in only.
+        a.forget_peer(NodeId(2));
+        assert_eq!(
+            &a.call(NodeId(2), 7, Bytes::from_static(b"back"), t)
+                .await
+                .unwrap()[..],
+            b"2<-1:back"
+        );
+        a.shutdown();
+        b.shutdown();
     }
 }

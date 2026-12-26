@@ -170,11 +170,13 @@ the blob.
 Stop every daemon, replace the binaries, start them again. Our metadata
 schema migrates on start. When a release changes the Raft format, the
 hosts notice on start, agree once a majority of members run the new build,
-and re-found the cluster from the most advanced metadata; nothing needs
-doing by hand, and after a clean stop nothing is lost. A host still on the
-old build (or down) never counts toward that majority, so upgrading a
-minority by accident just leaves those hosts waiting unmounted. Upgrade all
-hosts together.
+and re-found the cluster from the most advanced metadata, and after a clean
+stop nothing is lost. The fabric hosts need nothing done by hand; off-grid
+hosts are not carried across a Raft format change and have to be added
+again (see "Off-grid hosts after a power cut on all hosts"). A host still
+on the old build (or down) never counts toward that majority, so upgrading
+a minority by accident just leaves those hosts waiting unmounted. Upgrade
+all hosts together.
 
 ## Power loss and fsck
 
@@ -189,6 +191,38 @@ surviving metadata when a majority is back.
 
 Nothing that might be the only copy of data is deleted: objects the
 metadata no longer knows go to `/.lost+found/<date-time>/<host>/<path>`.
+
+### Off-grid hosts after a power cut on all hosts
+
+From the release after 0.11.0 onward (#1422, ADR-118), a re-found seeded by
+an upgraded fabric host carries committed off-grid hosts (non-voting
+learners, both LAN-addressed and dial-in NAT) into the new Raft group.
+Off-grid hosts rejoin automatically without `nest cluster add` — including
+hosts that were powered off during the outage — while off-grid hosts
+removed with `nest cluster remove` stay out. Because the list comes from
+the seed's applied metadata, check `nest cluster ls` after an outage if an
+off-grid host was removed shortly before under relaxed durability.
+
+Manual re-adding is still needed only when a **0.10.3 or 0.11.0** host
+seeds the re-found (upgraded fabric hosts log a warning when that happens)
+or when a release changes the Raft format:
+
+- **How to see it:** `nest cluster ls` on a fabric host does not list the
+  off-grid host. Its own log repeats "recovery: still waiting to reach the
+  cluster".
+- **Add it again:** run this once for each missing off-grid host, on a
+  running fabric host (raptor, say). ID is the host's `node.id` in its
+  `node.toml`:
+
+      nest cluster add ID IP:7400 --offgrid   # its LAN address
+      nest cluster add ID --offgrid           # behind NAT: it dials in
+
+- The host then joins by itself, usually within a minute; its daemon can keep
+  running meanwhile. Check it with `nest status`.
+- Its files are intact and stay on its disk. Until it is back, files that only
+  this host holds cannot be read.
+
+### Checking the objects
 
 - `nest fsck` checks this host while running (`-y` applies the standard,
   non-destructive fixes; `--deep` verifies Hugging Face blobs against the

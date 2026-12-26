@@ -432,22 +432,35 @@ impl MetaNode {
     /// snapshot and no log before anyone joins, so every other host (taking
     /// part or late) catches up from a snapshot holding the seeded state,
     /// never from a log without it. Returns once every host in `voters`
-    /// votes. Run again after it was interrupted, it does the rest.
+    /// votes and every host in `learners` was reinstated alongside them. Run
+    /// again after it was interrupted, it does the rest.
     pub async fn found(
         &self,
         me: BTreeMap<u64, BasicNode>,
         voters: &BTreeMap<u64, BasicNode>,
+        learners: &BTreeMap<u64, BasicNode>,
     ) -> anyhow::Result<()> {
         self.bootstrap(me).await?;
         loop {
             let m = self.metrics();
             let leads = m.state == openraft::ServerState::Leader;
             let now = m.committed_membership_config.membership();
-            let have: BTreeSet<u64> = now.voter_ids().collect();
+            let have_voters: BTreeSet<u64> = now.voter_ids().collect();
+            let have_nodes: BTreeSet<u64> = now.nodes().map(|(id, _)| *id).collect();
+            // `expand_to` adds all missing voters and learners together before
+            // promoting `voters`. Once voters have expanded past the index-0
+            // bootstrap, any missing learner was removed after founding.
+            let expanded = m
+                .committed_membership_config
+                .log_id()
+                .is_some_and(|l| l.index() > 0);
+            let learners_done = learners.is_empty()
+                || learners.keys().all(|l| have_nodes.contains(l))
+                || (expanded && voters.len() > 1);
             // Once others vote, one of them may lead after a restart: then
             // `finish_joint` ends the change there.
             let done = now.get_joint_config().len() == 1 || (!leads && m.current_leader.is_some());
-            if done && voters.keys().all(|v| have.contains(v)) {
+            if done && voters.keys().all(|v| have_voters.contains(v)) && learners_done {
                 self.founding.store(false, Ordering::SeqCst);
                 return Ok(());
             }
@@ -456,7 +469,7 @@ impl MetaNode {
                 let r = async {
                     self.compact_now().await?;
                     crate::step::at("compacted");
-                    self.expand_to(voters.clone()).await
+                    self.expand_to(voters.clone(), learners.clone()).await
                 }
                 .await;
                 if let Err(e) = r {
@@ -490,9 +503,15 @@ impl MetaNode {
         }
     }
 
-    /// Make every host in `voters` a voter (adding learners first). Returns
-    /// once the change commits; absent hosts catch up when they return.
-    pub async fn expand_to(&self, voters: BTreeMap<u64, BasicNode>) -> anyhow::Result<()> {
+    /// Make every host in `voters` a voter and reinstate every host in
+    /// `learners` as a non-voting learner (adding all missing nodes in one
+    /// membership entry before promoting `voters`). Returns once the change
+    /// commits; absent hosts catch up when they return.
+    pub async fn expand_to(
+        &self,
+        voters: BTreeMap<u64, BasicNode>,
+        learners: BTreeMap<u64, BasicNode>,
+    ) -> anyhow::Result<()> {
         let _guard = self.membership_change.read().await;
         let have: BTreeSet<u64> = self
             .metrics()
@@ -501,15 +520,25 @@ impl MetaNode {
             .nodes()
             .map(|(id, _)| *id)
             .collect();
-        for (id, n) in &voters {
+        let mut add = BTreeMap::new();
+        for (id, n) in voters
+            .iter()
+            .chain(learners.iter().filter(|(id, _)| !voters.contains_key(id)))
+        {
             if let Ok(a) = n.addr.parse() {
                 self.rpc.set_peer(NodeId(*id), a);
             }
             if !have.contains(id) {
-                // Recovery reinstates the prior voters, including hosts
-                // that have not booted yet. This is not a fresh admission.
-                self.raft.add_learner(*id, n.clone(), false).await?;
+                add.insert(*id, n.clone());
             }
+        }
+        if !add.is_empty() {
+            // Recovery reinstates the prior voters and learners together in
+            // one entry, including hosts that have not booted yet. This is
+            // not a fresh admission.
+            self.raft
+                .change_membership(ChangeMembers::AddNodes(add), true)
+                .await?;
         }
         crate::step::at("learners added");
         self.raft

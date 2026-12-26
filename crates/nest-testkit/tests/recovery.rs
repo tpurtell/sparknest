@@ -723,3 +723,421 @@ async fn an_offgrid_host_cannot_renew_across_a_refound() {
         .expect("learner notices the re-found");
     assert!(!c.node(4).data.lease_valid());
 }
+
+/// Full power cut with off-grid learners (both dial-in NAT and LAN-addressed,
+/// both listed and unlisted in fabric configs): the re-found reinstates them
+/// automatically without `nest cluster add`, keeping their files and saving
+/// unlisted objects to `/.lost+found` (#1422).
+async fn outage_with_offgrid(list_in_configs: bool) {
+    let mut c = ready(3).await;
+    c.set_list_offgrid(list_in_configs);
+    c.add_offgrid(4).await;
+    c.add_offgrid_at(5).await;
+    c.eventually("off-grid hosts serving", Duration::from_secs(10), |c| {
+        [4, 5]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    let mut files = Vec::new();
+    for i in 1..=5 {
+        files.push((format!("on{i}"), write_file(&c, i, &format!("on{i}")).await));
+    }
+    c.converge().await;
+
+    for i in 1..=5 {
+        c.power_loss(i, None).await;
+    }
+    let stray = nest_store::ObjectKey::new(FileId(7_000_004), Generation(1));
+    let store4 = nest_store::ObjectStore::open(&c.state_dir(4)).unwrap();
+    std::fs::create_dir_all(store4.path(stray).parent().unwrap()).unwrap();
+    std::fs::write(store4.path(stray), b"stray on offgrid").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(30), c.restart_many(&[1, 2, 3, 4, 5]))
+        .await
+        .expect("off-grid learners should rejoin after re-found without `nest cluster add`");
+    let inc = c.node(1).meta.incarnation();
+    assert!(inc.is_some(), "a new incarnation was founded");
+    c.eventually("all five serve", Duration::from_secs(20), |c| {
+        (1..=5).all(|i| {
+            c.node(i).data.caught_up()
+                && c.node(i).data.lease_valid()
+                && c.node(i).data.session().is_some()
+        })
+    })
+    .await;
+    c.converge().await;
+
+    for i in 1..=5 {
+        assert_eq!(c.node(i).meta.incarnation(), inc, "n{i}");
+    }
+    let membership = c.node(1).placer.membership().unwrap();
+    let nodes = membership["nodes"].as_array().unwrap();
+    let node4 = nodes.iter().find(|n| n["id"] == 4).expect("n4 listed");
+    let node5 = nodes.iter().find(|n| n["id"] == 5).expect("n5 listed");
+    assert_eq!(node4["voter"], false);
+    assert_eq!(node4["addr"], "");
+    assert_eq!(node5["voter"], false);
+    assert_eq!(node5["addr"], c.fabric_addr(5).to_string());
+
+    // Wait for `peers::plan` to reconnect TCP lanes from NAT n4 to LAN n5.
+    c.eventually("off-grid lanes reconnected", Duration::from_secs(10), |c| {
+        c.node(4).vfs.lanes().unwrap().connected(NodeId(5)) >= 1
+            && c.node(5).vfs.lanes().unwrap().connected(NodeId(4)) >= 1
+    })
+    .await;
+
+    for (name, id) in &files {
+        for i in 1..=5 {
+            assert_eq!(read_all(&c, i, *id).await, name.as_bytes(), "n{i} {name}");
+        }
+    }
+    // Stray object on the off-grid host is quarantined, not deleted.
+    let lf = c.lookup(1, FileId::ROOT, ".lost+found").unwrap();
+    let runs: Vec<_> = c
+        .node(1)
+        .vfs
+        .readdir(lf, 0, 16)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, e)| e.name != b"." && e.name != b"..")
+        .collect();
+    let mut found_stray = 0;
+    for (_, run) in &runs {
+        let Some(d) = c
+            .lookup(1, run.id, "n4")
+            .and_then(|d| c.lookup(1, d, "unknown"))
+        else {
+            continue;
+        };
+        if let Some(f) = c.lookup(1, d, &format!("{:016x}.1", stray.file.0)) {
+            assert_eq!(read_all(&c, 1, f).await, b"stray on offgrid");
+            found_stray += 1;
+        }
+    }
+    assert_eq!(found_stray, 1, "off-grid stray object quarantined");
+
+    // Both off-grid hosts can write after recovery.
+    let w4 = write_file(&c, 4, "after4").await;
+    let w5 = write_file(&c, 5, "after5").await;
+    c.converge().await;
+    assert_eq!(read_all(&c, 2, w4).await, b"after4");
+    assert_eq!(read_all(&c, 3, w5).await, b"after5");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn full_outage_reinstates_offgrid_learners_without_cluster_add() {
+    outage_with_offgrid(false).await;
+    outage_with_offgrid(true).await;
+}
+
+/// An off-grid host removed with `nest cluster remove` must stay outside:
+/// on restart, after a re-found (even when listed in every config), and
+/// after a second re-found following a re-found that had carried it (#1422).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn removed_offgrid_host_does_not_return_after_restart_or_refound() {
+    let mut c = ready(3).await;
+    c.set_list_offgrid(true);
+    c.add_offgrid(4).await;
+    c.add_offgrid_at(5).await;
+    c.eventually("off-grid hosts serving", Duration::from_secs(10), |c| {
+        [4, 5]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.converge().await;
+
+    // Remove n4 while n4 is stopped: its local disk still thinks it belongs.
+    c.stop(4).await;
+    let leader = c.wait_leader().await;
+    c.node(leader).meta.remove_node(NodeId(4)).await.unwrap();
+    c.converge().await;
+
+    // Restarting n4 before any outage does not let it catch up or join.
+    let detached = tokio::time::timeout(Duration::from_secs(3), c.start_detached(4)).await;
+    if let Ok(n) = detached {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!n.data.caught_up(), "removed host caught up on restart");
+        assert!(!n.data.lease_valid(), "removed host obtained a lease");
+        n.shutdown().await;
+    }
+
+    // Power cut #1: n5 is still a member and comes back; removed n4 stays out.
+    for i in [1, 2, 3, 5] {
+        c.power_loss(i, None).await;
+    }
+    tokio::time::timeout(Duration::from_secs(30), c.restart_many(&[1, 2, 3, 5]))
+        .await
+        .expect("retained learner n5 should rejoin after re-found #1");
+    c.eventually("n5 returns after refound 1", Duration::from_secs(20), |c| {
+        [1, 2, 3, 5]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    let member_ids = |c: &TestCluster| -> Vec<u64> {
+        let mut ids: Vec<u64> = c
+            .node(1)
+            .meta
+            .metrics()
+            .membership_config
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(member_ids(&c), [1, 2, 3, 5]);
+    // Starting removed n4 after the re-found must stay stuck outside membership.
+    let rejoin4 = tokio::time::timeout(Duration::from_secs(4), c.start_detached(4)).await;
+    assert!(
+        rejoin4.is_err(),
+        "removed n4 must not finish recovery or rejoin after a re-found"
+    );
+    assert_eq!(member_ids(&c), [1, 2, 3, 5]);
+
+    // Remove n5 AFTER refound #1 (so refound_learners from #1 still sits in
+    // sm_state), then trigger power cut #2: n5 must not be resurrected.
+    c.stop(5).await;
+    let leader = c.wait_leader().await;
+    c.node(leader).meta.remove_node(NodeId(5)).await.unwrap();
+    c.converge().await;
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.eventually(
+        "voters serve after refound 2",
+        Duration::from_secs(20),
+        |c| (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some()),
+    )
+    .await;
+    assert_eq!(member_ids(&c), [1, 2, 3]);
+    let rejoin5 = tokio::time::timeout(Duration::from_secs(4), c.start_detached(5)).await;
+    assert!(
+        rejoin5.is_err(),
+        "n5 removed after refound #1 must not return after refound #2"
+    );
+    assert_eq!(member_ids(&c), [1, 2, 3]);
+}
+
+/// An off-grid host powered off before a power cut stays away while the
+/// fabric re-founds and writes new metadata, then boots "days later": it
+/// rejoins automatically as a learner, keeps its files intact, quarantines
+/// any unlisted object, and does not overwrite newer cluster metadata (#1422).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn offgrid_host_offline_during_refound_rejoins_later() {
+    let mut c = ready(3).await;
+    c.add_offgrid(4).await;
+    c.add_offgrid_at(5).await;
+    c.eventually("off-grid hosts serving", Duration::from_secs(10), |c| {
+        [4, 5]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    let on4 = write_file(&c, 4, "on4").await;
+    let on5 = write_file(&c, 5, "on5").await;
+    c.converge().await;
+
+    // Both off-grid hosts are completely off during the outage and re-found.
+    c.stop(4).await;
+    c.stop(5).await;
+    let stray = nest_store::ObjectKey::new(FileId(7_000_044), Generation(1));
+    let store4 = nest_store::ObjectStore::open(&c.state_dir(4)).unwrap();
+    std::fs::create_dir_all(store4.path(stray).parent().unwrap()).unwrap();
+    std::fs::write(store4.path(stray), b"offline stray").unwrap();
+
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.eventually(
+        "fabric re-founded without off-grid",
+        Duration::from_secs(20),
+        |c| (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some()),
+    )
+    .await;
+    let inc = c.node(1).meta.incarnation();
+    assert!(inc.is_some());
+
+    // The cluster runs and advances well past the old state while 4 and 5 are off.
+    let mut later = Vec::new();
+    for i in 0..15 {
+        let name = format!("later{i}");
+        later.push((name.clone(), write_file(&c, 1, &name).await));
+    }
+    c.converge().await;
+
+    // Days later, 4 (NAT) and 5 (LAN) start up.
+    tokio::time::timeout(Duration::from_secs(30), c.restart(4))
+        .await
+        .expect("offline NAT learner n4 should rejoin automatically");
+    tokio::time::timeout(Duration::from_secs(30), c.restart(5))
+        .await
+        .expect("offline LAN learner n5 should rejoin automatically");
+    c.eventually(
+        "late off-grid hosts serving",
+        Duration::from_secs(20),
+        |c| {
+            [4, 5].iter().all(|&i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        },
+    )
+    .await;
+    c.converge().await;
+
+    for i in [4, 5] {
+        assert_eq!(c.node(i).meta.incarnation(), inc, "n{i}");
+    }
+    assert_eq!(read_all(&c, 1, on4).await, b"on4");
+    assert_eq!(read_all(&c, 4, on4).await, b"on4");
+    assert_eq!(read_all(&c, 2, on5).await, b"on5");
+    assert_eq!(read_all(&c, 5, on5).await, b"on5");
+    for (name, id) in &later {
+        assert_eq!(read_all(&c, 4, *id).await, name.as_bytes(), "n4 {name}");
+        assert_eq!(read_all(&c, 5, *id).await, name.as_bytes(), "n5 {name}");
+    }
+    let lf = c.lookup(1, FileId::ROOT, ".lost+found").unwrap();
+    let runs = c.node(1).vfs.readdir(lf, 0, 16).unwrap();
+    assert!(
+        runs.iter().any(|(_, run)| {
+            c.lookup(1, run.id, "n4")
+                .and_then(|d| c.lookup(1, d, "unknown"))
+                .and_then(|d| c.lookup(1, d, &format!("{:016x}.1", stray.file.0)))
+                .is_some()
+        }),
+        "offline stray object quarantined"
+    );
+    let after = write_file(&c, 4, "back-days-later").await;
+    c.converge().await;
+    assert_eq!(read_all(&c, 3, after).await, b"back-days-later");
+}
+
+/// An off-grid host stays running while the fabric loses power and re-founds
+/// (ADR-114 + ADR-116 + #1422): it cannot renew its old lease, notices the
+/// new incarnation and exits; restarted, it rejoins automatically as a learner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn offgrid_host_running_across_refound_ends_and_rejoins() {
+    let mut c = ready(3).await;
+    c.add_offgrid(4).await;
+    c.eventually("n4 serving", Duration::from_secs(10), |c| {
+        c.node(4).data.caught_up() && c.node(4).data.lease_valid()
+    })
+    .await;
+    let on4 = write_file(&c, 4, "on4").await;
+    c.converge().await;
+
+    for i in 1..=3 {
+        c.node(4).rpc.filter().block(NodeId(i));
+    }
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.eventually("n4 lease expired", Duration::from_secs(10), |c| {
+        !c.node(4).data.lease_valid()
+    })
+    .await;
+
+    c.node(4).rpc.filter().unblock_all();
+    let err = tokio::time::timeout(
+        Duration::from_secs(15),
+        c.node(4).run(std::future::pending()),
+    )
+    .await
+    .expect("n4 notices the re-found")
+    .unwrap_err();
+    assert!(err.to_string().contains("re-founded"), "{err:#}");
+    assert!(!c.node(4).data.lease_valid());
+
+    c.stop(4).await;
+    tokio::time::timeout(Duration::from_secs(30), c.restart(4))
+        .await
+        .expect("running off-grid learner n4 should rejoin after restart");
+    c.eventually(
+        "n4 serving in new incarnation",
+        Duration::from_secs(20),
+        |c| {
+            c.node(4).data.caught_up()
+                && c.node(4).data.lease_valid()
+                && c.node(4).data.session().is_some()
+        },
+    )
+    .await;
+    assert_eq!(c.node(4).meta.incarnation(), c.node(1).meta.incarnation());
+    assert_eq!(read_all(&c, 2, on4).await, b"on4");
+}
+
+/// A dial-in NAT learner (`BasicNode.addr == ""`) whose unreachable address is
+/// still listed in fabric configs (`voter = false`) connects inbound before the
+/// fabric hosts' membership watcher runs `forget_peer(4)`. Using
+/// `start_detached(4)` leaves the listed port closed so fabric voters can never
+/// dial out to 4 (as behind real NAT). Without inbound connection adoption in
+/// `nest-rpc`, replication to 4 stalls permanently with `UnknownPeer(4)` (#1422).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn listed_dial_in_nat_offgrid_survives_refound_and_leader_change() {
+    let mut c = ready(3).await;
+    c.set_list_offgrid(true);
+    c.add_offgrid(4).await;
+    c.eventually("n4 serving", Duration::from_secs(10), |c| {
+        c.node(4).data.caught_up() && c.node(4).data.session().is_some()
+    })
+    .await;
+    let on4 = write_file(&c, 4, "nat-on4").await;
+    c.converge().await;
+
+    for i in 1..=4 {
+        c.power_loss(i, None).await;
+    }
+    // Start 4 on a fresh ephemeral port while 1..=3 still list 4's old (now
+    // closed) port in node.toml: 1..=3 cannot dial 4, so 4 is reachable only
+    // over the inbound connections it opens before `forget_peer(4)` runs.
+    let n4_fut = c.start_detached(4);
+    let ((), n4) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(c.restart_many(&[1, 2, 3]), n4_fut)
+    })
+    .await
+    .expect("listed dial-in NAT learner should rejoin via adopted inbound connection");
+    c.eventually("fabric voters serving", Duration::from_secs(15), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(n4.data.caught_up() && n4.data.session().is_some()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listed NAT learner n4 failed to catch up after re-found"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Force leadership onto a different voter; it must also adopt n4's live
+    // inbound connection to replicate new writes.
+    let old_leader = c.wait_leader().await;
+    c.stop(old_leader).await;
+    let new_leader = c.wait_leader().await;
+    assert_ne!(new_leader, old_leader);
+    let after = write_file(&c, new_leader, "after-handoff").await;
+    let target = c.node(new_leader).meta.applied_index();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while n4.meta.applied_index() < target {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listed NAT learner n4 failed to replicate after leader handoff ({} < {target})",
+            n4.meta.applied_index()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (fh, _) = n4.vfs.open(after, 0).await.unwrap();
+    let got = n4.vfs.read(fh, 0, 1 << 16).await.unwrap();
+    n4.vfs.release(fh, None).await;
+    assert_eq!(got, b"after-handoff");
+    assert_eq!(read_all(&c, new_leader, on4).await, b"nat-on4");
+    n4.shutdown().await;
+}
