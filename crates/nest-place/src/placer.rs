@@ -4418,7 +4418,7 @@ impl Placer {
             })
             .collect();
         Ok(
-            serde_json::json!({ "leader": m.current_leader, "term": m.current_term, "nodes": nodes }),
+            serde_json::json!({ "leader": m.current_leader, "term": m.current_term, "nodes": nodes, "listing_ids_active": query::listing_ids_enabled(&self.conn()?).map_err(sql)? }),
         )
     }
 
@@ -4496,14 +4496,26 @@ impl Placer {
     /// Apply a membership change on the leader.
     pub async fn change_membership(&self, change: admin::MembershipChange) -> NestResult<()> {
         let leader = self.vfs.data().meta().leader().ok_or(NestError::NoQuorum)?;
-        match admin::call(
+        let activation = matches!(change, admin::MembershipChange::ActivateListings);
+        let answer = admin::call(
             self.rpc(),
             leader,
             &AdminReq::Membership(change),
             Duration::from_secs(60),
         )
-        .await?
-        {
+        .await;
+        let answer = if activation {
+            answer.map_err(|e| {
+                NestError::Io(format!(
+                    "activation via leader node {} failed: {e}",
+                    leader.0
+                ))
+            })?
+        } else {
+            answer?
+        };
+        match answer {
+            AdminResp::Started if activation => self.vfs.data().meta().barrier().await,
             AdminResp::Started => Ok(()),
             other => Err(NestError::Io(format!("unexpected {other:?}"))),
         }

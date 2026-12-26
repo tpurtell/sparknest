@@ -138,10 +138,28 @@ async fn many_lost_with_one_host_off() {
     println!("{n} lost copies retired in {:?}", t.elapsed());
 }
 
+async fn cli(c: &TestCluster, id: u64, args: &[&str], success: bool) -> String {
+    let out = tokio::process::Command::new(std::env::var_os("NEST_TEST_CLI").unwrap())
+        .arg("--socket")
+        .arg(c.node_config(id).api_socket())
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.success(), success, "{args:?}: {stdout} {stderr}");
+    if success {
+        stdout.into_owned()
+    } else {
+        stderr.into_owned()
+    }
+}
+
 /// Supply a separately built 0.10.3 daemon. A stopped voter actually goes
 /// back a version on its existing state and catches up by a v3 snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
+#[ignore = "requires NEST_TEST_CLI and NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
 async fn rolling_upgrade_and_step_back() {
     use std::fs;
     use tokio::process::Command;
@@ -154,6 +172,14 @@ async fn rolling_upgrade_and_step_back() {
     let mut c = ready(3).await;
     let leader = c.wait_leader().await;
     let voter = 1 + leader % 3;
+    // Send the explicit admin command via a follower.
+    let client = 1 + voter % 3;
+    let activate = &["cluster", "activate-listings"];
+    assert!(
+        cli(&c, client, &["cluster", "ls"], true)
+            .await
+            .contains("listing IDs: inactive")
+    );
     let mut cfg = c.node_config(voter);
     cfg.node.counters_listen = Some("127.0.0.1:0".parse().unwrap());
     assert!(cfg.node.mountpoint.is_none() && cfg.node.listen.ip().is_loopback());
@@ -200,7 +226,12 @@ async fn rolling_upgrade_and_step_back() {
     })
     .await;
     assert!(old.try_wait().unwrap().is_none());
-    assert!(m.activate_listings().await.is_err());
+    let blocked = cli(&c, client, activate, false).await;
+    println!("mixed activation refused: {blocked}");
+    assert!(
+        blocked.contains(&format!("node {voter} does not support")),
+        "{blocked}"
+    );
     assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
     let old_db = nest_meta::open_read(&db).unwrap();
     assert_eq!(
@@ -227,7 +258,18 @@ async fn rolling_upgrade_and_step_back() {
     );
     c.restart(voter).await;
     c.node(voter).meta.barrier().await.unwrap();
-    c.activate_listings().await;
+    assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
+    cli(&c, client, activate, true).await;
+    cli(&c, client, activate, true).await;
+    c.converge().await;
+    assert!(
+        cli(&c, client, &["status"], true)
+            .await
+            .contains("listing IDs: active")
+    );
+    let status: serde_json::Value =
+        serde_json::from_str(&cli(&c, client, &["--json", "cluster", "ls"], true).await).unwrap();
+    assert_eq!(status["listing_ids_active"], true);
     assert_eq!(c.lookup(voter, FileId::ROOT, "before"), Some(marker.id));
     c.stop(voter).await;
     c.node(leader)

@@ -4030,16 +4030,17 @@ names the incarnation of the copy at (file, generation, store). A mismatch
 leaves the copy and the object alone. An import or disk finalize can move
 the primary listing it just made in that same batch.
 
-Every three minutes the leader checks every voter and learner for support.
-If any is old or unreachable, retirement keeps the old replay risk. Hosts
-can step back to 0.10.3 while the database, snapshots and recovery seeds
-are still schema 3. Once all respond positively, one replicated entry
-migrates the schema to 4 and starts the counter everywhere. Existing
-listings start at zero. An insert or store adoption advances the counter.
-A repeat publication keeps the existing stamp.
+Check the state with `nest cluster ls` or `nest status`. Only
+`nest cluster activate-listings` starts the migration. The leader refuses
+if a membership change is pending or a voter or learner cannot confirm
+support. Until activation, schema 3 databases, snapshots and recovery
+seeds allow rollback to 0.10.3, with the previous replay risk. Activation
+migrates to schema 4 and starts the replicated counter. Existing listings
+start at zero. Inserts and store adoption advance the counter, repeat
+publication keeps the stamp.
 
-Activation is irreversible. A distinct snapshot ID key makes 0.10.3
-refuse schema 4 snapshots before restore. Add-before-start still works
-for an offline host, which must start with a supporting build. A host
-that answers the probe but rejects it cannot be added after activation.
-A recovery seed restores the previous voters even when some are offline.
+There is no rollback after activation. The new snapshot ID key makes
+0.10.3 refuse schema 4 snapshots before restore. If added while offline,
+a 0.10.3 host can report running even though its Raft has stopped.
+Upgrade that host. After a power cut on an activated cluster, 0.10.3
+hosts can move the seed metadata to `pre-refound-*` before stopping.

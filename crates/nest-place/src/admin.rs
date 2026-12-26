@@ -305,6 +305,8 @@ pub enum MembershipChange {
     /// Keep a node off the vote at `addr`, where the others dial it: an
     /// off-grid host on the LAN (ADR-071).
     OffgridAt { node: NodeId, addr: String },
+    /// Explicit, irreversible cluster upgrade (ADR-107).
+    ActivateListings,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1286,6 +1288,9 @@ impl Handler for AdminService {
                 AdminReq::Membership(change) => {
                     let meta = a.vfs.data().meta().clone();
                     let r = match change {
+                        MembershipChange::ActivateListings => {
+                            meta.activate_listings().await.map(|_| ())
+                        }
                         MembershipChange::Add { node, addr, voter } => {
                             meta.add_node(node, addr, voter).await
                         }

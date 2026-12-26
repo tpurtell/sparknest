@@ -5,9 +5,12 @@ what is next. Keep entries short; link to benchmarks and ADRs.
 
 ## 2026-12-26 — Unreleased, replica listings (#1360, ADR-107)
 
-Retirement checks the listing identity after all members confirm support.
-Schema 4 prevents an in-place downgrade. Pre-activation Raft snapshots
-remain readable by schema 3 hosts.
+After upgrading every host, use `nest cluster activate-listings` to
+protect restored copies against delayed retirements. Check activation
+with `nest cluster ls`. Activation prevents rollback to 0.10.3. A
+0.10.3 host added offline may report running with Raft stopped until
+upgraded. After a power cut on an activated cluster, 0.10.3 hosts can
+move seed metadata to `pre-refound-*` before stopping.
 
 ## 2026-12-26 — Version 0.10.3: release notes
 

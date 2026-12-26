@@ -106,7 +106,9 @@ pub struct MetaNode {
     incarnation: Option<String>,
     seq: AtomicU64,
     lead: Arc<leadership::State>,
-    membership_change: tokio::sync::Mutex<()>,
+    /// Shared by membership changes (Raft orders them, and one may wait for
+    /// a host for as long as it is off), exclusive for the activation.
+    membership_change: tokio::sync::RwLock<()>,
 }
 
 struct MetaService {
@@ -315,27 +317,7 @@ impl MetaNode {
             incarnation,
             seq: AtomicU64::new(1),
             lead,
-            membership_change: tokio::sync::Mutex::new(()),
-        });
-        // A slow/offline member must never delay individual loss reports.
-        let weak = Arc::downgrade(&node);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(180)).await;
-                let Some(node) = weak.upgrade() else { return };
-                if node.listings_active().unwrap_or(false) {
-                    return;
-                }
-                if node.leader() == Some(node.id()) {
-                    match node.activate_listings().await {
-                        Ok(_) => {
-                            tracing::info!("replica listing identities activated");
-                            return;
-                        }
-                        Err(e) => tracing::debug!(%e, "deferring replica listing activation"),
-                    }
-                }
-            }
+            membership_change: tokio::sync::RwLock::new(()),
         });
         leadership::watch_leader(&node);
         leadership::watch_preferred(&node);
@@ -407,7 +389,7 @@ impl MetaNode {
     /// Make every host in `voters` a voter (adding learners first). Returns
     /// once the change commits; absent hosts catch up when they return.
     pub async fn expand_to(&self, voters: BTreeMap<u64, BasicNode>) -> anyhow::Result<()> {
-        let _guard = self.membership_change.lock().await;
+        let _guard = self.membership_change.read().await;
         let have: BTreeSet<u64> = self
             .metrics()
             .membership_config
@@ -749,23 +731,37 @@ impl MetaNode {
         if self.listings_active()? {
             return Ok(self.applied_index());
         }
-        let members = self.metrics().membership_config;
+        let pending =
+            || anyhow::anyhow!("membership change pending, retry activation once it finishes");
+        drop(self.membership_change.try_write().map_err(|_| pending())?);
+        let metrics = self.metrics();
+        let members = metrics.membership_config;
+        if members != metrics.committed_membership_config
+            || members.membership().get_joint_config().len() != 1
+        {
+            return Err(pending());
+        }
         let peers = members
             .nodes()
             .map(|(id, _)| NodeId(*id))
             .filter(|id| *id != self.id());
         futures::future::try_join_all(peers.map(|peer| async move {
-            anyhow::ensure!(
-                self.listing_support(peer).await == Some(true),
-                "cannot confirm listing support on {peer}"
-            );
+            match self.listing_support(peer).await {
+                Some(true) => (),
+                Some(false) => anyhow::bail!(
+                    "node {} does not support listing IDs, upgrade it before activation",
+                    peer.0
+                ),
+                None => anyhow::bail!("node {} did not answer the listing support check", peer.0),
+            }
             Ok::<_, anyhow::Error>(())
         }))
         .await?;
-        let _guard = self.membership_change.try_lock()?;
+        let _guard = self.membership_change.try_write().map_err(|_| pending())?;
+        let checked = self.metrics();
         anyhow::ensure!(
-            self.metrics().membership_config == members,
-            "membership changed"
+            checked.membership_config == members && checked.committed_membership_config == members,
+            "membership changed during activation, retry"
         );
         let written = self
             .raft
@@ -793,7 +789,7 @@ impl MetaNode {
 
     /// Add a node as learner, then optionally promote it to voter.
     pub async fn add_node(&self, id: NodeId, addr: String, voter: bool) -> anyhow::Result<()> {
-        let _guard = self.membership_change.lock().await;
+        let _guard = self.membership_change.read().await;
         if let Ok(a) = addr.parse() {
             self.rpc.set_peer(id, a);
         }
@@ -817,7 +813,7 @@ impl MetaNode {
     /// once and its address is cleared, so others stop dialling it. Onto the
     /// fabric: its address is set while still a learner, then it is promoted.
     pub async fn set_role(&self, id: NodeId, addr: String) -> anyhow::Result<()> {
-        let _guard = self.membership_change.lock().await;
+        let _guard = self.membership_change.read().await;
         let one = BTreeSet::from([id.0]);
         let node = BTreeMap::from([(id.0, BasicNode { addr: addr.clone() })]);
         if addr.is_empty() {
@@ -869,7 +865,7 @@ impl MetaNode {
         if voter {
             self.set_role(id, String::new()).await?;
         }
-        let _guard = self.membership_change.lock().await;
+        let _guard = self.membership_change.read().await;
         self.rpc.set_peer(id, a);
         self.check_admission(id).await?;
         let node = BTreeMap::from([(id.0, BasicNode { addr })]);
@@ -880,7 +876,7 @@ impl MetaNode {
     }
 
     pub async fn remove_node(&self, id: NodeId) -> anyhow::Result<()> {
-        let _guard = self.membership_change.lock().await;
+        let _guard = self.membership_change.read().await;
         self.raft
             .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([id.0])), false)
             .await?;
