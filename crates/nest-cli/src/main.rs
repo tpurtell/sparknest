@@ -874,7 +874,8 @@ enum ClusterCmd {
         host: String,
         /// The host is gone for good (its disk lost): drop the copies the
         /// cluster records on it. Refused while it answers, and for any
-        /// file it held the last copy of (remove those first).
+        /// file without a confirmed copy elsewhere. Bring the other
+        /// holders online and retry.
         #[arg(long)]
         forget_copies: bool,
     },

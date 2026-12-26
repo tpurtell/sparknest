@@ -4425,8 +4425,8 @@ impl Placer {
     /// Drop every copy recorded on a host that is gone for good (its disk
     /// lost, the host rebuilt): evicting asks the holder, which cannot
     /// answer, so the records go from here. Refused while the host answers,
-    /// and per file for its last live copy (those files are lost: remove
-    /// them). Returns (retired, kept as the last copy).
+    /// and for each record without a confirmed alternative copy.
+    /// Returns (retired count, file IDs for retained records).
     pub async fn forget_copies(&self, host: &HostRef) -> NestResult<(u64, Vec<FileId>)> {
         if host.node == self.vfs.data().id() {
             return Err(NestError::Invalid(
