@@ -215,10 +215,12 @@ impl MetaNode {
     ) -> anyhow::Result<Arc<MetaNode>> {
         std::fs::create_dir_all(&cfg.dir)
             .with_context(|| format!("creating {}", cfg.dir.display()))?;
-        let log = LogStore::open(&cfg.dir.join("raft.sqlite")).context("opening raft log")?;
+        let log =
+            LogStore::open(&cfg.dir.join("raft.sqlite"), cfg.node).context("opening raft log")?;
         let log_handle = log.clone();
         let startup_committed = log.persisted_committed()?.unwrap_or(0);
-        let sm = StateMachine::open(&cfg.dir, handler).context("opening state machine")?;
+        let sm =
+            StateMachine::open(&cfg.dir, cfg.node, handler).context("opening state machine")?;
         let meta_path = sm.meta_path().to_path_buf();
         let incarnation = nest_meta::open_read(&meta_path)
             .ok()
@@ -244,6 +246,7 @@ impl MetaNode {
             cfg.node.0,
             Arc::new(config),
             NetworkFactory {
+                purged_next: log.purged_next.clone(),
                 rpc: rpc.clone(),
                 incarnation: incarnation.clone(),
                 stats: lead.stats.clone(),

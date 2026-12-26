@@ -77,6 +77,7 @@ type SnapshotPause = (
 );
 
 pub struct StateMachine {
+    node: nest_types::NodeId,
     #[cfg(test)]
     pause: Option<SnapshotPause>,
     db: Arc<Mutex<Connection>>,
@@ -89,20 +90,36 @@ pub struct StateMachine {
 
 type Applied = (Option<LogId>, Membership);
 
-fn read_applied(c: &Connection) -> rusqlite::Result<Applied> {
-    let get = |k: &str| -> rusqlite::Result<Option<Vec<u8>>> {
-        c.prepare_cached("SELECT v FROM sm_state WHERE k = ?1")?
-            .query_row(params![k], |r| r.get(0))
-            .optional()
-    };
-    fn dec<T: serde::de::DeserializeOwned>(b: Vec<u8>) -> rusqlite::Result<T> {
-        postcard::from_bytes(&b).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+fn read_state<T: serde::de::DeserializeOwned>(
+    c: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<T>> {
+    let bytes: Option<Vec<u8>> = c
+        .prepare_cached("SELECT v FROM sm_state WHERE k = ?1")?
+        .query_row(params![key], |r| r.get(0))
+        .optional()?;
+    bytes
+        .map(|b| {
+            postcard::from_bytes(&b).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    Box::new(e),
+                )
+            })
         })
-    }
-    let last: Option<LogId> = get("last_applied")?.map(dec).transpose()?.flatten();
-    let mem: Membership = get("membership")?.map(dec).transpose()?.unwrap_or_default();
-    Ok((last, mem))
+        .transpose()
+}
+
+fn last_applied(c: &Connection) -> rusqlite::Result<Option<LogId>> {
+    Ok(read_state(c, "last_applied")?.flatten())
+}
+
+fn read_applied(c: &Connection) -> rusqlite::Result<Applied> {
+    Ok((
+        last_applied(c)?,
+        read_state(c, "membership")?.unwrap_or_default(),
+    ))
 }
 
 /// The Raft format of the openraft values in `sm_state`, if recorded.
@@ -125,7 +142,11 @@ pub fn sm_format(c: &Connection) -> rusqlite::Result<Option<u32>> {
 }
 
 impl StateMachine {
-    pub fn open(dir: &Path, handler: Arc<dyn EffectHandler>) -> rusqlite::Result<Self> {
+    pub fn open(
+        dir: &Path,
+        node: nest_types::NodeId,
+        handler: Arc<dyn EffectHandler>,
+    ) -> rusqlite::Result<Self> {
         let meta_path = dir.join("meta.sqlite");
         let snap_dir = dir.join("snapshots");
         std::fs::create_dir_all(&snap_dir).map_err(|e| {
@@ -181,6 +202,7 @@ impl StateMachine {
         }
         let ckpt = crate::checkpoint::start(&meta_path, crate::checkpoint::INTERVAL);
         Ok(StateMachine {
+            node,
             #[cfg(test)]
             pause: None,
             db: Arc::new(Mutex::new(c)),
@@ -239,6 +261,7 @@ fn snapshot_meta_of(path: &Path) -> rusqlite::Result<Option<(Meta, String)>> {
 }
 
 fn apply_entries(
+    node: nest_types::NodeId,
     c: &mut Connection,
     entries: Vec<Entry>,
 ) -> rusqlite::Result<(Vec<Response>, Vec<Effect>, u64)> {
@@ -248,7 +271,11 @@ fn apply_entries(
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut responses = Vec::with_capacity(entries.len());
     let mut effects = Vec::new();
-    let mut last = None;
+    // Validate against durable state under the same lock as the write,
+    // including on restart when replaying an older node's log.
+    let mut last = last_applied(&tx)?;
+    crate::check_sequence(last.map_or(0, |id| id.index.saturating_add(1)), &entries)
+        .map_err(|msg| crate::local_gap(node, msg))?;
     for e in entries {
         let idx = e.log_id.index as i64;
         last = Some(e.log_id);
@@ -325,13 +352,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             return Ok(());
         }
         let db = self.db.clone();
+        let node = self.node;
         let (responses, effects, index) = tokio::task::spawn_blocking(move || {
             // A busy database is transient (a reader or checkpoint in the
             // way); the transaction rolled back, so retrying is safe. Anything
             // else is fatal for this node, as openraft requires.
             let mut attempt = 0;
             loop {
-                match apply_entries(&mut db.lock(), batch.clone()) {
+                match apply_entries(node, &mut db.lock(), batch.clone()) {
                     Err(rusqlite::Error::SqliteFailure(e, _))
                         if e.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 20 =>
                     {

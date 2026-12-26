@@ -19,9 +19,11 @@ use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct LogStore {
+    pub purged_next: Arc<AtomicU64>,
     db: Arc<Mutex<Connection>>,
     path: PathBuf,
     _ckpt: crate::checkpoint::Checkpointer,
@@ -56,7 +58,7 @@ pub enum Found {
 
 impl LogStore {
     /// Inspect `raft.sqlite` without changing it.
-    pub fn probe(path: &Path) -> rusqlite::Result<Found> {
+    pub fn probe(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Found> {
         if !path.exists() {
             return Ok(Found::Empty);
         }
@@ -78,7 +80,25 @@ impl LogStore {
             |r| r.get(0),
         )?;
         Ok(match (v2, v1) {
-            (Some(v), _) if v == RAFT_FORMAT => Found::Current,
+            (Some(v), _) if v == RAFT_FORMAT => {
+                // Before recovery can select this host as a seed, check even
+                // entries older than last_applied. Purged history is unavailable.
+                let mut expected = Self::get_state::<LogId>(&c, "last_purged")?
+                    .map_or(0, |id| id.index.saturating_add(1));
+                let mut stmt = c.prepare("SELECT idx FROM log ORDER BY idx")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let index = row.get::<_, i64>(0)? as u64;
+                    if index != expected {
+                        return Err(crate::local_gap(
+                            node,
+                            format!("Raft log gap: expected {expected}, got {index}"),
+                        ));
+                    }
+                    expected += 1;
+                }
+                Found::Current
+            }
             (Some(v), _) => Found::Other(v),
             (None, Some(v)) => Found::Other(v),
             (None, None) if !has_state => Found::Empty,
@@ -86,8 +106,8 @@ impl LogStore {
         })
     }
 
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        match Self::probe(path)? {
+    pub fn open(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Self> {
+        match Self::probe(path, node)? {
             Found::Empty | Found::Current => {}
             Found::Other(v) => {
                 return Err(rusqlite::Error::SqliteFailure(
@@ -111,8 +131,11 @@ impl LogStore {
         if Self::get_state::<u32>(&c, "raft_format")?.is_none() {
             Self::put_state(&c, "raft_format", &RAFT_FORMAT)?;
         }
+        let next =
+            Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index.saturating_add(1));
         let ckpt = crate::checkpoint::start(path, crate::checkpoint::INTERVAL);
         Ok(LogStore {
+            purged_next: Arc::new(AtomicU64::new(next)),
             db: Arc::new(Mutex::new(c)),
             path: path.to_path_buf(),
             _ckpt: ckpt,
@@ -207,6 +230,17 @@ impl RaftLogReader<TypeConfig> for LogStore {
             rows.map(|b| dec(&b?)).collect()
         })
         .await
+    }
+
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        let entries = self.try_get_log_entries(start..end).await?;
+        // Check AFTER the read: a purge may win the database lock. Alpha.35
+        // treats an empty read as a heartbeat; Network ends a stalled stream.
+        if start < self.purged_next.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        crate::check_sequence(start, &entries).map_err(io::Error::other)?;
+        Ok(entries)
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
@@ -305,6 +339,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
+        let next = self.purged_next.clone();
         self.blocking(move |c| {
             let tx = c.transaction()?;
             Self::put_state(&tx, "last_purged", &log_id)?;
@@ -312,7 +347,10 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 "DELETE FROM log WHERE idx <= ?1",
                 params![log_id.index() as i64],
             )?;
-            tx.commit()
+            tx.commit()?;
+            // Publish before releasing the database lock to readers.
+            next.fetch_max(log_id.index.saturating_add(1), Ordering::Release);
+            Ok(())
         })
         .await
     }

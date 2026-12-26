@@ -1,0 +1,269 @@
+//! A purge overtakes an active replication stream (#1348). Run in release
+//! too: openraft's own continuity assertions only run in debug builds.
+use nest_meta::Command;
+use nest_raft::{
+    Entry, LogId, MetaNode, MetaNodeConfig, Request, SmEvent, Vote, log_store::LogStore,
+    network::NetworkFactory, state_machine::StateMachine,
+};
+use nest_rpc::{Rpc, RpcConfig};
+use nest_types::NodeId;
+use openraft::{
+    BasicNode, EntryPayload,
+    network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2},
+    raft::AppendEntriesRequest,
+    storage::{RaftLogReader, RaftLogStorage, RaftStateMachine},
+};
+use std::{sync::Arc, time::Duration};
+
+fn id(i: u64) -> LogId {
+    LogId::new(*Vote::new_committed(1, 2).leader_id(), i)
+}
+fn entry(i: u64) -> Entry {
+    Entry {
+        log_id: id(i),
+        payload: EntryPayload::Normal(Request {
+            client: 9,
+            seq: i,
+            cmd: Command::SetSetting {
+                name: format!("e{i}"),
+                value: Some(i),
+            },
+        }),
+    }
+}
+
+async fn rpc(node: u64) -> Rpc {
+    Rpc::bind(RpcConfig {
+        node: NodeId(node),
+        cluster: "test".into(),
+        secret: b"s".to_vec(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        connect_timeout: Duration::from_secs(1),
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_rejects_gap_and_accepts_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = rpc(1).await;
+    let sender = rpc(2).await;
+    let mut factory = NetworkFactory {
+        purged_next: Default::default(),
+        rpc: sender.clone(),
+        incarnation: None,
+        stats: Default::default(),
+    };
+    let mut client = factory
+        .new_client(
+            1,
+            &BasicNode {
+                addr: receiver.local_addr().to_string(),
+            },
+        )
+        .await;
+    let cfg = MetaNodeConfig::new(NodeId(1), dir.path().into(), "test");
+    let node = MetaNode::start(cfg, receiver.clone(), Arc::new(|_: &SmEvent| {}))
+        .await
+        .unwrap();
+    let request = |prev: Option<u64>, indices: &[u64]| AppendEntriesRequest {
+        vote: Vote::new_committed(1, 2),
+        prev_log_id: prev.map(id),
+        entries: indices.iter().copied().map(entry).collect(),
+        leader_commit: indices.last().copied().map(id),
+    };
+    let opt = || RPCOption::new(Duration::from_secs(2));
+    client
+        .append_entries(request(None, &[0, 1, 2]), opt())
+        .await
+        .unwrap();
+    node.wait_applied(2).await.unwrap();
+    for indices in [&[5, 6], &[3, 6]] {
+        let err = client
+            .append_entries(request(Some(2), indices), opt())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Raft log gap"), "{err}");
+        // Bypass the sender guard as an older leader would. Postcard
+        // Envelope { incarnation: None, req: RaftReq::Append(..) }.
+        let wire = nest_rpc::encode(&(None::<String>, 0u8, request(Some(2), indices))).unwrap();
+        let remote = sender
+            .call(
+                NodeId(1),
+                nest_rpc::service::RAFT,
+                wire.into(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(remote.to_string().contains("Raft log gap"), "{remote}");
+        assert_eq!(node.applied_index(), 2);
+    }
+    client
+        .append_entries(request(Some(2), &[3, 4, 5, 6]), opt())
+        .await
+        .unwrap();
+    node.wait_applied(6).await.unwrap();
+    assert_eq!(
+        nest_meta::query::settings(&node.open_reader().unwrap())
+            .unwrap()
+            .len(),
+        7
+    );
+    node.shutdown().await;
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[tokio::test]
+async fn startup_distinguishes_purge_from_missing_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raft.sqlite");
+    let node = NodeId(9);
+    let mut log = LogStore::open(&path, node).unwrap();
+    log.purge(id(4)).await.unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for i in [5, 6, 7] {
+        db.execute(
+            "INSERT INTO log(idx,entry) VALUES (?1,?2)",
+            rusqlite::params![i as i64, postcard::to_stdvec(&entry(i)).unwrap()],
+        )
+        .unwrap();
+    }
+    LogStore::probe(&path, node).unwrap();
+    assert!(log.limited_get_log_entries(3, 8).await.unwrap().is_empty());
+    assert_eq!(log.limited_get_log_entries(5, 8).await.unwrap().len(), 3);
+    drop(log);
+    let mut log = LogStore::open(&path, node).unwrap();
+    assert!(log.limited_get_log_entries(3, 8).await.unwrap().is_empty());
+    for i in [6, 5] {
+        db.execute("DELETE FROM log WHERE idx=?1", [i]).unwrap();
+        assert!(log.limited_get_log_entries(5, 8).await.is_err());
+        let err = LogStore::probe(&path, node).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("node 9: Raft log gap: expected {i}, got 7")),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replay_stops_before_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sm = StateMachine::open(dir.path(), NodeId(7), Arc::new(|_: &SmEvent| {})).unwrap();
+    let batch = |indices: Vec<u64>| {
+        futures::stream::iter(indices.into_iter().map(|i| Ok((entry(i), None))))
+    };
+    sm.apply(batch(vec![0, 1, 2])).await.unwrap();
+    for bad in [vec![5, 6], vec![3, 6]] {
+        let err = sm.apply(batch(bad)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("node 7: Raft log gap: expected")
+                && err.to_string().contains("rejoin"),
+            "{err}"
+        );
+        assert_eq!(sm.applied_state().await.unwrap().0, Some(id(2)));
+    }
+}
+
+#[tokio::test]
+async fn sender_rejects_discontinuous_entries_without_contacting_receiver() {
+    let mut factory = NetworkFactory {
+        purged_next: Default::default(),
+        rpc: rpc(2).await,
+        incarnation: None,
+        stats: Default::default(),
+    };
+    // No address and no receiver: the error must originate locally.
+    let mut client = factory
+        .new_client(
+            1,
+            &BasicNode {
+                addr: String::new(),
+            },
+        )
+        .await;
+    let request = AppendEntriesRequest {
+        vote: Vote::new_committed(1, 2),
+        prev_log_id: Some(id(2)),
+        entries: vec![entry(5)],
+        leader_commit: Some(id(5)),
+    };
+    let err = client
+        .append_entries(request, RPCOption::new(Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Raft log gap: expected 3, got 5"),
+        "{err}"
+    );
+    factory.rpc.shutdown();
+}
+
+#[tokio::test]
+async fn empty_purged_window_ends_only_the_stalled_stream() {
+    use futures::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = LogStore::open(&dir.path().join("sender.sqlite"), NodeId(2)).unwrap();
+    store.purge(id(1000)).await.unwrap();
+    let window = store.limited_get_log_entries(0, 300).await.unwrap();
+    assert!(window.is_empty());
+    let receiver = rpc(1).await;
+    let mut factory = NetworkFactory {
+        purged_next: store.purged_next.clone(),
+        rpc: rpc(2).await,
+        incarnation: None,
+        stats: Default::default(),
+    };
+    let mut client = factory
+        .new_client(
+            1,
+            &BasicNode {
+                addr: receiver.local_addr().to_string(),
+            },
+        )
+        .await;
+    let cfg = MetaNodeConfig::new(NodeId(1), dir.path().into(), "test");
+    let node = MetaNode::start(cfg, receiver.clone(), Arc::new(|_: &SmEvent| {}))
+        .await
+        .unwrap();
+    // Alpha.35 turns the empty window into a heartbeat with the old prev.
+    let empty = |commit| AppendEntriesRequest {
+        vote: Vote::new_committed(1, 2),
+        prev_log_id: None,
+        entries: window.clone(),
+        leader_commit: commit,
+    };
+    let opt = || RPCOption::new(Duration::from_secs(2));
+    for commit in [None, Some(id(1000))] {
+        let input = futures::stream::iter([empty(commit), empty(commit)]);
+        let mut output = client.stream_append(input, opt()).await.unwrap();
+        assert!(output.next().await.unwrap().unwrap().is_ok());
+        let err = output.next().await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("stalled Raft replication"),
+            "{err}"
+        );
+        assert!(output.next().await.is_none());
+    }
+    // Independent heartbeat streams can legitimately report the same
+    // matching point, even before the first commit.
+    for batch in [
+        vec![empty(Some(id(1001)))],
+        vec![empty(Some(id(1001)))],
+        vec![empty(None)],
+    ] {
+        let count = batch.len();
+        let mut output = client
+            .stream_append(futures::stream::iter(batch), opt())
+            .await
+            .unwrap();
+        for _ in 0..count {
+            assert!(output.next().await.unwrap().unwrap().is_ok());
+        }
+    }
+    node.shutdown().await;
+    factory.rpc.shutdown();
+    receiver.shutdown();
+}
