@@ -3,6 +3,15 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Large served reads leave the completion thread (#1367)
+
+- One thread per RDMA device read every file other hosts asked for. Reads
+  of 256 KiB and more now go to at most 8 kernel workers (ADR-107):
+  4.8 -> 9.3 GB/s for two readers on one machine (benchmarks/M16).
+- The counters page shows how busy that thread is and how long requests
+  wait for it.
+- Open: the same between real hosts.
+
 ## 2026-12-26 — Version 0.10.3: release notes
 
 Reads that wait for a host no longer stop everything else on the same CPU,

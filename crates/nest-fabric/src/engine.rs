@@ -68,6 +68,12 @@ pub struct FabricConfig {
     /// Smaller slot tiers for small reads (page faults, lookup rows, kernel
     /// requests), below `chunk`.
     pub small_tiers: Vec<Tier>,
+    /// Served reads of at least this many bytes are done by the kernel's
+    /// io_uring worker threads instead of the completion thread, unless
+    /// the thread has no other read to look after (ADR-107).
+    pub serve_workers_from: usize,
+    /// At most this many such threads per device.
+    pub serve_workers: u32,
     /// Outstanding requests per lane (per direction).
     pub window: u32,
     /// Bytes of remote reads this host has outstanding at once, over all
@@ -136,6 +142,8 @@ impl Default for FabricConfig {
                     staging: 256,
                 },
             ],
+            serve_workers_from: 256 << 10,
+            serve_workers: 8,
             window: 128,
             inflight_bytes: 0,
             devices: Vec::new(),
@@ -528,6 +536,8 @@ struct ServeOp {
     file: ServeFile,
     done: usize,
     want: usize,
+    /// Done by the kernel's worker threads.
+    workers: bool,
     at: std::time::Instant,
     submitted: std::time::Instant,
 }
@@ -540,9 +550,16 @@ struct ServeRing {
 }
 
 impl ServeRing {
-    fn new(wake: &std::fs::File) -> std::io::Result<ServeRing> {
+    fn new(wake: &std::fs::File, cfg: &FabricConfig) -> std::io::Result<ServeRing> {
         use std::os::fd::AsRawFd;
         let ring = io_uring::IoUring::new(SERVE_DEPTH as u32)?;
+        // Both kinds of worker: a read sent straight to the workers has no
+        // file looked up yet, so the kernel counts it as unbounded work,
+        // even on a regular file, and that kind is unlimited unless set.
+        // The bounded kind does small reads that would block. The limit is
+        // kept with the ring and applies to the thread that submits.
+        let n = cfg.serve_workers.max(1);
+        ring.submitter().register_iowq_max_workers(&mut [n, n])?;
         ring.submitter().register_eventfd(wake.as_raw_fd())?;
         Ok(ServeRing {
             ring,
@@ -559,6 +576,11 @@ impl ServeRing {
         let Some(op) = self.ops[idx].as_ref() else {
             return false;
         };
+        let flags = if op.workers {
+            io_uring::squeue::Flags::ASYNC
+        } else {
+            io_uring::squeue::Flags::empty()
+        };
         let e = io_uring::opcode::Read::new(
             io_uring::types::Fd(op.file.file.as_raw_fd()),
             op.slot.ptr().wrapping_add(op.done),
@@ -566,6 +588,7 @@ impl ServeRing {
         )
         .offset(op.req.offset + op.done as u64)
         .build()
+        .flags(flags)
         .user_data(idx as u64);
         // SAFETY: the buffer is op's staging slot and the fd its open
         // object, both owned by `ops[idx]` until this read's completion is
@@ -817,6 +840,8 @@ pub struct Stats {
     pub serve_read_ns: AtomicU64,
     /// Reads served through the io_uring path (all of them now).
     pub served_fast: AtomicU64,
+    /// Of those, handed to the kernel's worker threads (ADR-107).
+    pub served_by_workers: AtomicU64,
     /// Reads made through a `Reservation` (answered by callback).
     pub read_now: AtomicU64,
     /// Remote writes this host made (answered, applied), and their bytes.
@@ -897,7 +922,7 @@ impl Fabric {
             let wake = std::fs::File::from(unsafe {
                 <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(efd)
             });
-            let serve = Mutex::new(ServeRing::new(&wake)?);
+            let serve = Mutex::new(ServeRing::new(&wake, &cfg)?);
             let info = crate::counters::PortInfo {
                 device: r.ibdev.clone(),
                 port: r.port,
@@ -2160,14 +2185,17 @@ impl Fabric {
         };
         let (file, generation) = (FileId(req.file), Generation(req.generation));
         match src.open_now(file, generation) {
+            // Started by `serve_work`, once this round's requests are all
+            // here and finished reads are off the ring: only then is it
+            // known whether a read is alone.
             Some(Ok(f)) => {
-                lane.dev.serve.lock().waiting.push_back(Waiting {
-                    lane: lane.clone(),
+                let dev = lane.dev.clone();
+                dev.serve.lock().waiting.push_back(Waiting {
+                    lane,
                     req,
                     file: f,
                     at,
                 });
-                self.pump(&lane.dev);
             }
             Some(Err(e)) => self.answer(&lane, &req, Err(e)),
             None => {
@@ -2237,6 +2265,15 @@ impl Fabric {
                 i += 1;
                 continue;
             };
+            // Submitted plainly, a buffered read is done right here: page
+            // allocation, read-ahead and copy, on the thread every reader
+            // depends on. Large ones go to the kernel's workers, except a
+            // lone one: it holds nobody up, and is quicker without them.
+            let workers = len >= self.cfg.serve_workers_from
+                && (s.free.len() < SERVE_DEPTH || s.waiting.len() > 1);
+            if workers {
+                self.stats.served_by_workers.fetch_add(1, Ordering::Relaxed);
+            }
             let w = s.waiting.remove(i).expect("in range");
             let idx = s.free.pop().expect("checked");
             s.ops[idx] = Some(ServeOp {
@@ -2246,6 +2283,7 @@ impl Fabric {
                 file: w.file,
                 done: 0,
                 want: len,
+                workers,
                 at: w.at,
                 submitted: std::time::Instant::now(),
             });
@@ -2574,6 +2612,93 @@ mod tests {
         );
         assert_eq!(reported, Some(libc::EIO));
         request_flush(|| Ok(()), |_| panic!("successful transition"));
+    }
+
+    /// Serves the read end of a pipe: reads of it end only when it is fed.
+    struct Held(Arc<std::fs::File>);
+
+    impl ReadSource for Held {
+        fn open_now(&self, _: FileId, _: Generation) -> Option<Result<ServeFile, NestError>> {
+            Some(Ok(ServeFile {
+                file: self.0.clone(),
+                guard: Box::new(()),
+            }))
+        }
+        fn open(
+            &self,
+            _: FileId,
+            _: Generation,
+        ) -> BoxFuture<'static, Result<ServeFile, NestError>> {
+            unreachable!("always open")
+        }
+    }
+
+    /// When serving stops with reads still running, the kernel may yet
+    /// write into their staging slots: these never go back to the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slots_of_running_reads_outlive_the_ring() {
+        let mut hosts = Vec::new();
+        for id in 1..=2 {
+            let rpc = nest_rpc::Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "slots-test".into(),
+                secret: b"s".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(2),
+            })
+            .await
+            .unwrap();
+            let cfg = FabricConfig {
+                server_slots: 8,
+                ..FabricConfig::default()
+            };
+            let Some(f) = Fabric::start(NodeId(id), cfg, rpc.clone()).unwrap() else {
+                return; // no RoCE here
+            };
+            hosts.push((rpc, f));
+        }
+        hosts[1].0.set_peer(NodeId(1), hosts[0].0.local_addr());
+        let (r, feed) = nix::unistd::pipe().unwrap();
+        let src: Arc<dyn ReadSource> = Arc::new(Held(Arc::new(r.into())));
+        let (reader_rpc, reader) = hosts.pop().unwrap();
+        let (rpc, server) = hosts.pop().unwrap();
+        server.set_source(Arc::downgrade(&src));
+        let reads: Vec<_> = (0..3)
+            .map(|_| {
+                let f = reader.clone();
+                tokio::spawn(async move {
+                    let r = f.read(NodeId(1), FileId(1), Generation(1), 0, 1 << 20);
+                    r.await.map(|b| b.len())
+                })
+            })
+            .collect();
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..2000 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never: {what}");
+        };
+        let pools: Vec<_> = server
+            .devices
+            .iter()
+            .map(|d| d.staging.big().clone())
+            .collect();
+        let free = || pools.iter().map(|p| p.available()).sum::<usize>();
+        let all = 8 * pools.len();
+        until("three reads running", &|| free() == all - 3).await;
+        let gone = Arc::downgrade(&server);
+        server.shutdown();
+        reader.shutdown();
+        drop((server, rpc));
+        reads.iter().for_each(|r| r.abort());
+        // Its thread, which submitted the reads, holds it while it works.
+        until("serving has stopped", &|| gone.strong_count() == 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(free(), all - 3, "a slot went back while being read into");
+        drop((feed, reader, reader_rpc));
     }
 
     #[test]

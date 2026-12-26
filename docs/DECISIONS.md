@@ -4021,3 +4021,53 @@ reads on each CPU left 28 MiB of payload pages resident at depth 18.
 Sixteen simultaneous reads on each CPU in turn left 137 MiB. The kernel
 split those reads into 128 KiB requests. These measurements understate
 the possible footprint with 1 MiB requests.
+
+## ADR-107 — The kernel's workers do large served reads (2026-12-26, amends ADR-034)
+
+**Context.** ADR-034 serves every read on the RDMA device's one completion
+thread. io_uring does not take a buffered read off that thread: it tries
+the read at once, and page allocation, read-ahead and the copy out of the
+page cache all run where it was submitted. raptor has one device, so one
+thread did that for all readers: 3 to 5 GB/s of cold files however many
+hosts asked, from a disk that reads 12, with the thread 100% busy. Two
+Sparks loading a model got 3.0 GB/s together (#1367).
+
+**Decision.**
+1. Reads of at least 256 KiB (`serve_workers_from`) carry `IOSQE_ASYNC`:
+   the kernel's io_uring worker threads do them, through the page cache as
+   before. The completion thread submits them and sends the answers.
+2. A large read stays on the completion thread when that has no other read
+   to look after. It holds nobody up there, and handing it over made a lone
+   cached 1 MiB read about 12% slower. To know, requests are started once
+   per round, after finished reads are taken off the ring.
+3. At most 8 workers per device (`serve_workers`). Two readers got 4.7 GB/s
+   with one, 7.9 with 4, 9.4 with 8, 10.1 with 12, 10.9 with 16 and 11.5
+   with 32, on 8 cores: past 8, twice the threads bring a sixth more. The
+   Sparks serve too, with 20 cores and an engine beside us.
+4. Smaller reads are served as before. At 128 KiB the workers gained a
+   quarter in rate and doubled the slowest reads.
+
+**The limit must be set for both kinds of worker.** A read sent straight to
+the workers has no file looked up yet, and the kernel (7.0) counts work
+without a file as unbounded. That kind is limited by `RLIMIT_NPROC` only,
+so setting the bounded limit alone changed nothing: 29 threads for a limit
+of 1. `tests/worker_limit.rs` counts them. The limit belongs to the thread
+that submits, not to the ring or the host; its default for bounded work is
+min(ring entries, 4 x CPUs). None of this depends on the architecture.
+Workers follow a cgroup's cpuset, not the affinity mask of the thread they
+work for (`taskset` does not hold them). Setting the limit needs Linux 5.15;
+without it the fabric does not start.
+
+**Not O_DIRECT.** It was as fast, but Sparks that load the same package
+would each read it from the disk; the page cache saves the second read.
+
+**Fairness is unchanged.** Requests wait in one queue in the order they
+came, so a reader's share is its share of what is outstanding. With two
+readers keeping 64 reads each in flight, a third with a single read waited
+as long as they did (17 ms, 33 ms before). The 64 large staging slots did
+fill up, but starved nobody, so nothing is reserved per reader.
+
+**A slot belongs to its read until the kernel is done with it**, whatever
+happens to the reader's connection or to the fabric. When serving stops
+with reads running, their slots are not returned: the process keeps that
+memory until it ends.
