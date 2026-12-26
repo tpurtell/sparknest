@@ -3454,7 +3454,7 @@ impl Vfs {
                     if !matches!(r, Err(NestError::Stale)) {
                         return r.map(|_| ());
                     }
-                    retry.wait(self, 0).await?;
+                    retry.wait(self, 0, epoch).await?;
                 }
             }
         }
@@ -3529,7 +3529,7 @@ impl Vfs {
             if !matches!(r, Err(NestError::Stale)) {
                 return r;
             }
-            retry.wait(self, tid).await?;
+            retry.wait(self, tid, epoch).await?;
         }
     }
 
@@ -4531,22 +4531,40 @@ impl Vfs {
 /// A grant may have committed before the owner has applied it. Limit
 /// waiting after explicit Stale rejections, never the mutation itself.
 struct MutationRetry {
-    until: Option<Instant>,
+    /// When the attempt under way began.
+    began: Instant,
+    /// The grant waited for, and until when; how many there were.
+    until: Option<(Epoch, Instant)>,
+    grants: u32,
     pause: Duration,
 }
 
 impl MutationRetry {
     fn new() -> Self {
         Self {
+            began: Instant::now(),
             until: None,
+            grants: 0,
             pause: STALE_PAUSE,
         }
     }
 
-    async fn wait(&mut self, vfs: &Vfs, tid: u32) -> NestResult<()> {
+    async fn wait(&mut self, vfs: &Vfs, tid: u32, epoch: Epoch) -> NestResult<()> {
         let now = Instant::now();
-        let until = *self.until.get_or_insert_with(|| now + vfs.d.lease());
-        if now >= until || vfs.abandoned(tid) {
+        // The grant may end while this waits. The next one gets a limit of
+        // its own, as its owner has to apply it too, but only once.
+        let until = match self.until {
+            Some((e, until)) if e == epoch || self.grants > 1 => until,
+            _ => {
+                self.grants += 1;
+                let until = now + vfs.d.lease();
+                self.until = Some((epoch, until));
+                until
+            }
+        };
+        // Only an attempt that began after the limit was the last: the answer
+        // to an earlier one may have waited here for as long.
+        if self.began >= until || vfs.abandoned(tid) {
             return Err(NestError::Busy("ownership kept changing".into()));
         }
         // Try once more even if refresh or acquiring the next epoch takes
@@ -4561,6 +4579,7 @@ impl MutationRetry {
         if vfs.abandoned(tid) {
             return Err(NestError::Busy("ownership kept changing".into()));
         }
+        self.began = Instant::now();
         Ok(())
     }
 }

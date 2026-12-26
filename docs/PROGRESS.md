@@ -17,8 +17,8 @@ or later, and can go back.
   take up to 18 MiB per CPU, 1.1 GiB on a host with 64.
 - Closing a sealed file opened for reading asks the daemon nothing, so a
   killed process does not hang on it (#1344, ADR-099).
-- Reads and writes wait up to one lease for a file whose owner is just
-  changing, instead of failing (#1340, #1341, ADR-056).
+- Reads wait up to one lease for a file whose owner is just changing, writes
+  up to about two, instead of failing (#1340, #1341, ADR-056).
 
 ### Copies
 

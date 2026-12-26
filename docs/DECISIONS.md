@@ -1519,6 +1519,11 @@ was served within 150 ms, and a copy missing on disk should not hold a reader
 for the whole recovery wait. A read gets that lease once, whether
 `Unavailable` or a wait for a restart (ADR-099) comes in between.
 
+Writes, appends and truncates wait the same way when the owner refuses them
+before doing anything (#1341). Only an attempt that began after the lease was
+over is the last one, and if the grant changes meanwhile, the new one gets a
+lease of its own, once: a write can wait up to about two leases.
+
 ## ADR-057 — A 10G standby for the control plane and data; remote writes over RDMA; leader handoff and a preferred leader; serve cache closed on fence (2026-10-17)
 
 **Context.** ADR-056 shortened control-plane retransmits but left every
