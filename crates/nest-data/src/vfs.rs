@@ -2925,7 +2925,8 @@ impl Vfs {
     pub async fn read_for(&self, tid: u32, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
         // A host that comes and goes holds no read for longer than one
         // restart.
-        let give_up = Instant::now() + self.cfg.restart_wait;
+        let start = Instant::now();
+        let give_up = start + self.cfg.restart_wait;
         // When the read first failed, anew after a restart, and when first
         // as Stale, which never moves: one read, one limit.
         let (mut failed, mut stale) = (None, None);
@@ -2933,10 +2934,24 @@ impl Vfs {
         let (mut recovering, mut restarted) = (false, false);
         loop {
             let r = self.read_once(fh, offset, size, recovering).await;
+            let first_try = !recovering;
             recovering = true;
             match r {
                 Err(ReadFailure::Offline(e, holders)) => {
                     if !self.wait_for_restart(tid, fh, &holders, give_up).await {
+                        // A quick rejection can be based entirely on probes
+                        // sent before this read. Allow one short round on
+                        // open sockets, in parallel, after the quorum check.
+                        let limit = (self.d.lease() / 3).min(2 * RESTART_CHECK);
+                        let left = limit.saturating_sub(start.elapsed());
+                        if first_try
+                            && !left.is_zero()
+                            && !self.abandoned(tid)
+                            && self.read_peers.any_fresh(self.rpc(), &holders, left).await
+                            && !self.abandoned(tid)
+                        {
+                            continue;
+                        }
                         return Err(e);
                     }
                     // Back, it may take a moment until it serves.

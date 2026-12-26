@@ -4369,3 +4369,22 @@ NoService maps to Unavailable. Losing the reply after dispatch still leaves a wr
 
 **Alternative.** A new envelope per request needs negotiation with 0.10.3
 and does not protect an upgraded caller asking an older leader.
+
+## ADR-117 — Check an open connection once before a fast read failure (2026-12-27, amends ADR-099)
+
+A ping sent during an outage can still be in flight after the peer has
+recovered. Even after it times out, backoff can hide recovery for four
+leases (eight seconds). A quorum refresh alone says nothing about DATA.
+
+If the first attempt would return offline after refresh and the restart
+check, give still-connected holders one short DATA ping in parallel.
+Concurrent readers share it. Allow two restart check intervals (200 ms,
+covering the 150 ms delayed replies in the recovery test), capped at a
+third of a lease, counted from read start. A reader that already waited
+this long, or has no open connection, spends nothing more. A silent but
+connected host can cost a fast failure that extra time. This is the
+tradeoff for noticing recovery without waiting a whole lease.
+
+Failure leaves normal backoff alone. Success retires the older probe and
+returns to the normal quorum and generation checks. The ping itself
+never authorizes a read. A lost or late reply can still require a retry.

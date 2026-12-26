@@ -3,6 +3,13 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — First read after an outage (#1420, ADR-117)
+
+After all replicas went silent on open connections, the first read after
+healing failed in 0.82 ms during an eight-second backoff. A short shared
+ping restored that read in 4.65 ms on three local test hosts. A genuinely
+silent socket can now cost a fast failure up to 200 ms from read start.
+
 ## 2026-12-27 — Check the cluster before asking another host (#1417, ADR-116)
 
 A returning voter or off-grid host checks the running cluster on each

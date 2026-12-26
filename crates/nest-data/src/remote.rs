@@ -159,6 +159,7 @@ struct ReadPeer {
     backoff: Duration,
     disconnected: bool,
     probe: Arc<tokio::sync::Mutex<Option<bool>>>,
+    fresh: Weak<tokio::sync::OnceCell<bool>>,
 }
 
 impl ReadPeers {
@@ -174,6 +175,71 @@ impl ReadPeers {
             return false;
         }
         p.retry.is_some()
+    }
+
+    /// Check all candidates in parallel with a single deadline, including
+    /// time spent joining another reader's ping.
+    pub(crate) async fn any_fresh(
+        &self,
+        rpc: &nest_rpc::Rpc,
+        holders: &[NodeId],
+        limit: Duration,
+    ) -> bool {
+        use futures::StreamExt;
+        let mut checks = holders
+            .iter()
+            .map(|&peer| self.fresh(rpc, peer, limit))
+            .collect::<futures::stream::FuturesUnordered<_>>();
+        tokio::time::timeout(limit, async {
+            while let Some(alive) = checks.next().await {
+                if alive {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// A still-open connection may have healed since a lost ping. Readers
+    /// about to fail share a short check, independent of that earlier ping.
+    /// A failure neither extends backoff nor survives the waiting readers.
+    async fn fresh(&self, rpc: &nest_rpc::Rpc, peer: NodeId, limit: Duration) -> bool {
+        if !rpc.connected(peer) {
+            return false;
+        }
+        let gate = {
+            let mut peers = self.peers.lock();
+            let Some(p) = peers.get_mut(&peer) else {
+                return true;
+            };
+            p.fresh.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(tokio::sync::OnceCell::new());
+                p.fresh = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        *gate
+            .get_or_init(|| async {
+                if !matches!(
+                    call(rpc, peer, &DataReq::Ping, limit).await,
+                    Ok(DataResp::Done)
+                ) {
+                    return false;
+                }
+                // Retire the older probe too. Its late failure must not mark
+                // this peer down again. Never clear a newer generation.
+                let mut peers = self.peers.lock();
+                if peers
+                    .get(&peer)
+                    .is_some_and(|p| p.fresh.ptr_eq(&Arc::downgrade(&gate)))
+                {
+                    peers.remove(&peer);
+                }
+                true
+            })
+            .await
     }
 
     /// A quorum outage can make every holder look down. When metadata

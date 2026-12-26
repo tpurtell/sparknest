@@ -463,9 +463,17 @@ async fn a_silent_holder_gets_only_one_slow_recheck() {
     })
     .await
     .expect("other reads queued behind the probe");
-    assert!(matches!(probe.await, Err(NestError::Unavailable(_))));
+    // The original ping's reply was lost. A fresh read can discover
+    // recovery even before that ping expires.
     c.heal();
-    tokio::time::sleep(lease).await;
+    let first = tokio::time::timeout(lease / 2, v.read(second, 0, 64))
+        .await
+        .expect("healed read waited for an older ping");
+    assert_eq!(first.unwrap(), b"remote");
+    // The old read can now find the healed peer on its quorum refresh.
+    if let Ok(bytes) = probe.await {
+        assert_eq!(bytes, b"remote");
+    }
     assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
     for handle in [fh, second, good] {
         v.release(handle, None).await;
@@ -1124,4 +1132,33 @@ async fn waiting_reads_end_with_the_daemon_though_a_copy_appears() {
     // Whoever looked before the end may have read the copy.
     let ended = got.iter().filter(|r| r.is_err()).count();
     assert!(ended > got.len() / 2, "{ended} of {}", got.len());
+}
+
+/// With a two-second lease the third failed retry leaves eight seconds
+/// on the timer. The open TCP socket tells us nothing about healing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn first_read_after_healing_during_eight_second_backoff() {
+    let (c, reader, holder, _) = slow_pings(Duration::ZERO).await;
+    let f = file(&c, holder, "shard", b"remote").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    let rpc = &c.node(reader).rpc;
+    rpc.filter().mute(NodeId(holder));
+    let lease = c.tuning.lease;
+    for delay in [Duration::ZERO, Duration::ZERO, lease, 2 * lease] {
+        tokio::time::sleep(delay).await;
+        let t = Instant::now();
+        let r = v.read(fh, 0, 64).await;
+        println!("silent after {delay:?}: {:?} {r:?}", t.elapsed());
+        assert!(matches!(r, Err(NestError::Unavailable(_))));
+        assert!(t.elapsed() >= lease && rpc.connected(NodeId(holder)));
+    }
+    c.heal();
+    let t = Instant::now();
+    let r = v.read(fh, 0, 64).await;
+    println!("first read after healing: {:?} {r:?}", t.elapsed());
+    assert_eq!(r.unwrap(), b"remote");
+    assert!(t.elapsed() < lease);
+    v.release(fh, None).await;
 }
