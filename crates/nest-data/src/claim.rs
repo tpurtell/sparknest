@@ -456,7 +456,7 @@ impl DataNode {
     }
 
     /// Whether `key` is a working object of this host.
-    fn writing(&self, key: ObjectKey) -> bool {
+    pub(crate) fn writing(&self, key: ObjectKey) -> bool {
         self.with_reader(|c| query::getattr(c, key.file))
             .map(|a| {
                 a.is_some_and(|a| a.owner == Some(self.id()) && a.generation == key.generation)

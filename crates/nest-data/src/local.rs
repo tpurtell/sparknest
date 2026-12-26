@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 
 /// Object operations are sharded by file id so that operations on one file
 /// run in apply order while different files proceed in parallel.
@@ -138,8 +138,14 @@ pub struct DataNode {
     pub(crate) store: Arc<ObjectStore>,
     pub(crate) meta: OnceLock<Arc<MetaNode>>,
     shards: Vec<mpsc::UnboundedSender<ObjOp>>,
-    /// Workers hold operations while reconciliation runs.
-    gate: watch::Sender<bool>,
+    /// Object operations share it. A scan of the store has it alone, so one
+    /// scan at a time, and none next to an operation.
+    work: Arc<RwLock<()>>,
+    /// `work`, held from the start until the first check is done.
+    starting: Mutex<Option<OwnedRwLockWriteGuard<()>>>,
+    /// Tests: run before a lost copy is retired.
+    #[cfg(debug_assertions)]
+    pub before_retire: nest_store::Hook,
     pub(crate) st: Mutex<State>,
     /// Who is at which unlisted object.
     pub(crate) claims: Arc<Claims>,
@@ -155,6 +161,9 @@ pub struct DataNode {
     /// Set once this node has passed a leader read barrier after start:
     /// before that its view may predate invalidations and it serves nothing.
     caught_up: std::sync::atomic::AtomicBool,
+    /// Set once `spawn_first_check` is past its wait, or a crashed host is
+    /// admitted: from then on a snapshot is reconciled when it arrives.
+    checked: std::sync::atomic::AtomicBool,
     /// False while a host that crashed is being checked (fsck): it serves
     /// nothing until admitted.
     admitted: std::sync::atomic::AtomicBool,
@@ -239,7 +248,8 @@ impl DataNode {
         opts: DataOptions,
     ) -> (Arc<DataNode>, Arc<dyn EffectHandler>) {
         let state_dir = opts.state_dir.unwrap_or_else(|| store.root().to_path_buf());
-        let (gate, _) = watch::channel(false);
+        let work = Arc::new(RwLock::new(()));
+        let starting = work.clone().try_write_owned().expect("a new lock");
         let (stopping, _) = watch::channel(false);
         let mut senders = Vec::with_capacity(SHARDS);
         let mut receivers = Vec::with_capacity(SHARDS);
@@ -254,7 +264,10 @@ impl DataNode {
             store,
             meta: OnceLock::new(),
             shards: senders,
-            gate,
+            work: work.clone(),
+            starting: Mutex::new(Some(starting)),
+            #[cfg(debug_assertions)]
+            before_retire: Default::default(),
             st: Mutex::new(State::default()),
             claims: Arc::default(),
             ready_notify: Notify::new(),
@@ -264,6 +277,7 @@ impl DataNode {
             stopping,
             deletions: AtomicU64::new(0),
             caught_up: std::sync::atomic::AtomicBool::new(false),
+            checked: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(true),
             lease_until: Mutex::new(None),
             lease,
@@ -277,7 +291,7 @@ impl DataNode {
             disk_transfers: opts.disk_transfers.unwrap_or(DISK_TRANSFERS).max(1),
         });
         for rx in receivers {
-            tokio::spawn(worker(Arc::downgrade(&d), rx, d.gate.subscribe()));
+            tokio::spawn(worker(Arc::downgrade(&d), rx, work.clone()));
         }
         let h: Arc<dyn EffectHandler> = Arc::new(Handler(Arc::downgrade(&d)));
         (d, h)
@@ -712,10 +726,7 @@ impl DataNode {
             Err(e) => anyhow::bail!("removing {}: {e}", hold.display()),
         }
         self.held.store(false, Ordering::SeqCst);
-        let _ = self.gate.send(false);
-        let r = self.reconcile().await;
-        let _ = self.gate.send(true);
-        let r = r?;
+        let r = self.reconcile().await?;
         tracing::warn!(
             removed = r.deleted.len(),
             "released: removed what nothing lists here"
@@ -770,16 +781,19 @@ impl DataNode {
     ) -> anyhow::Result<ReconcileReport> {
         meta.wait_startup_replay().await?;
         let _ = self.meta.set(meta);
+        let starting = self.starting.lock().take();
         let report = if trust_local {
-            self.reconcile().await?
+            self.scan().await?
         } else {
             self.admitted.store(false, Ordering::SeqCst);
             ReconcileReport::default()
         };
-        let _ = self.gate.send(true);
         self.clone().spawn_catch_up();
         if trust_local {
-            self.clone().spawn_startup_duties(report.clone());
+            self.clone().spawn_startup_duties();
+            self.spawn_first_check(starting);
+        } else {
+            drop(starting);
         }
         crate::session::spawn(self.clone());
         Ok(report)
@@ -787,6 +801,8 @@ impl DataNode {
 
     /// Start serving (after the recovery fsck of a host that crashed).
     pub fn admit(&self) {
+        // The fsck was its first check; a later snapshot gets its own.
+        self.checked.store(true, Ordering::SeqCst);
         self.admitted.store(true, Ordering::SeqCst);
     }
 
@@ -828,24 +844,45 @@ impl DataNode {
                     // rolled back past. Deleting them here would lose data.
                     return;
                 }
-                let weak = self.weak.clone();
-                let _ = self.gate.send(false);
-                tokio::spawn(async move {
-                    let Some(d) = weak.upgrade() else { return };
-                    match d.reconcile().await {
-                        Ok(r) => {
-                            tracing::info!(?r, "reconciled after snapshot install");
-                            let _ = d.gate.send(true);
-                            d.retire_missing(r.missing).await;
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "reconcile after snapshot failed");
-                            let _ = d.gate.send(true);
-                        }
-                    }
-                });
+                // Before the first check: that one covers the log after the
+                // snapshot too.
+                if self.checked.load(Ordering::SeqCst) {
+                    self.spawn_reconcile();
+                }
             }
         }
+    }
+
+    /// Reconcile again once what was committed at the start is applied: only
+    /// then is it known which copies are listed here (a wiped host started
+    /// with no metadata at all). Until then the workers wait, so nothing the
+    /// log says about this host's past is done again.
+    fn spawn_first_check(&self, starting: Option<OwnedRwLockWriteGuard<()>>) {
+        let (weak, meta) = (self.weak.clone(), self.meta().clone());
+        let mut stop = self.stopping.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = meta.wait_current() => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            if let Some(d) = weak.upgrade() {
+                d.checked.store(true, Ordering::SeqCst);
+                if let Err(e) = d.scan().await {
+                    tracing::error!(error = %e, "reconcile failed");
+                }
+            }
+            drop(starting);
+        });
+    }
+
+    fn spawn_reconcile(&self) {
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            let Some(d) = weak.upgrade() else { return };
+            if let Err(e) = d.reconcile().await {
+                tracing::error!(error = %e, "reconcile failed");
+            }
+        });
     }
 
     fn on_effect(&self, e: &Effect) {
@@ -1020,8 +1057,15 @@ impl DataNode {
                     Ok(())
                 } else if let Some(from) = from.filter(|f| st.exists(*f)) {
                     st.rekey(from, key)
+                } else if !self.writing(key) {
+                    Ok(()) // replayed from the log: an empty object is no copy
                 } else {
-                    st.create(key).map(|_| ())
+                    // Asked again now that it exists: only a file still
+                    // being written may have an empty object.
+                    st.create(key).and_then(|_| match self.writing(key) {
+                        true => Ok(()),
+                        false => st.delete(key).map(|_| ()),
+                    })
                 };
                 match r {
                     Ok(()) => {
@@ -1072,9 +1116,24 @@ impl DataNode {
         }
     }
 
-    /// Make the object directory agree with committed metadata. Runs with
-    /// workers held so no queued operation interleaves with the scan.
+    /// Make the object directory agree with committed metadata, and retire
+    /// lost copies. Waits for a scan or an operation under way; operations
+    /// asked for meanwhile wait for this.
     pub async fn reconcile(&self) -> anyhow::Result<ReconcileReport> {
+        let Some(d) = self.weak.upgrade() else {
+            anyhow::bail!("shutting down");
+        };
+        // A task of its own: should the caller give up, the lock still stays
+        // until the scan is over.
+        tokio::spawn(async move {
+            let _alone = d.work.clone().write_owned().await;
+            d.scan().await
+        })
+        .await?
+    }
+
+    /// [`DataNode::reconcile`] for a caller that has `work` to itself.
+    async fn scan(&self) -> anyhow::Result<ReconcileReport> {
         let Some(d) = self.weak.upgrade() else {
             anyhow::bail!("shutting down");
         };
@@ -1117,21 +1176,27 @@ impl DataNode {
             );
         }
         report.deleted.extend(disk_report.deleted);
-        self.retire_disk_missing(disk_missing);
+        let mine = report.missing.iter().map(|k| (me.live_store(), *k));
+        self.spawn_retire(mine.chain(disk_missing).collect());
         let mut st = self.st.lock();
         let mine = me.live_store();
         st.fenced
             .retain(|(s, k)| *s != mine || !report.deleted.contains(k));
         st.working_on.extend(on_disks);
+        drop(st);
         let owned = {
             let c = self.meta().open_reader()?;
             query::owned_by(&c, me)?
         };
         for a in owned {
-            st.ready.insert(ObjectKey::new(a.id, a.generation));
+            let key = ObjectKey::new(a.id, a.generation);
+            // One granted since the scan is still to be prepared.
+            if self.working_store(key).exists(key) {
+                self.st.lock().ready.insert(key);
+            }
         }
-        drop(st);
         self.ready_notify.notify_waiters();
+        tracing::info!(?report, "reconciled with the cluster's metadata");
         Ok(report)
     }
 
@@ -1185,54 +1250,88 @@ impl DataNode {
         });
     }
 
-    /// Metadata says we hold these copies but the disk does not: stop
-    /// advertising them.
-    async fn retire_missing(&self, missing: Vec<ObjectKey>) {
-        for k in missing {
-            tracing::error!(?k, "replica missing from local store; retiring it");
-            let r = self
-                .meta()
-                .propose(nest_meta::Command::RetireReplica {
-                    file: k.file,
-                    generation: k.generation,
-                    store: self.id.live_store(),
-                    allow_last: true,
-                })
-                .await;
-            if let Err(e) = r {
-                tracing::warn!(?k, error = %e, "retiring missing replica failed");
+    /// Whether the metadata lists this copy while its object is gone. A disk
+    /// that cannot tell now loses nothing.
+    fn lost(&self, store: StoreId, k: ObjectKey) -> bool {
+        let Some(st) = self.store_for(store) else {
+            return false;
+        };
+        match self.with_reader(|c| query::getattr(c, k.file)) {
+            Ok(a) => {
+                self.lists(store, k).unwrap_or(false) && gone(st.size(k), a.map_or(0, |a| a.size))
             }
+            Err(_) => false,
         }
     }
 
-    /// Copies metadata lists on a disk that the disk does not have.
-    fn retire_disk_missing(&self, missing: Vec<(StoreId, ObjectKey)>) {
-        if missing.is_empty() {
+    /// Stop advertising copies whose objects are gone, in the background.
+    fn spawn_retire(&self, lost: Vec<(StoreId, ObjectKey)>) {
+        if lost.is_empty() {
             return;
         }
-        let Some(d) = self.weak.upgrade() else { return };
+        let weak = self.weak.clone();
         tokio::spawn(async move {
-            for (store, k) in missing {
-                tracing::error!(?k, %store, "copy missing from its disk; retiring it");
-                let _ = d
-                    .meta()
-                    .propose(nest_meta::Command::RetireReplica {
-                        file: k.file,
-                        generation: k.generation,
-                        store,
-                        allow_last: true,
-                    })
-                    .await;
+            for (store, k) in lost {
+                let Some(d) = weak.upgrade() else { return };
+                if *d.stopping.borrow() {
+                    return;
+                }
+                d.retire_lost(store, k).await;
             }
         });
     }
 
-    /// After startup: report lost replicas and settle ownerships whose
-    /// writers died with the previous process.
-    fn spawn_startup_duties(self: Arc<Self>, report: ReconcileReport) {
+    /// Retire one lost copy, holding its claim until the answer is here,
+    /// however long that takes. Nobody can put the copy back before, and a
+    /// request that was answered changes nothing if it arrives once more: so
+    /// a late retirement never hits a copy that was restored.
+    async fn retire_lost(&self, store: StoreId, k: ObjectKey) {
+        if !self.lost(store, k) {
+            return;
+        }
+        let Some(st) = self.store_for(store) else {
+            return;
+        };
+        let mut stop = self.stopping.subscribe();
+        let claim = tokio::select! {
+            c = self.claim(store, &st, k) => c,
+            _ = stop.wait_for(|s| *s) => return,
+        };
+        // Retired or put back while this waited.
+        if !self.lost(store, k) {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_retire.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        tracing::error!(?k, %store, "copy missing from its store; retiring it");
+        let retire = nest_meta::Command::RetireReplica {
+            file: k.file,
+            generation: k.generation,
+            store,
+            allow_last: true,
+        };
+        tokio::select! {
+            r = self.meta().propose_settled(retire) => {
+                claim.settled();
+                if let Err(e) = r {
+                    tracing::warn!(?k, %store, error = %e, "retiring missing replica failed");
+                }
+            }
+            // Unanswered: this process never touches the key again.
+            _ = stop.wait_for(|s| *s) => std::mem::forget(claim),
+        }
+    }
+
+    /// After startup: settle ownerships whose writers died with the previous
+    /// process.
+    fn spawn_startup_duties(self: Arc<Self>) {
         tokio::spawn(async move {
             let meta = self.meta().clone();
-            self.retire_missing(report.missing).await;
             let owned = match meta
                 .open_reader()
                 .and_then(|c| query::owned_by(&c, self.id))
@@ -1292,33 +1391,45 @@ pub fn pick_by_room(room: &[(StoreId, u64)], policy: nest_types::NewFiles, roll:
     }
 }
 
+/// Whether a listed copy is gone: its object is not there, or has none of
+/// the file's `size` bytes. A disk that fails to answer proves neither.
+fn gone(found: std::io::Result<u64>, size: u64) -> bool {
+    match found {
+        Ok(n) => n == 0 && size > 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn reconcile_blocking(
     d: &DataNode,
     elsewhere: &HashSet<ObjectKey>,
     held: bool,
 ) -> anyhow::Result<ReconcileReport> {
     let (store, me) = (&d.store, d.id);
-    let c = d.meta().open_reader()?;
+    // One view of both: a copy turned into a working object is in either.
+    let mut c = d.meta().open_reader()?;
+    let c = c.transaction()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, me.live_store())?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
         .collect();
     let owned = query::owned_by(&c, me)?;
     drop(c);
-    let disk: HashSet<ObjectKey> = store.scan()?.into_iter().map(|o| o.key).collect();
+    let disk: HashMap<ObjectKey, u64> =
+        store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut keep: HashSet<ObjectKey> = HashSet::new();
     for a in &owned {
         let key = ObjectKey::new(a.id, a.generation);
         keep.insert(key);
-        if disk.contains(&key) || elsewhere.contains(&key) {
+        if disk.contains_key(&key) || elsewhere.contains(&key) {
             continue;
         }
         // Crash between committing ownership and converting the object:
         // the previous generation's copy is the content (truncated to the
         // recorded size, which is 0 after a truncating acquire).
         let prev = ObjectKey::new(a.id, Generation(a.generation.0.saturating_sub(1)));
-        if a.generation.0 > 1 && disk.contains(&prev) && !expected.contains(&prev) {
+        if a.generation.0 > 1 && disk.contains_key(&prev) && !expected.contains(&prev) {
             store.rekey(prev, key)?;
             store.open_write(key)?.set_len(a.size)?;
             report.rekeyed.push(key);
@@ -1331,7 +1442,7 @@ fn reconcile_blocking(
             report.recreated.push(key);
         }
     }
-    for k in &disk {
+    for k in disk.keys() {
         if expected.contains(k) || keep.contains(k) {
             report.kept += 1;
         } else if report
@@ -1348,14 +1459,34 @@ fn reconcile_blocking(
             report.kept += 1;
         }
     }
-    for k in &expected {
-        if !disk.contains(k) {
-            report.missing.push(*k);
+    report.missing = missing(d, &expected, &disk)?;
+    report.deleted.sort();
+    Ok(report)
+}
+
+/// Listed copies that are not on the disk, or are there without a byte of
+/// what the file has (left by a replay of the log). A copy of any other wrong
+/// size may hold the only bytes there are: fsck settles those.
+fn missing(
+    d: &DataNode,
+    listed: &HashSet<ObjectKey>,
+    disk: &HashMap<ObjectKey, u64>,
+) -> anyhow::Result<Vec<ObjectKey>> {
+    let mut out = Vec::new();
+    for k in listed {
+        let gone = match disk.get(k) {
+            None => true,
+            Some(0) => d
+                .with_reader(|c| query::getattr(c, k.file))?
+                .is_some_and(|a| a.generation == k.generation && a.size > 0),
+            Some(_) => false,
+        };
+        if gone {
+            out.push(*k);
         }
     }
-    report.deleted.sort();
-    report.missing.sort();
-    Ok(report)
+    out.sort();
+    Ok(out)
 }
 
 /// A disk holds copies and the working objects of new files written to
@@ -1368,7 +1499,8 @@ fn reconcile_disk(
     id: StoreId,
     held: bool,
 ) -> anyhow::Result<(ReconcileReport, Vec<ObjectKey>)> {
-    let c = d.meta().open_reader()?;
+    let mut c = d.meta().open_reader()?;
+    let c = c.transaction()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, id)?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
@@ -1378,10 +1510,11 @@ fn reconcile_disk(
         .map(|a| ObjectKey::new(a.id, a.generation))
         .collect();
     drop(c);
-    let disk: HashSet<ObjectKey> = store.scan()?.into_iter().map(|o| o.key).collect();
+    let disk: HashMap<ObjectKey, u64> =
+        store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut working = Vec::new();
-    for k in &disk {
+    for k in disk.keys() {
         if expected.contains(k) {
             report.kept += 1;
         } else if owned.contains(k) {
@@ -1395,26 +1528,20 @@ fn reconcile_disk(
             report.kept += 1;
         }
     }
-    report.missing = expected.difference(&disk).copied().collect();
-    report.missing.sort();
+    report.missing = missing(d, &expected, &disk)?;
     Ok((report, working))
 }
 
-async fn worker(
-    d: Weak<DataNode>,
-    mut rx: mpsc::UnboundedReceiver<ObjOp>,
-    mut gate: watch::Receiver<bool>,
-) {
+async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work: Arc<RwLock<()>>) {
     while let Some(op) = rx.recv().await {
-        if gate.wait_for(|open| *open).await.is_err() {
-            return;
-        }
+        let turn = work.clone().read_owned().await;
         let Some(node) = d.upgrade() else { return };
         // Unlinking a large file can take a while; keep it off the runtime.
-        if tokio::task::spawn_blocking(move || node.run_op(op))
-            .await
-            .is_err()
-        {
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            node.run_op(op)
+        });
+        if done.await.is_err() {
             return;
         }
     }
@@ -1422,7 +1549,7 @@ async fn worker(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_by_room;
+    use super::{gone, pick_by_room};
     use nest_types::{NewFiles, StoreId};
 
     #[test]
@@ -1447,6 +1574,23 @@ mod tests {
             pick_by_room(&[(StoreId(1), 0), (StoreId(2), 0)], NewFiles::Weighted, 0.5),
             StoreId(1)
         );
+    }
+
+    #[test]
+    fn only_an_absent_or_empty_object_is_gone() {
+        use std::io::{Error, ErrorKind};
+        assert!(gone(Err(ErrorKind::NotFound.into()), 10));
+        assert!(gone(Err(ErrorKind::NotFound.into()), 0));
+        assert!(gone(Ok(0), 10));
+        assert!(!gone(Ok(0), 0), "an empty file's copy is empty");
+        assert!(!gone(Ok(4), 10), "some bytes: for fsck");
+        assert!(!gone(Ok(10), 10));
+        for e in [libc_eio(), ErrorKind::PermissionDenied.into()] {
+            assert!(!gone(Err(e), 10), "a disk error proves nothing");
+        }
+        fn libc_eio() -> Error {
+            Error::from_raw_os_error(5)
+        }
     }
 
     #[test]

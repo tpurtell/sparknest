@@ -582,6 +582,21 @@ impl MetaNode {
             })
     }
 
+    /// Wait, however long it takes, until everything that was committed when
+    /// a leader first answered is applied here.
+    pub async fn wait_current(&self) {
+        let pause = || tokio::time::sleep(Duration::from_millis(100));
+        let index = loop {
+            match self.call_leader(&MetaReq::ReadIndex).await {
+                Ok((_, MetaResp::ReadIndex(index))) => break index,
+                _ => pause().await,
+            }
+        };
+        while self.wait_applied(index).await.is_err() {
+            pause().await;
+        }
+    }
+
     /// Replicate `cmd` and return its outcome once it is also applied on
     /// this node (so local reads observe it). Retries through leader
     /// changes; a retried request is applied at most once.
@@ -598,6 +613,27 @@ impl MetaNode {
             }
             _ => Err(NestError::Io("unexpected meta response".into())),
         }
+    }
+
+    /// [`MetaNode::propose`] without giving up: returns once the outcome is
+    /// known and applied here. It is always the same request, so one that
+    /// was only delayed changes nothing when it arrives after the answer.
+    pub async fn propose_settled(&self, cmd: Command) -> Result<Reply, NestError> {
+        let req = MetaReq::Propose(Request {
+            client: self.client,
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            cmd,
+        });
+        let (index, resp) = loop {
+            match self.call_leader(&req).await {
+                Ok((_, MetaResp::Written { index, resp })) => break (index, resp),
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        while self.wait_applied(index).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        resp.0
     }
 
     /// Durability barrier (ADR-026): return once a majority of voters have
