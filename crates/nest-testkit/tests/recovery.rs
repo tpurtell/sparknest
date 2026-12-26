@@ -357,7 +357,8 @@ async fn a_cut_off_host_is_left_behind() {
 /// joins (#1406). That disk holds the only copy of a file the new cluster
 /// lists, which stays served, and one of a file whose metadata the others
 /// lost, which is kept in `/.lost+found` on the same disk (#1412), although
-/// the new cluster has given its id to another file.
+/// the new cluster has given its id to another file. What is left of a
+/// listed last copy that got truncated is kept there too (#1418).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
     use nest_store::{ObjectKey, ObjectStore};
@@ -381,8 +382,10 @@ async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
         copies.iter().map(|r| r.store).collect()
     };
     let listed = write_file(&c, cut, "listed").await;
+    let truncated = write_file(&c, cut, "truncated").await;
     c.converge().await;
     assert_eq!(stores(&c, cut, listed), [disk]);
+    assert_eq!(stores(&c, cut, truncated), [disk]);
     // What the disks of the others keep of the metadata ends here.
     let mut kept = vec![];
     for &i in &others {
@@ -426,6 +429,11 @@ async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
     let why = ended.expect("it notices the new cluster").unwrap_err();
     assert!(why.to_string().contains("re-founded"), "{why:#}");
     c.stop(cut).await;
+    let objects = ObjectStore::open(&dir).unwrap();
+    let generation = c.attr(one, truncated).unwrap().generation;
+    let object = objects.path(ObjectKey::new(truncated, generation));
+    assert_eq!(std::fs::read(&object).unwrap(), b"truncated");
+    std::fs::write(&object, b"trunc").unwrap();
     c.restart(cut).await;
     c.eventually("the host serves", Duration::from_secs(20), |c| {
         c.node(cut).data.caught_up() && c.node(cut).data.session().is_some()
@@ -438,27 +446,29 @@ async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
     );
 
     let lost = c.lookup(one, FileId::ROOT, ".lost+found").unwrap();
-    let mut saved = vec![];
-    for (_, run) in c.node(one).vfs.readdir(lost, 0, 64).unwrap() {
-        let dir = c.lookup(one, run.id, &host);
-        let Some(dir) = dir.and_then(|d| c.lookup(one, d, "unknown")) else {
-            continue;
-        };
-        let files = c.node(one).vfs.readdir(dir, 0, 64).unwrap();
-        saved.extend(files.into_iter().filter(|(_, e)| !e.name.starts_with(b".")));
-    }
-    assert_eq!(saved.len(), 1, "one file is saved");
-    let saved = saved[0].1.id;
+    // Both under their old names, which its old metadata still knows.
+    let runs = c.node(one).vfs.readdir(lost, 0, 64).unwrap();
+    let kept = |name: &str| {
+        let found: Vec<FileId> = runs
+            .iter()
+            .filter_map(|(_, run)| c.lookup(one, run.id, &host))
+            .filter_map(|d| c.lookup(one, d, name))
+            .collect();
+        assert_eq!(found.len(), 1, "{name} is saved once");
+        found[0]
+    };
+    let (saved, rest) = (kept("unlisted"), kept("truncated"));
     c.node(cut).data.reconcile().await.unwrap();
-    for f in [listed, saved] {
+    assert!(stores(&c, one, truncated).is_empty());
+    for f in [listed, saved, rest] {
         assert_eq!(stores(&c, one, f), [disk]);
         let a = c.attr(one, f).unwrap();
-        let object = ObjectStore::open(&dir).unwrap();
-        assert!(object.stat(ObjectKey::new(f, a.generation)).is_ok());
+        assert!(objects.stat(ObjectKey::new(f, a.generation)).is_ok());
     }
     for i in 1..=3 {
         assert_eq!(read_all(&c, i, listed).await, b"listed", "n{i}");
         assert_eq!(read_all(&c, i, saved).await, b"unlisted", "n{i}");
+        assert_eq!(read_all(&c, i, rest).await, b"trunc", "n{i}");
         assert_eq!(read_all(&c, i, unlisted).await, again.as_bytes(), "n{i}");
     }
 }

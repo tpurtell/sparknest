@@ -72,6 +72,11 @@ upgraded one at a time from 0.10.3, and can go back, until
 - Recovery checks extra disks too (#1412, ADR-115). An unavailable local disk
   keeps it pending. Unknown files saved to `/.lost+found` stay on the disk
   that held them.
+- It also checks each listed copy on each extra disk for missing or truncated
+  data (#1418), names the disk, and saves what is left of a damaged last copy
+  on that disk.
+- This is done during recovery only: a manual `nest fsck` still checks the
+  primary store alone, not the extra disks.
 - A host that was off while the others re-founded the cluster no longer wins
   with its older metadata after the next power cut (#1386, ADR-113). For the
   upgrade itself see "Order of the upgrade" below.
