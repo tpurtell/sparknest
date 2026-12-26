@@ -189,8 +189,13 @@ impl Node {
             .inspect_err(|_| rpc.shutdown())?;
         let plan = runstate.plan().cloned();
         let mine = plan.as_ref().filter(|p| p.seed == id.0);
-        let hello =
-            crate::recovery::Hello::register(&rpc, local.phase(), local.incarnation.clone(), mine);
+        let hello = crate::recovery::Hello::register(
+            &rpc,
+            local.phase(),
+            local.incarnation.clone(),
+            local.refounds,
+            mine,
+        );
         let outcome = crate::recovery::decide(
             &cfg,
             &rpc,

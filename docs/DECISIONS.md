@@ -4206,3 +4206,40 @@ fsck looks at the host's own store only: unknown objects on its extra disks
 host, another one, or all of them; with three hosts and with a bare
 majority; with a second power cut; and while joining a running cluster. It
 also brings back hosts at an outdated plan, and a leader that was cut off.
+
+## ADR-113 — The latest re-found seeds the next one (2026-12-26, amends ADR-027 and ADR-111)
+
+**Context.** A re-found was seeded from the furthest applied metadata. The
+applied position starts again with each re-found. A host that was off during
+one, and came back after a second power cut on every host, could win with the
+older metadata: names created since the first re-found were lost (#1386).
+
+**Decision.**
+1. **The metadata counts its re-founds**: `sm_state` row `refounds`, raised
+   when a seed is built, together with the id of that re-found. Snapshots
+   carry it. The schema stays as it is.
+2. **HELLO reports the count.** The latest re-found is chosen first, then the
+   furthest applied position in it, then the lowest id.
+3. **Mixed with 0.10.3.** It skips the new field at the end of the greeting
+   and the row in the metadata. When it builds a seed it leaves the row alone:
+   the id then does not match, which counts as one more. Without a row, a
+   re-found cluster counts as one. So the count is a lower bound, and never
+   puts an earlier re-found above a later one. A host on 0.10.3 does not
+   report it; only "never re-founded" is known of it. Metadata gives way only
+   to metadata that is surely later, otherwise the applied position decides
+   as before. The coordinator decides: while that is a host on 0.10.3, the
+   old rule holds.
+4. **Doubt is logged.** Metadata of another re-found that is not known to be
+   earlier than the seed's is named in a warning, with both hosts, by every
+   host of this version that takes part. It is kept in `pre-refound-*` or
+   `pre-join-*`.
+
+**Alternatives.** Starting the new Raft group in a higher term would order the
+positions for 0.10.3 as well, but openraft starts a new group in term 0 and
+refuses to with a vote on disk. A re-found's id names the one before it
+(ADR-111), which orders only those two. Counters such as the file ids go back
+when the end of the metadata is lost.
+
+**Not covered.** Two re-founds from the same metadata, the first one given up
+on the way, have the same count: the applied position decides, with the
+warning.

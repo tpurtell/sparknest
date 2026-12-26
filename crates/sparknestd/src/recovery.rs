@@ -13,7 +13,8 @@
 //!   joins empty (the leader sends a snapshot);
 //! - **Refound**: no live cluster, and a majority of members are here
 //!   recovering (a full outage, or everyone upgraded): the most advanced
-//!   metadata among them seeds a new Raft group.
+//!   metadata among them (of the latest re-found, then the furthest
+//!   applied, ADR-113) seeds a new Raft group.
 //!
 //! Plans are agreed in two steps so differing views cannot produce two
 //! groups: the coordinator (lowest id it sees recovering) proposes, every
@@ -120,6 +121,15 @@ pub struct Info {
     pub accepted: Option<Plan>,
     pub committed: bool,
     pub seed: Option<SeedInfo>,
+    /// How often the cluster was re-founded up to the metadata on disk, at
+    /// least. `None`: a host on 0.10.3, whose answer ends before this field,
+    /// or one that runs. Stays last, so that 0.10.3 can skip it.
+    #[serde(deserialize_with = "none_if_absent")]
+    pub refounds: Option<u64>,
+}
+
+fn none_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::deserialize(d).unwrap_or(None))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,6 +151,7 @@ enum HelloResp {
 struct State {
     phase: Phase,
     incarnation: Option<String>,
+    refounds: Option<u64>,
     accepted: Option<(Plan, Instant)>,
     committed: bool,
     /// The seed to hand out, open: its file goes once the plan is done.
@@ -164,12 +175,14 @@ impl Hello {
         rpc: &Rpc,
         phase: Phase,
         incarnation: Option<String>,
+        refounds: u64,
         mine: Option<&Plan>,
     ) -> Hello {
         let h = Hello {
             st: Arc::new(Mutex::new(State {
                 phase,
                 incarnation,
+                refounds: Some(refounds),
                 accepted: mine.map(|p| (p.clone(), Instant::now())),
                 committed: mine.is_some(),
                 seed: None,
@@ -200,6 +213,7 @@ impl Hello {
         let mut st = self.st.lock();
         st.meta = Some(meta);
         st.incarnation = incarnation;
+        st.refounds = None;
         st.phase = Phase::Running { leader: None };
     }
 
@@ -219,6 +233,7 @@ impl Hello {
             accepted: st.accepted.as_ref().map(|(p, _)| p.clone()),
             committed: st.committed,
             seed: st.seed.as_ref().map(|(s, _)| s.clone()),
+            refounds: st.refounds,
         }
     }
 }
@@ -328,6 +343,8 @@ pub struct Local {
     pub disk: Found,
     pub applied: Option<(u64, u64)>,
     pub incarnation: Option<String>,
+    /// See [`Info::refounds`].
+    pub refounds: u64,
     /// A recovery that was interrupted had set the state aside.
     pub set_aside: bool,
 }
@@ -351,6 +368,8 @@ impl Local {
             disk,
             applied,
             incarnation: incarnation(dir)?,
+            refounds: nest_meta::schema::open_existing(&meta)?
+                .map_or(Ok(0), |c| nest_raft::seed::refounds_of(&c))?,
             set_aside: run.was_set_aside(),
         })
     }
@@ -397,6 +416,68 @@ async fn live<'a>(rpc: &Rpc, infos: &'a BTreeMap<u64, Info>) -> Option<&'a Info>
         .into_iter()
         .flatten()
         .next()
+}
+
+/// Whether the metadata of `a` is surely of an earlier re-found than that of
+/// `b`. A host on 0.10.3 does not say how many there were, but whether there
+/// was one.
+fn older(a: &Info, b: &Info) -> bool {
+    let count = |i: &Info| i.refounds.or(i.incarnation.is_none().then_some(0));
+    match (count(a), count(b)) {
+        (Some(a), Some(b)) => a < b,
+        (Some(0), None) => true,
+        _ => false,
+    }
+}
+
+/// Whose metadata seeds a new group: the furthest applied one, unless others
+/// are surely of a later re-found; then the furthest applied of those, and so
+/// on. Lowest id on ties.
+fn choose_seed(here: &BTreeMap<u64, Info>) -> Option<u64> {
+    let applied = |i: &Info| match i.phase {
+        Phase::Recovering { applied, .. } => applied,
+        Phase::Running { .. } => None,
+    };
+    let furthest = |than: Option<&Info>| {
+        here.iter()
+            .filter(|(_, i)| than.is_none_or(|t| older(t, i)))
+            .max_by(|a, b| applied(a.1).cmp(&applied(b.1)).then(b.0.cmp(a.0)))
+    };
+    let mut seed = furthest(None)?;
+    while let Some(later) = furthest(Some(seed.1)) {
+        seed = later;
+    }
+    Some(*seed.0)
+}
+
+/// The hosts whose metadata is of another re-found than the seed's, and not
+/// surely an earlier one: what only they know is lost to the namespace.
+fn in_doubt(here: &BTreeMap<u64, Info>, seed: u64) -> Vec<u64> {
+    let Some(s) = here.get(&seed) else {
+        return vec![];
+    };
+    here.iter()
+        .filter(|(_, i)| i.incarnation.is_some() && i.incarnation != s.incarnation)
+        .filter(|(_, i)| !older(i, s))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Say which metadata `plan` leaves out although it may be the newer one.
+fn warn_in_doubt(cfg: &Config, here: &BTreeMap<u64, Info>, plan: &Plan) {
+    let name = |id: u64| {
+        let m = cfg.cluster.members.iter().find(|m| m.id.0 == id);
+        m.map_or(format!("host {id}"), |m| m.name.clone())
+    };
+    for id in in_doubt(here, plan.seed) {
+        let (seed, other) = (name(plan.seed), name(id));
+        tracing::warn!(
+            plan = %plan.id,
+            "re-founding from the metadata of {seed}, but that of {other} may be newer: it is \
+             of another re-found, and not known to be an earlier one. Names only {other} knows \
+             are lost; its metadata stays in its state folder, under pre-refound-* or pre-join-*"
+        );
+    }
 }
 
 /// A plan the others are carrying out, which this host took part in before
@@ -537,59 +618,46 @@ pub async fn decide(
             hello.abandon();
             mine = None;
         }
+        let mut here = infos.clone();
+        here.insert(me, hello.info());
+        here.retain(|_, i| matches!(i.phase, Phase::Recovering { .. }));
         if let Some(p) = mine.or_else(|| under_way(&infos, me, local)) {
             tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
+            warn_in_doubt(cfg, &here, p);
             hello.adopt(p);
             return Ok(Outcome::Refound(p.clone()));
         }
         // A plan committed by a coordinator, including us.
-        {
+        let committed = {
             let st = hello.st.lock();
-            if st.committed
-                && let Some((p, _)) = &st.accepted
-            {
-                return Ok(Outcome::Refound(p.clone()));
-            }
+            st.accepted.clone().filter(|_| st.committed)
+        };
+        if let Some((p, _)) = committed {
+            warn_in_doubt(cfg, &here, &p);
+            return Ok(Outcome::Refound(p));
         }
-        let mut here: Vec<(u64, Option<(u64, u64)>)> = infos
-            .iter()
-            .filter_map(|(id, i)| match &i.phase {
-                // One that has committed to a plan accepts no other; it
-                // may wait for a seed host that is gone.
-                Phase::Recovering { applied, .. }
-                    if i.raft_format == nest_raft::RAFT_FORMAT && !i.committed =>
-                {
-                    Some((*id, *applied))
-                }
-                _ => None,
-            })
-            .collect();
         // Only voters re-found (an off-grid learner never seeds, ADR-047).
-        here.retain(|(id, _)| voters.contains(id));
-        here.push((me, local.applied));
-        here.sort();
+        // One that has committed to a plan accepts no other; it may wait for
+        // a seed host that is gone.
+        here.retain(|id, i| {
+            *id == me
+                || voters.contains(id) && i.raft_format == nest_raft::RAFT_FORMAT && !i.committed
+        });
         if here.len() >= need {
             let since = *quorum_since.get_or_insert_with(Instant::now);
-            let coordinator = here[0].0;
+            let coordinator = here.keys().next().copied();
             let everyone = here.len() >= voters.len();
-            if coordinator == me && (everyone || since.elapsed() >= grace) {
-                // Most advanced metadata; lowest id on ties.
-                let seed = here
-                    .iter()
-                    .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-                    .map(|x| x.0)
-                    .unwrap_or(me);
-                let of_seed = match infos.get(&seed) {
-                    Some(i) => &i.incarnation,
-                    None => &local.incarnation,
-                };
+            if coordinator == Some(me) && (everyone || since.elapsed() >= grace) {
+                let seed = choose_seed(&here).unwrap_or(me);
+                let of_seed = here.get(&seed).and_then(|i| i.incarnation.as_deref());
                 let plan = Plan {
-                    id: Plan::new_id(of_seed.as_deref()),
+                    id: Plan::new_id(of_seed),
                     coordinator: me,
                     seed,
-                    participants: here.iter().map(|x| x.0).collect(),
+                    participants: here.keys().copied().collect(),
                 };
                 if let Some(p) = propose(rpc, hello, &plan, need).await {
+                    warn_in_doubt(cfg, &here, &p);
                     return Ok(Outcome::Refound(p));
                 }
             }
@@ -783,4 +851,111 @@ async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
     );
     nest_raft::seed::put(&tmp, to)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(of: Option<&str>, refounds: Option<u64>, applied: (u64, u64)) -> Info {
+        Info {
+            version: "0".into(),
+            raft_format: nest_raft::RAFT_FORMAT,
+            phase: Phase::Recovering {
+                dirty: true,
+                disk_format: Some(nest_raft::RAFT_FORMAT),
+                applied: Some(applied),
+            },
+            incarnation: of.map(Into::into),
+            accepted: None,
+            committed: false,
+            seed: None,
+            refounds,
+        }
+    }
+
+    /// The seed among hosts 1, 2, ... and the hosts in doubt.
+    fn seed(hosts: &[Info]) -> (u64, Vec<u64>) {
+        let here = (1..).zip(hosts.iter().cloned()).collect();
+        let s = choose_seed(&here).unwrap();
+        (s, in_doubt(&here, s))
+    }
+
+    #[test]
+    fn the_latest_refound_seeds_then_the_furthest_applied() {
+        let first = info(None, Some(0), (9, 900));
+        let a = |at| info(Some("a"), Some(1), at);
+        assert_eq!(seed(&[a((1, 5)), first.clone(), a((1, 7))]), (3, vec![]));
+        assert_eq!(seed(&[a((1, 7)), a((1, 7)), first]), (1, vec![]));
+        let b = info(Some("b"), Some(2), (1, 3));
+        assert_eq!(seed(&[a((2, 9)), b, a((1, 7))]), (2, vec![]));
+        // Started from a seed, but nothing applied since.
+        let mut installed = a((0, 0));
+        installed.phase = Phase::Recovering {
+            dirty: true,
+            disk_format: None,
+            applied: None,
+        };
+        let first = info(None, Some(0), (9, 900));
+        assert_eq!(seed(&[first, installed]), (2, vec![]));
+    }
+
+    #[test]
+    fn a_tie_between_refounds_is_in_doubt() {
+        let (a, b) = (
+            info(Some("a"), Some(1), (1, 5)),
+            info(Some("b"), Some(1), (1, 9)),
+        );
+        assert_eq!(seed(&[a, b]), (2, vec![1]));
+    }
+
+    /// Hosts on 0.10.3 do not report the count.
+    #[test]
+    fn an_unknown_count_changes_nothing_unless_the_order_is_sure() {
+        let old = |of, at| info(of, None, at);
+        let new = |of, n, at| info(of, Some(n), at);
+        // Never re-founded: surely the oldest, whoever says so.
+        let hosts = [old(None, (9, 900)), new(Some("a"), 1, (1, 5))];
+        assert_eq!(seed(&hosts), (2, vec![]));
+        let hosts = [new(None, 0, (9, 900)), old(Some("a"), (1, 5))];
+        assert_eq!(seed(&hosts), (2, vec![]));
+        // Unknown: the furthest applied one, as 0.10.3 chooses.
+        let hosts = [new(Some("a"), 1, (1, 5)), old(Some("b"), (1, 9))];
+        assert_eq!(seed(&hosts), (2, vec![1]));
+        let hosts = [new(Some("a"), 1, (1, 9)), old(Some("b"), (1, 5))];
+        assert_eq!(seed(&hosts), (1, vec![2]));
+        // The same re-found.
+        let hosts = [new(Some("a"), 1, (1, 5)), old(Some("a"), (1, 9))];
+        assert_eq!(seed(&hosts), (2, vec![]));
+    }
+
+    #[test]
+    fn the_greeting_works_with_0_10_3() {
+        #[derive(Serialize, Deserialize)]
+        struct OldInfo {
+            version: String,
+            raft_format: u32,
+            phase: Phase,
+            incarnation: Option<String>,
+            accepted: Option<Plan>,
+            committed: bool,
+            seed: Option<SeedInfo>,
+        }
+        #[derive(Serialize, Deserialize)]
+        enum OldResp {
+            Info(Box<OldInfo>),
+        }
+        let ours = info(Some("a"), Some(3), (1, 5));
+        let bytes = nest_rpc::encode(&HelloResp::Info(Box::new(ours.clone()))).unwrap();
+        let OldResp::Info(old) = nest_rpc::decode(&bytes).unwrap();
+        assert_eq!(
+            (&old.phase, &old.incarnation),
+            (&ours.phase, &ours.incarnation)
+        );
+        let bytes = nest_rpc::encode(&OldResp::Info(old)).unwrap();
+        let HelloResp::Info(got) = nest_rpc::decode(&bytes).unwrap() else {
+            panic!("not an Info");
+        };
+        assert_eq!((got.phase, got.refounds), (ours.phase, None));
+    }
 }

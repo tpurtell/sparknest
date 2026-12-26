@@ -1139,6 +1139,92 @@ async fn an_older_daemon_recovers_from_a_pending_marker() {
     run_cases(cases).await;
 }
 
+/// Hosts `old` run 0.10.3. After a power cut on every host, `off` misses the
+/// re-found; after another one it takes part, further applied in the first
+/// cluster than the others are in the second (#1386).
+async fn missed_a_refound_among(older: PathBuf, boot: String, old: Vec<u64>, off: u64) {
+    let all = [1, 2, 3];
+    let there: Vec<u64> = all.into_iter().filter(|i| *i != off).collect();
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    for i in all {
+        write_file(&c, i, &format!("on{i}")).await;
+    }
+    for i in 0..20 {
+        write_file(&c, 1, &format!("more{i}")).await;
+    }
+    c.converge().await;
+    let mut warned = false;
+    for ids in [there.clone(), all.to_vec()] {
+        for &i in &ids {
+            c.power_loss(i, None).await;
+        }
+        if !ids.contains(&off) {
+            c.power_loss(off, None).await;
+        }
+        let mut hosts = vec![];
+        for &i in &ids {
+            let _ = std::fs::remove_file(c.state_dir(i).with_extension("log"));
+            let first = old.contains(&i).then_some("marked");
+            hosts.push(Host::start_in(&c, i, boot.clone(), first));
+        }
+        let _logs = Logs::of(format!("{old:?} on 0.10.3, {off} was off"), &hosts);
+        for h in &mut hosts {
+            if old
+                .iter()
+                .any(|i| h.log == c.state_dir(*i).with_extension("log"))
+            {
+                killed(h, "marked").await;
+                h.older = Some(older.clone());
+                h.again();
+            }
+        }
+        all_run(&mut hosts).await;
+        for h in &hosts {
+            let t = std::fs::read_to_string(&h.log).unwrap();
+            warned |= t.contains("but that of n2 may be newer");
+        }
+        for h in hosts {
+            h.stop().await;
+        }
+        c.restart_many(&ids).await;
+        serving(&c).await;
+        if ids.len() < all.len() {
+            assert!(!warned);
+            write_file(&c, 2, "between").await;
+            c.converge().await;
+        }
+    }
+    check(&c, &["on1", "on2", "on3", "more19"], &[]).await;
+    let kept = c.lookup(1, FileId::ROOT, "between").is_some();
+    println!("{old:?} on 0.10.3, {off} was off: kept {kept}, warned {warned}");
+    if old.contains(&1) {
+        // 0.10.3 chooses, by the applied position alone.
+        assert!(kept || warned);
+    } else {
+        assert!(kept && !warned);
+        check(&c, &["between"], &[]).await;
+    }
+}
+
+/// A rolling upgrade from 0.10.3 (`NEST_OLD_DAEMON`): the two releases
+/// re-found the cluster together, and 0.10.3 runs on metadata that the new
+/// one built. Where the new one chooses the metadata, the later one wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
+async fn missed_a_refound_with_an_older_daemon() {
+    let older = PathBuf::from(std::env::var_os("NEST_OLD_DAEMON").unwrap());
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let mut cases = vec![];
+    for (old, off) in [(vec![2], 3), (vec![3], 1), (vec![1], 3)] {
+        cases.push((
+            format!("{old:?} on 0.10.3, {off} was off"),
+            missed_a_refound_among(older.clone(), boot.trim().into(), old, off),
+        ));
+    }
+    run_cases(cases).await;
+}
+
 /// Run the cases a few at a time and report every one that fails.
 async fn run_cases<F>(cases: Vec<(String, F)>)
 where

@@ -60,6 +60,9 @@ upgraded one at a time from 0.10.3, and can go back, until
 - Metadata of a newer release is refused before anything is moved aside.
   This helps from this version on, not 0.10.3 (see below).
 - Do not go back to 0.10.3 in the middle of such a recovery.
+- A host that was off while the others re-founded the cluster no longer wins
+  with its older metadata after the next power cut (#1386, ADR-113). While the
+  host with the lowest id still runs 0.10.3, it can; the others then log it.
 
 Known limits:
 

@@ -216,6 +216,90 @@ async fn host_absent_during_refound_joins_the_new_incarnation() {
     assert_eq!(read_all(&c, 3, f).await, b"before");
 }
 
+/// Host 3 stays off after a power cut on every host while the others re-found
+/// the cluster. After a second power cut it takes part, with an applied
+/// position from the first cluster that is higher than any in the new one.
+/// Its older metadata must not win (#1386).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_that_missed_a_refound_does_not_seed_the_next() {
+    let mut c = ready(3).await;
+    for i in 0..10 {
+        write_file(&c, 1, &format!("before{i}")).await;
+    }
+    // Another election: the first cluster is in a higher term too.
+    stop_all(&mut c, &[1, 2, 3]).await;
+    c.restart_many(&[1, 2, 3]).await;
+    let last = write_file(&c, 1, "last").await;
+    c.converge().await;
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2]).await;
+    let first = c.node(1).meta.incarnation();
+    let new = write_file(&c, 2, "between the power cuts").await;
+    c.converge().await;
+    for i in 1..=2 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    assert_ne!(c.node(1).meta.incarnation(), first, "re-founded again");
+    c.wait_leader().await;
+    c.converge().await;
+    for i in 1..=3 {
+        for name in ["before0", "last", "between the power cuts"] {
+            assert!(c.lookup(i, FileId::ROOT, name).is_some(), "n{i} {name}");
+        }
+    }
+    assert_eq!(read_all(&c, 3, new).await, b"between the power cuts");
+    assert_eq!(read_all(&c, 3, last).await, b"last");
+}
+
+/// The leader is cut off and goes on naming itself while the others re-found
+/// the cluster and lose power once more. In sight again, it is further
+/// applied, but of the first cluster and without a majority: it neither
+/// seeds the next one nor stops it (#1386).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_former_leader_does_not_bring_the_first_cluster_back() {
+    let mut c = ready(3).await;
+    for i in 0..10 {
+        write_file(&c, 1, &format!("before{i}")).await;
+    }
+    c.converge().await;
+    let leader = c.wait_leader().await;
+    let others: Vec<u64> = (1..=3).filter(|i| *i != leader).collect();
+    for &i in &others {
+        c.node(leader).rpc.filter().block(NodeId(i));
+    }
+    for &i in &others {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&others).await;
+    write_file(&c, others[0], "between the power cuts").await;
+    c.eventually("on both", Duration::from_secs(8), |c| {
+        c.lookup(others[1], FileId::ROOT, "between the power cuts")
+            .is_some()
+    })
+    .await;
+    for &i in &others {
+        c.power_loss(i, None).await;
+    }
+    c.node(leader).rpc.filter().unblock_all();
+    assert_eq!(c.node(leader).meta.leader(), Some(NodeId(leader)));
+    assert_eq!(c.node(leader).meta.incarnation(), None);
+    c.restart_many(&others).await;
+    assert_eq!(c.node(leader).meta.leader(), Some(NodeId(leader)));
+    // Started again, it joins the cluster that runs.
+    c.stop(leader).await;
+    c.restart(leader).await;
+    c.wait_leader().await;
+    c.converge().await;
+    for i in 1..=3 {
+        for name in ["before0", "between the power cuts"] {
+            assert!(c.lookup(i, FileId::ROOT, name).is_some(), "n{i} {name}");
+        }
+    }
+}
+
 /// Metadata of a newer release after a power cut on every host: refused
 /// before the recovery touches anything (#1381). The newer release, or this
 /// one once the metadata is one it knows, then recovers as usual.

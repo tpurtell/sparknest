@@ -40,6 +40,21 @@ fn state(c: &Connection, k: &str) -> rusqlite::Result<Option<Vec<u8>>> {
         .optional()
 }
 
+/// How often the cluster was re-founded up to this metadata, at least: the
+/// applied position starts again each time, so this is compared first
+/// (ADR-113). The row names the re-found it was written for. 0.10.3 does not
+/// write it, but keeps it: then at least one re-found followed that one.
+pub fn refounds_of(c: &Connection) -> anyhow::Result<u64> {
+    let Some(id) = refound_of(c)? else {
+        return Ok(0);
+    };
+    let Some(row) = state(c, "refounds")? else {
+        return Ok(1);
+    };
+    let (n, of): (u64, String) = postcard::from_bytes(&row)?;
+    Ok(if of == id { n } else { n + 1 })
+}
+
 /// Build a seed from `meta` into `out`: a consistent copy with the Raft
 /// bookkeeping cleared, marked with this build's Raft format and `refound`.
 /// Returns its SHA-256 (hex).
@@ -52,6 +67,9 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
     }
     {
         let c = Connection::open(&tmp)?;
+        // Built again from its own metadata, it is still the same re-found.
+        let again = refound_of(&c)?.as_deref() == Some(refound);
+        let refounds = refounds_of(&c)? + if again { 0 } else { 1 };
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
              DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id');
@@ -64,6 +82,10 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         c.execute(
             "INSERT INTO sm_state (k, v) VALUES ('refound_id', ?1)",
             params![refound.as_bytes()],
+        )?;
+        c.execute(
+            "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refounds', ?1)",
+            params![postcard::to_stdvec(&(refounds, refound))?],
         )?;
         // Rollback journal while we hold it: one self-contained file.
         c.pragma_update(None, "journal_mode", "DELETE")?;
@@ -155,4 +177,45 @@ pub fn discard(dir: &Path, why: &str) -> anyhow::Result<PathBuf> {
     };
     move_state(dir, &aside)?;
     Ok(aside)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_refounds() {
+        let d = tempfile::tempdir().unwrap();
+        let path = |n: &str| d.path().join(n);
+        let count = |n: &str| refounds_of(&Connection::open(path(n)).unwrap()).unwrap();
+        // `build` of 0.10.3: another id, and rows it does not know stay.
+        let older = |n: &str, id: &str| {
+            let c = Connection::open(path(n)).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refound_id', ?1)",
+                params![id.as_bytes()],
+            )
+            .unwrap();
+        };
+        Connection::open(path("a"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+        assert_eq!(count("a"), 0);
+        build(&path("a"), &path("b"), "r1").unwrap();
+        assert_eq!(count("b"), 1);
+        build(&path("b"), &path("c"), "r2").unwrap();
+        assert_eq!(count("c"), 2);
+        build(&path("c"), &path("again"), "r2").unwrap();
+        assert_eq!(count("again"), 2);
+        older("c", "r3");
+        assert_eq!(count("c"), 3);
+        build(&path("c"), &path("d"), "r4").unwrap();
+        assert_eq!(count("d"), 4);
+        // Re-founded by 0.10.3 only.
+        older("a", "r1");
+        assert_eq!(count("a"), 1);
+    }
 }
