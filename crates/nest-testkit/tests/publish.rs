@@ -677,6 +677,34 @@ async fn saved(c: &TestCluster) {
     intact(c, 4, f, NodeId(4).live_store(), b"stray");
 }
 
+/// After metadata rollback, the next IDs may still hold unknown objects.
+/// Either scan order starts by encountering another object or the source itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_skips_occupied_lost_found_ids() {
+    let (c, _) = with_disk().await;
+    let vfs = &c.node(4).vfs;
+    let mut dir = FileId::ROOT;
+    for name in [".lost+found", "run", "n4", "unknown"] {
+        dir = vfs.mkdir(dir, name.as_bytes(), 0o700).await.unwrap().id;
+    }
+    c.converge().await;
+    let store = c.node(4).data.store();
+    let files = [(dir.0 + 1, b"first".as_slice()), (dir.0 + 2, b"second")];
+    for (id, bytes) in files {
+        let key = ObjectKey::new(FileId(id), Generation(1));
+        std::fs::write(store.path(key), bytes).unwrap();
+    }
+
+    let report = vfs.fsck(&recovery()).await.unwrap();
+    assert_eq!(report.unsaved(), [], "{:?}", report.findings);
+    c.converge().await;
+    for (id, bytes) in files {
+        let f = c.lookup(1, dir, &format!("{id:016x}.1")).expect("listed");
+        intact(&c, 4, f, NodeId(4).live_store(), bytes);
+    }
+    assert_eq!(store.scan().unwrap().len(), 2);
+}
+
 /// The clock was wrong when the object was written, or is wrong now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_recovery_saves_an_object_dated_in_the_future() {
