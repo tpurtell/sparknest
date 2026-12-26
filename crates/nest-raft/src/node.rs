@@ -317,6 +317,11 @@ impl MetaNode {
         Ok(node)
     }
 
+    /// Normal proposal budget for callers waiting on a background operation.
+    pub fn propose_deadline(&self) -> Duration {
+        self.cfg.propose_deadline
+    }
+
     pub fn id(&self) -> NodeId {
         self.cfg.node
     }
@@ -617,7 +622,9 @@ impl MetaNode {
 
     /// [`MetaNode::propose`] without giving up: returns once the outcome is
     /// known and applied here. It is always the same request, so one that
-    /// was only delayed changes nothing when it arrives after the answer.
+    /// was only delayed changes nothing when it arrives after the answer, as
+    /// long as the state machine remembers it (`DEDUP_WINDOW` entries). A new
+    /// process has a new identity: what the old one sent counts anew (#1360).
     pub async fn propose_settled(&self, cmd: Command) -> Result<Reply, NestError> {
         let req = MetaReq::Propose(Request {
             client: self.client,

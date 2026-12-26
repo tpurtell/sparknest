@@ -456,11 +456,21 @@ impl DataNode {
     }
 
     /// Whether `key` is a working object of this host.
+    pub(crate) fn try_writing(&self, key: ObjectKey) -> rusqlite::Result<bool> {
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = |n: u64| n.checked_sub(1);
+            if self.failing_reads.try_update(SeqCst, SeqCst, left).is_ok() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
+        let a = self.with_reader(|c| query::getattr(c, key.file))?;
+        Ok(a.is_some_and(|a| a.owner == Some(self.id()) && a.generation == key.generation))
+    }
+
+    /// The same for deleting: true also if the metadata cannot be read.
     pub(crate) fn writing(&self, key: ObjectKey) -> bool {
-        self.with_reader(|c| query::getattr(c, key.file))
-            .map(|a| {
-                a.is_some_and(|a| a.owner == Some(self.id()) && a.generation == key.generation)
-            })
-            .unwrap_or(true)
+        self.try_writing(key).unwrap_or(true)
     }
 }

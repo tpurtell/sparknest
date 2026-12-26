@@ -177,6 +177,10 @@ pub enum Action {
         to: String,
     },
     Retired,
+    /// Retirement may still take effect. Check the daemon log for its outcome.
+    OutcomeUnknown {
+        recovery: Option<String>,
+    },
     /// No copy left: the file's data is gone; any bytes kept are in `to`.
     Lost {
         to: Option<String>,
@@ -505,7 +509,7 @@ impl Vfs {
                     },
                 },
                 (true, Orphans::Quarantine) => match self
-                    .quarantine(&claim, old_path(&previous, key.file), opts)
+                    .quarantine(&claim, old_path(&previous, key.file), opts, false)
                     .await
                 {
                     Ok(to) => Action::Quarantined { to },
@@ -521,22 +525,17 @@ impl Vfs {
         for &key in &expected {
             let Some(&found) = disk.get(&key) else {
                 let other = others(key.file, key.generation);
+                let path = path_of(key.file);
                 let issue = Issue::Missing {
                     file: key.file.0,
                     generation: key.generation.0,
-                    path: path_of(key.file),
+                    path: path.clone(),
                     other_copies: other,
                 };
                 let action = if !opts.repair {
                     Action::Reported
                 } else {
-                    match self.retire(key, true).await {
-                        Ok(()) if other == 0 => Action::Lost { to: None },
-                        Ok(()) => Action::Retired,
-                        Err(e) => Action::Failed {
-                            error: e.to_string(),
-                        },
-                    }
+                    self.retire(key, other, path, None, None, opts).await
                 };
                 report.findings.push(Finding { issue, action });
                 continue;
@@ -596,38 +595,14 @@ impl Vfs {
                 }
                 _ => 0,
             };
-            // Once it is not listed any more, only we touch the object.
-            let claim = d.claim(live, &store, key).await;
             let action = if !opts.repair {
                 Action::Reported
-            } else if other > 0 {
-                match self.retire(key, false).await {
-                    Ok(()) => {
-                        let _ = store.delete(key);
-                        Action::Retired
-                    }
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                }
             } else {
-                // The only copy: keep any bytes, stop claiming a good copy.
-                match self.retire(key, true).await {
-                    Ok(()) if found == 0 => {
-                        let _ = store.delete(key);
-                        Action::Lost { to: None }
-                    }
-                    Ok(()) => match self.quarantine(&claim, Some(path.clone()), opts).await {
-                        Ok(to) => Action::Lost { to: Some(to) },
-                        Err(e) => {
-                            tracing::warn!(?key, error = %e, "fsck: could not keep damaged bytes");
-                            Action::Lost { to: None }
-                        }
-                    },
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                }
+                let hash = matches!(issue, Issue::Corrupt { .. })
+                    .then(|| hf_sha256(&path, &sha_of_xet))
+                    .flatten();
+                self.retire(key, other, path, Some(found), hash.as_deref(), opts)
+                    .await
             };
             report.findings.push(Finding { issue, action });
         }
@@ -668,23 +643,95 @@ impl Vfs {
         }
         for f in &report.findings {
             match &f.action {
-                Action::Lost { .. } => tracing::error!(finding = ?f, "fsck: data lost"),
-                Action::Reported => tracing::warn!(finding = ?f, "fsck"),
+                Action::Lost { .. } => {} // Already logged by the retirement task.
+                Action::Reported | Action::OutcomeUnknown { .. } => {
+                    tracing::warn!(finding = ?f, "fsck")
+                }
                 _ => tracing::info!(finding = ?f, "fsck"),
             }
         }
         Ok(report)
     }
 
-    async fn retire(&self, key: ObjectKey, allow_last: bool) -> NestResult<()> {
-        self.propose(Command::RetireReplica {
-            file: key.file,
-            generation: key.generation,
-            store: self.me().live_store(),
-            allow_last,
-        })
-        .await
-        .map(|_| ())
+    async fn retire(
+        &self,
+        key: ObjectKey,
+        other: usize,
+        path: String,
+        damaged: Option<u64>,
+        hash: Option<&str>,
+        opts: &FsckOptions,
+    ) -> Action {
+        let d = self.data().clone();
+        let live = self.me().live_store();
+        let failed = |error: &str| Action::Failed {
+            error: error.into(),
+        };
+        let Some(claim) = d.try_claim(live, d.store(), key) else {
+            return failed("copy busy; retry fsck");
+        };
+        // The inventory and even the digest may predate a successful restore.
+        let unchanged = match (d.store().size(key), &damaged) {
+            (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+            (Ok(size), Some(found)) if size == *found => match hash {
+                Some(want) => self.sha256_matches(key, want).await == Some(false),
+                None => true,
+            },
+            _ => false,
+        };
+        if !unchanged || !d.lists(live, key).unwrap_or(false) {
+            return failed("copy changed or unreadable; retry fsck");
+        }
+
+        // Dropping the JoinHandle on timeout or caller cancellation detaches
+        // the task. It still owns the claim until local apply or shutdown.
+        let budget = d.meta().propose_deadline();
+        let vfs = self.arc();
+        let recovery = (other == 0).then(|| format!("/.lost+found/{}", opts.stamp));
+        let unknown = Action::OutcomeUnknown { recovery };
+        let stopped = unknown.clone();
+        let opts = opts.clone();
+        let task = tokio::spawn(async move {
+            // Invalidation queues deletion as soon as retirement applies.
+            // Publish salvage first, leaving the listed source intact on error.
+            let to = if other == 0 && damaged.is_some_and(|size| size != 0) {
+                match vfs
+                    .quarantine(&claim, Some(path.clone()), &opts, true)
+                    .await
+                {
+                    Ok(to) => Some(to),
+                    Err(e) => {
+                        tracing::error!(?key, %path, error = %e, "fsck: salvage failed; keeping original");
+                        return failed(&e.to_string());
+                    }
+                }
+            } else {
+                None
+            };
+            let _claim = match d.retire_claimed(live, claim, other == 0).await {
+                None => return stopped,
+                Some(Err(e)) => {
+                    tracing::warn!(?key, %path, ?to, error = %e, "fsck: retirement failed");
+                    return failed(&e.to_string());
+                }
+                Some(Ok(claim)) => claim,
+            };
+            if damaged.is_some() {
+                let _ = d.store().delete(key);
+            }
+            // The caller may already have timed out or disconnected.
+            if other == 0 {
+                tracing::error!(?key, %path, ?to, "fsck: data LOST");
+                Action::Lost { to }
+            } else {
+                tracing::info!(?key, %path, "fsck: retired copy");
+                Action::Retired
+            }
+        });
+        match tokio::time::timeout(budget, task).await {
+            Ok(Ok(action)) => action,
+            _ => unknown,
+        }
     }
 
     /// Finalize a file left owned by the previous run, with the size on
@@ -712,7 +759,7 @@ impl Vfs {
         Ok(size)
     }
 
-    /// Move an object into `/.lost+found/<stamp>/<host>/<path>` (or
+    /// Save an object into `/.lost+found/<stamp>/<host>/<path>` (or
     /// `.../unknown/<file>.<generation>` when no metadata knows its path) as
     /// a new file; returns where it went. Without an answer to that it stays
     /// at the new place, which the metadata may come to list.
@@ -721,6 +768,7 @@ impl Vfs {
         claim: &Claim,
         path: Option<String>,
         opts: &FsckOptions,
+        keep_source: bool,
     ) -> NestResult<String> {
         let key = claim.key();
         let tag = format!("{:016x}.{:x}", key.file.0, key.generation.0);
@@ -764,7 +812,32 @@ impl Vfs {
             .data()
             .try_claim(live, store, to)
             .expect("a new file id");
-        store.move_object(key, to).map_err(io)?;
+        if keep_source {
+            // The source remains listed until retirement. It must never share
+            // a writable inode with the recovered file.
+            let st = store.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                if st.reflink_from(&st.path(key), to).is_err() {
+                    let mut src = st.open_read(key)?;
+                    let mut dst = st.create(to)?;
+                    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|n| {
+                        if n != size {
+                            return Err(std::io::Error::other("salvage size changed"));
+                        }
+                        dst.sync_all()
+                    }) {
+                        let _ = st.delete(to);
+                        return Err(e);
+                    }
+                }
+                std::fs::File::open(st.path(to).parent().unwrap())?.sync_all()
+            })
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?
+            .map_err(io)?;
+        } else {
+            store.move_object(key, to).map_err(io)?;
+        }
         moved.asked();
         let r = self
             .propose(Command::Batch(vec![Command::Import {
@@ -784,11 +857,18 @@ impl Vfs {
             other => return Err(NestError::Io(format!("unexpected {other:?}"))),
         };
         if refused.is_some() {
-            let _ = store.move_object(to, key);
+            if keep_source {
+                let _ = store.delete(to);
+            } else {
+                let _ = store.move_object(to, key);
+            }
         }
         moved.settled();
         if let Some(e) = refused {
             return Err(e);
+        }
+        if keep_source {
+            self.sync_metadata().await?;
         }
         let shown: Vec<String> = parts
             .iter()

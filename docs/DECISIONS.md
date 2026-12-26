@@ -3979,7 +3979,8 @@ allowed (#1342).
    is finished first, new work waits.
 5. A missing copy is retired under its claim (ADR-103), kept until the
    outcome is known, without a time limit. So nothing restores the copy
-   while a retirement may still be on its way. The log's format is the same.
+   while a retirement may still be on its way, except after a restart or a
+   very long delay (#1360). The log's format is the same.
 
 **Not covered.** The last-copy check still trusts the list, so a copy on a
 host that is off, or wiped and not back yet, counts.

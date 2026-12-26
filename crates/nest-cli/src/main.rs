@@ -1611,6 +1611,12 @@ async fn main() -> Result<()> {
                             Some(t) => format!(" -> LOST (bytes kept at {t})"),
                             None => " -> LOST".into(),
                         },
+                        "outcome_unknown" => match f["recovery"].as_str() {
+                            Some(dir) => format!(
+                                " -> retirement outcome unknown; may be LOST. Check the daemon log and {dir}"
+                            ),
+                            None => " -> retirement outcome unknown. Check the daemon log".into(),
+                        },
                         "failed" => format!(" -> failed: {}", f["error"].as_str().unwrap_or("")),
                         "reported" => String::new(),
                         other => format!(" -> {other}"),
@@ -1629,9 +1635,10 @@ async fn main() -> Result<()> {
                 }
             }
             let bad = v["lost"].as_u64().unwrap_or(0) > 0
-                || v["findings"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|f| f["action"] == "failed"));
+                || v["findings"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|f| matches!(f["action"].as_str(), Some("failed" | "outcome_unknown")))
+                });
             if bad {
                 std::process::exit(1);
             }

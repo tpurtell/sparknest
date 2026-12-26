@@ -1,4 +1,4 @@
-use crate::claim::{Claims, Removal};
+use crate::claim::{Claim, Claims, Removal};
 use nest_meta::{Effect, query};
 use nest_raft::{EffectHandler, MetaNode, SmEvent};
 use nest_store::{ObjectKey, ObjectStore};
@@ -146,6 +146,9 @@ pub struct DataNode {
     /// Tests: run before a lost copy is retired.
     #[cfg(debug_assertions)]
     pub before_retire: nest_store::Hook,
+    /// Tests: how many of the next `try_writing` fail.
+    #[cfg(debug_assertions)]
+    pub failing_reads: AtomicU64,
     pub(crate) st: Mutex<State>,
     /// Who is at which unlisted object.
     pub(crate) claims: Arc<Claims>,
@@ -268,6 +271,8 @@ impl DataNode {
             starting: Mutex::new(Some(starting)),
             #[cfg(debug_assertions)]
             before_retire: Default::default(),
+            #[cfg(debug_assertions)]
+            failing_reads: AtomicU64::new(0),
             st: Mutex::new(State::default()),
             claims: Arc::default(),
             ready_notify: Notify::new(),
@@ -821,6 +826,16 @@ impl DataNode {
         let _ = self.shard(file).send(op);
     }
 
+    fn submit_later(&self, op: ObjOp) {
+        let weak = self.weak.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CLAIMED_RETRY).await;
+            if let Some(d) = weak.upgrade() {
+                d.submit(op);
+            }
+        });
+    }
+
     fn on_event(&self, ev: &SmEvent) {
         match ev {
             SmEvent::Applied { index, effects } => {
@@ -1020,15 +1035,7 @@ impl DataNode {
                 match self.remove_unlisted(store, &st, key) {
                     // Somebody is putting this copy here again, or was as
                     // it was invalidated: look again when they are done.
-                    Ok(Removal::Claimed) => {
-                        let weak = self.weak.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(CLAIMED_RETRY).await;
-                            if let Some(d) = weak.upgrade() {
-                                d.submit(ObjOp::Delete(store, key));
-                            }
-                        });
-                    }
+                    Ok(Removal::Claimed) => self.submit_later(ObjOp::Delete(store, key)),
                     Ok(Removal::Kept) => {
                         self.st.lock().fenced.remove(&(store, key));
                     }
@@ -1053,24 +1060,33 @@ impl DataNode {
                     }
                 }
                 let st = self.working_store(key);
+                // Ready, nothing to do, or the metadata could not be read;
+                // outside, what the disk says.
                 let r = if st.exists(key) {
-                    Ok(())
+                    Ok(Ok(true))
                 } else if let Some(from) = from.filter(|f| st.exists(*f)) {
-                    st.rekey(from, key)
-                } else if !self.writing(key) {
-                    Ok(()) // replayed from the log: an empty object is no copy
+                    st.rekey(from, key).map(|_| Ok(true))
                 } else {
-                    // Asked again now that it exists: only a file still
-                    // being written may have an empty object.
-                    st.create(key).and_then(|_| match self.writing(key) {
-                        true => Ok(()),
-                        false => st.delete(key).map(|_| ()),
-                    })
+                    // Only a file known to be still being written may have
+                    // an empty object (a replay of the log asks for others
+                    // too). Asked again now that it exists.
+                    match self.try_writing(key) {
+                        Ok(true) => st.create(key).and_then(|_| match self.try_writing(key) {
+                            Ok(true) => Ok(Ok(true)),
+                            other => st.delete(key).map(|_| other),
+                        }),
+                        other => Ok(other),
+                    }
                 };
                 match r {
-                    Ok(()) => {
+                    Ok(Ok(true)) => {
                         self.st.lock().ready.insert(key);
                         self.ready_notify.notify_waiters();
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(?key, error = %e, "metadata not readable; preparing the object later");
+                        self.submit_later(ObjOp::Prepare { key, from });
                     }
                     Err(e) => tracing::error!(?key, error = %e, "preparing working object failed"),
                 }
@@ -1282,9 +1298,10 @@ impl DataNode {
     }
 
     /// Retire one lost copy, holding its claim until the answer is here,
-    /// however long that takes. Nobody can put the copy back before, and a
-    /// request that was answered changes nothing if it arrives once more: so
-    /// a late retirement never hits a copy that was restored.
+    /// however long that takes: nobody puts the copy back before. That holds
+    /// within this process and while the request is remembered; a request
+    /// left over from before a restart, or older than that, could still hit
+    /// a restored copy (#1360).
     async fn retire_lost(&self, store: StoreId, k: ObjectKey) {
         if !self.lost(store, k) {
             return;
@@ -1301,6 +1318,19 @@ impl DataNode {
         if !self.lost(store, k) {
             return;
         }
+        tracing::error!(?k, %store, "copy missing from its store; retiring it");
+        self.retire_claimed(store, claim, true).await;
+    }
+
+    /// Return the claim for any local cleanup only after a definite answer.
+    pub(crate) async fn retire_claimed(
+        &self,
+        store: StoreId,
+        claim: Claim,
+        allow_last: bool,
+    ) -> Option<nest_types::NestResult<Claim>> {
+        let k = claim.key();
+        let mut stop = self.stopping.subscribe();
         #[cfg(debug_assertions)]
         {
             let hook = self.before_retire.0.lock().unwrap().take();
@@ -1308,22 +1338,23 @@ impl DataNode {
                 f();
             }
         }
-        tracing::error!(?k, %store, "copy missing from its store; retiring it");
         let retire = nest_meta::Command::RetireReplica {
             file: k.file,
             generation: k.generation,
             store,
-            allow_last: true,
+            allow_last,
         };
         tokio::select! {
+            biased;
+            // Unanswered: this process never touches the key again.
+            _ = stop.wait_for(|s| *s) => { std::mem::forget(claim); None },
             r = self.meta().propose_settled(retire) => {
                 claim.settled();
-                if let Err(e) = r {
+                if let Err(e) = &r {
                     tracing::warn!(?k, %store, error = %e, "retiring missing replica failed");
                 }
+                Some(r.map(|_| claim))
             }
-            // Unanswered: this process never touches the key again.
-            _ = stop.wait_for(|s| *s) => std::mem::forget(claim),
         }
     }
 
