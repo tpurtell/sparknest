@@ -61,10 +61,12 @@ Known limits:
   added while it was off may report running with its Raft stopped until it is
   upgraded.
 - If the power fails everywhere after activation and the hosts then start
-  with 0.10.3, one of them moves its metadata to `pre-refound-*` and stops.
-  On the new version it can stay out of the cluster. No data is lost: stop
-  it, move its `meta.sqlite*`, `raft.sqlite*`, `snapshots` and `refound`
-  away, put the files from `pre-refound-*` back and start it.
+  with 0.10.3, it re-founds the cluster before it notices the schema: one
+  fabric host or all of them move their metadata to `pre-refound-*` and stop.
+  The new version does not mend that by itself: those hosts stay without a
+  cluster. No data is lost. Stop them, move `meta.sqlite*`, `raft.sqlite*`,
+  `snapshots` and `refound` away, put the files from `pre-refound-*` back and
+  start the new version.
 
 ## 2026-12-26 — Version 0.10.3: release notes
 
