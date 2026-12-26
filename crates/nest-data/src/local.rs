@@ -1231,7 +1231,7 @@ impl DataNode {
     /// cannot tell now (a long list takes a while to report).
     fn back(&self, store: StoreId, k: ObjectKey) -> bool {
         self.store_for(store)
-            .is_none_or(|s| s.exists(k))
+            .is_none_or(|s| s.size(k).is_ok_and(|n| n > 0))
     }
 
     /// Metadata says we hold these copies but the disk does not: stop
@@ -1362,20 +1362,21 @@ fn reconcile_blocking(
         .collect();
     let owned = query::owned_by(&c, me)?;
     drop(c);
-    let disk: HashSet<ObjectKey> = store.scan()?.into_iter().map(|o| o.key).collect();
+    let disk: HashMap<ObjectKey, u64> =
+        store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut keep: HashSet<ObjectKey> = HashSet::new();
     for a in &owned {
         let key = ObjectKey::new(a.id, a.generation);
         keep.insert(key);
-        if disk.contains(&key) || elsewhere.contains(&key) {
+        if disk.contains_key(&key) || elsewhere.contains(&key) {
             continue;
         }
         // Crash between committing ownership and converting the object:
         // the previous generation's copy is the content (truncated to the
         // recorded size, which is 0 after a truncating acquire).
         let prev = ObjectKey::new(a.id, Generation(a.generation.0.saturating_sub(1)));
-        if a.generation.0 > 1 && disk.contains(&prev) && !expected.contains(&prev) {
+        if a.generation.0 > 1 && disk.contains_key(&prev) && !expected.contains(&prev) {
             store.rekey(prev, key)?;
             store.open_write(key)?.set_len(a.size)?;
             report.rekeyed.push(key);
@@ -1388,7 +1389,7 @@ fn reconcile_blocking(
             report.recreated.push(key);
         }
     }
-    for k in &disk {
+    for k in disk.keys() {
         if expected.contains(k) || keep.contains(k) {
             report.kept += 1;
         } else if report
@@ -1405,14 +1406,34 @@ fn reconcile_blocking(
             report.kept += 1;
         }
     }
-    for k in &expected {
-        if !disk.contains(k) {
-            report.missing.push(*k);
+    report.missing = missing(d, &expected, &disk)?;
+    report.deleted.sort();
+    Ok(report)
+}
+
+/// Listed copies that are not on the disk, or are there without a byte of
+/// what the file has (left by a replay of the log). A copy of any other wrong
+/// size may hold the only bytes there are: fsck settles those.
+fn missing(
+    d: &DataNode,
+    listed: &HashSet<ObjectKey>,
+    disk: &HashMap<ObjectKey, u64>,
+) -> anyhow::Result<Vec<ObjectKey>> {
+    let mut out = Vec::new();
+    for k in listed {
+        let gone = match disk.get(k) {
+            None => true,
+            Some(0) => d
+                .with_reader(|c| query::getattr(c, k.file))?
+                .is_some_and(|a| a.generation == k.generation && a.size > 0),
+            Some(_) => false,
+        };
+        if gone {
+            out.push(*k);
         }
     }
-    report.deleted.sort();
-    report.missing.sort();
-    Ok(report)
+    out.sort();
+    Ok(out)
 }
 
 /// A disk holds copies and the working objects of new files written to
@@ -1436,10 +1457,11 @@ fn reconcile_disk(
         .map(|a| ObjectKey::new(a.id, a.generation))
         .collect();
     drop(c);
-    let disk: HashSet<ObjectKey> = store.scan()?.into_iter().map(|o| o.key).collect();
+    let disk: HashMap<ObjectKey, u64> =
+        store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut working = Vec::new();
-    for k in &disk {
+    for k in disk.keys() {
         if expected.contains(k) {
             report.kept += 1;
         } else if owned.contains(k) {
@@ -1453,8 +1475,7 @@ fn reconcile_disk(
             report.kept += 1;
         }
     }
-    report.missing = expected.difference(&disk).copied().collect();
-    report.missing.sort();
+    report.missing = missing(d, &expected, &disk)?;
     Ok((report, working))
 }
 

@@ -418,6 +418,31 @@ async fn wiped_node_reports_replicas_listed_after_the_snapshot() {
     assert!(c.node(3).meta.metrics().snapshot.is_some(), "by a snapshot");
 }
 
+/// An empty object left by such a replay before goes at the next start; one
+/// with some bytes stays for fsck, which keeps them if they are all there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn empty_copies_are_retired_and_partial_ones_kept() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 1, "empty.bin", b"0123456789").await;
+    replicate(&c, &a, 1, 3).await;
+    let p = create_file(&c, 3, "partial.bin", b"0123456789").await;
+    let z = create_file(&c, 3, "zero.bin", b"").await;
+    c.converge().await;
+    let (ka, kp) = (
+        ObjectKey::new(a.id, a.generation),
+        ObjectKey::new(p.id, p.generation),
+    );
+    let store = c.node(3).data.store().clone();
+    c.stop(3).await;
+    std::fs::write(store.path(ka), b"").unwrap();
+    std::fs::write(store.path(kp), b"01234").unwrap();
+    c.restart(3).await;
+    real_copy_survives(&c, &a, "empty.bin").await;
+    assert_eq!(std::fs::read(store.path(kp)).unwrap(), b"01234");
+    assert_eq!(listed(&c, p.id), [3]);
+    assert_eq!(listed(&c, z.id), [3], "an empty file's copy is empty");
+}
+
 /// Nothing that is only on its way is reported as lost: a file being
 /// written (new, or a copy turned into the working object, whose sizes the
 /// metadata does not know yet) and a copy still being made.
