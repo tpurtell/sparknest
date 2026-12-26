@@ -427,13 +427,6 @@ impl Vfs {
         let mut verified = opts
             .deep
             .then(|| Verified::load(d.state_dir(), store.root()));
-        let path_of = |f: FileId| -> String {
-            self.q(|c| query::path_of(c, f))
-                .ok()
-                .flatten()
-                .map(|p| String::from_utf8_lossy(&p).into_owned())
-                .unwrap_or_else(|| format!("<file {}>", f.0))
-        };
         let others = |f: FileId, g: Generation| -> usize {
             self.q(|c| query::replicas(c, f))
                 .map(|rs| {
@@ -446,17 +439,37 @@ impl Vfs {
                 .unwrap_or(0)
         };
 
+        // A later reconcile deletes unlisted objects on *every* local disk.
+        // Query the registry directly: disks() silently omits unavailable disks.
+        let mut extras = Vec::new();
+        if opts.settle_owned {
+            for row in self
+                .q(query::stores)?
+                .into_iter()
+                .filter(|r| r.id.is_disk() && r.id.host() == Some(me))
+            {
+                let id = row.id;
+                let disk = d.disk(id).filter(|d| d.healthy_now()).ok_or_else(|| {
+                    NestError::Io(format!("recovery cannot open disk {} ({id:?})", row.name))
+                })?;
+                extras.push(disk);
+            }
+        }
+
         // Files this host was writing.
-        let mut working: HashSet<ObjectKey> = HashSet::new();
+        let mut working = HashMap::new();
         for a in &owned {
             let key = ObjectKey::new(a.id, a.generation);
-            working.insert(key);
+            working.insert(key, live);
             if !opts.settle_owned {
                 continue;
             }
             // A new file may have been written on one of the disks
             // (ADR-077): it is there, not lost.
             let on_disk = !disk.contains_key(&key) && self.data().find_working(key);
+            if on_disk {
+                working.insert(key, d.working_store_id(key).0);
+            }
             let (size, lost) = match disk.get(&key) {
                 Some(s) => (*s, false),
                 None if on_disk => (self.data().working_store(key).size(key).unwrap_or(0), false),
@@ -465,7 +478,7 @@ impl Vfs {
             let issue = Issue::Unfinished {
                 file: a.id.0,
                 generation: a.generation.0,
-                path: path_of(a.id),
+                path: self.fsck_path(a.id),
                 size,
                 content_lost: lost,
             };
@@ -482,90 +495,47 @@ impl Vfs {
             report.findings.push(Finding { issue, action });
         }
 
-        // Objects on disk that nothing refers to.
-        let now = Timestamp::now();
-        let recovery = opts.settle_owned;
         for (&key, &size) in &disk {
-            if expected.contains(&key) || working.contains(&key) {
-                continue;
+            if !expected.contains(&key) && working.get(&key) != Some(&live) {
+                self.check_orphan(live, &store, (key, size), opts, &previous, &mut report)
+                    .await;
             }
-            // Its age does not tell whether someone is putting it in place: a
-            // linked file keeps its own.
-            let young = |m: Timestamp| now.0.saturating_sub(m.0) < opts.min_age.as_nanos() as i64;
-            if !recovery && store.stat(key).is_ok_and(|(_, m)| young(m)) {
-                continue;
-            }
-            let claim = if recovery {
-                let wait = d.meta().propose_deadline();
-                let claim = d.claim(live, &store, key);
-                tokio::time::timeout(wait, claim).await.ok()
-            } else {
-                d.try_claim(live, &store, key)
-            };
-            let free = match &claim {
-                None => Err("something on this host is using it"),
-                Some(c) if c.unanswered() => Err("listing it got no answer"),
-                Some(c) => Ok(c),
-            };
-            if free.is_err() && !recovery {
-                continue; // It may be listed yet; a later run sees.
-            }
-            // Gone or listed by now, or unknown, or it cannot be told.
-            let unknown = match (store.stat(key), d.lists(live, key)) {
-                (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                (_, Ok(true)) => continue,
-                (Err(e), _) => Err(format!("cannot look at it: {e}")),
-                (_, Err(e)) => Err(format!("cannot tell if the metadata lists it: {e}")),
-                (Ok(_), Ok(false)) => free.map_err(String::from),
-            };
-            let note = self
-                .q(|c| query::getattr(c, key.file))
-                .ok()
-                .flatten()
-                .filter(|a| a.generation < key.generation)
-                .map(|a| {
-                    format!(
-                        "newer than the cluster's version of {} (generation {})",
-                        path_of(a.id),
-                        a.generation.0
-                    )
-                });
-            let issue = Issue::Orphan {
-                file: key.file.0,
-                generation: key.generation.0,
-                size,
-                note,
-            };
-            // A held host (ADR-090) keeps them until it is released.
-            let held = self.data().held();
-            let action = match (unknown, opts.repair, opts.orphans) {
-                (Err(error), ..) => Action::Failed { error },
-                _ if held => Action::Reported,
-                (_, false, _) | (_, _, Orphans::Report) => Action::Reported,
-                (_, true, Orphans::Delete) => match store.delete(key) {
-                    Ok(_) => Action::Deleted,
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                },
-                (Ok(claim), true, Orphans::Quarantine) => match self
-                    .quarantine(claim, old_path(&previous, key.file), opts, false)
-                    .await
-                {
-                    Ok(to) => Action::Quarantined { to },
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                },
-            };
-            report.findings.push(Finding { issue, action });
         }
-
+        for disk in extras {
+            let id = disk.id;
+            let expected: HashSet<_> = self
+                .q(|c| query::store_inventory(c, id))?
+                .into_iter()
+                .collect();
+            let st = disk.store.clone();
+            let objects = tokio::task::spawn_blocking(move || st.scan())
+                .await
+                .map_err(|e| NestError::Io(e.to_string()))?
+                .map_err(|e| {
+                    NestError::Io(format!("scanning {}: {e}", disk.store.root().display()))
+                })?;
+            report.objects += objects.len();
+            for o in objects {
+                if !expected.contains(&(o.key.file, o.key.generation))
+                    && working.get(&o.key) != Some(&id)
+                {
+                    self.check_orphan(
+                        id,
+                        &disk.store,
+                        (o.key, o.size),
+                        opts,
+                        &previous,
+                        &mut report,
+                    )
+                    .await;
+                }
+            }
+        }
         // Copies the metadata lists here.
         for &key in &expected {
             let Some(&found) = disk.get(&key) else {
                 let other = others(key.file, key.generation);
-                let path = path_of(key.file);
+                let path = self.fsck_path(key.file);
                 let issue = Issue::Missing {
                     file: key.file.0,
                     generation: key.generation.0,
@@ -589,7 +559,7 @@ impl Vfs {
             {
                 continue;
             }
-            let path = path_of(key.file);
+            let path = self.fsck_path(key.file);
             let issue = if found != a.size {
                 Some(Issue::Damaged {
                     file: key.file.0,
@@ -691,6 +661,105 @@ impl Vfs {
             }
         }
         Ok(report)
+    }
+
+    fn fsck_path(&self, f: FileId) -> String {
+        self.q(|c| query::path_of(c, f))
+            .ok()
+            .flatten()
+            .map(|p| String::from_utf8_lossy(&p).into_owned())
+            .unwrap_or_else(|| format!("<file {}>", f.0))
+    }
+
+    async fn check_orphan(
+        &self,
+        live: nest_types::StoreId,
+        store: &std::sync::Arc<nest_store::ObjectStore>,
+        (key, size): (ObjectKey, u64),
+        opts: &FsckOptions,
+        previous: &[std::path::PathBuf],
+        report: &mut FsckReport,
+    ) {
+        let d = self.data();
+        let now = Timestamp::now();
+        let recovery = opts.settle_owned;
+        // Its age does not tell whether someone is putting it in place: a
+        // linked file keeps its own.
+        let young = |m: Timestamp| now.0.saturating_sub(m.0) < opts.min_age.as_nanos() as i64;
+        if !recovery && store.stat(key).is_ok_and(|(_, m)| young(m)) {
+            return;
+        }
+        let claim = if recovery {
+            let wait = d.meta().propose_deadline();
+            let claim = d.claim(live, store, key);
+            tokio::time::timeout(wait, claim).await.ok()
+        } else {
+            d.try_claim(live, store, key)
+        };
+        let free = match &claim {
+            None => Err("something on this host is using it"),
+            Some(c) if c.unanswered() => Err("listing it got no answer"),
+            Some(c) => Ok(c),
+        };
+        if free.is_err() && !recovery {
+            return; // It may be listed yet; a later run sees.
+        }
+        // Gone or listed by now, or unknown, or it cannot be told.
+        let unknown = match (store.stat(key), d.lists(live, key)) {
+            (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => return,
+            (_, Ok(true)) => return,
+            (Err(e), _) => Err(format!("cannot look at it: {e}")),
+            (_, Err(e)) => Err(format!("cannot tell if the metadata lists it: {e}")),
+            (Ok(_), Ok(false)) => free.map_err(String::from),
+        };
+        let note = self
+            .q(|c| query::getattr(c, key.file))
+            .ok()
+            .flatten()
+            .filter(|a| a.generation < key.generation)
+            .map(|a| {
+                format!(
+                    "newer than the cluster's version of {} (generation {})",
+                    self.fsck_path(a.id),
+                    a.generation.0
+                )
+            });
+        let issue = Issue::Orphan {
+            file: key.file.0,
+            generation: key.generation.0,
+            size,
+            note,
+        };
+        // A held host (ADR-090) keeps them until it is released.
+        let held = self.data().held();
+        let action = match (unknown, opts.repair, opts.orphans) {
+            (Err(error), ..) => Action::Failed { error },
+            _ if held => Action::Reported,
+            (_, false, _) | (_, _, Orphans::Report) => Action::Reported,
+            (_, true, Orphans::Delete) => match store.delete(key) {
+                Ok(_) => Action::Deleted,
+                Err(e) => Action::Failed {
+                    error: e.to_string(),
+                },
+            },
+            (Ok(claim), true, Orphans::Quarantine) => match self
+                .quarantine(claim, old_path(previous, key.file), opts, false)
+                .await
+            {
+                Ok(to) => Action::Quarantined { to },
+                Err(e) => Action::Failed {
+                    error: e.to_string(),
+                },
+            },
+        };
+
+        let action = match action {
+            Action::Failed { error } if recovery => Action::Failed {
+                error: format!("{}: {error}", store.path(key).display()),
+            },
+            other => other,
+        };
+        report.findings.push(Finding { issue, action });
     }
 
     async fn retire(
@@ -861,9 +930,12 @@ impl Vfs {
         let to = ObjectKey::new(first, Generation(1));
         let live = self.me().live_store();
         // Metadata older than an earlier move here hands its id out again.
-        let moved = self.data().try_claim(live, store, to).ok_or_else(|| {
-            NestError::Io(format!("an object is already at the new id {}", first.0))
-        })?;
+        let moved = self
+            .data()
+            .try_claim(claim.store_id(), store, to)
+            .ok_or_else(|| {
+                NestError::Io(format!("an object is already at the new id {}", first.0))
+            })?;
         if keep_source {
             // The source remains listed until retirement. It must never share
             // a writable inode with the recovered file.
@@ -892,21 +964,51 @@ impl Vfs {
             nest_raft::step::at("object moved");
         }
         moved.asked();
-        let r = self
-            .propose(Command::Batch(vec![Command::Import {
-                parent: dir,
-                name: name.clone(),
-                file: first,
-                perm: 0o600,
-                size,
-                mtime,
-                node: self.me(),
-                sealed: false,
-                now: Timestamp::now(),
-            }]))
-            .await?;
+        let mut batch = vec![Command::Import {
+            parent: dir,
+            name: name.clone(),
+            file: first,
+            perm: 0o600,
+            size,
+            mtime,
+            node: self.me(),
+            sealed: false,
+            now: Timestamp::now(),
+        }];
+        // Import initially lists the primary. Move that listing in the same
+        // Raft entry, exactly as for an import onto an extra disk (ADR-073).
+        if claim.store_id() != live {
+            batch.extend([
+                Command::PublishReplica {
+                    file: first,
+                    generation: to.generation,
+                    store: claim.store_id(),
+                },
+                Command::RetireReplica {
+                    file: first,
+                    generation: to.generation,
+                    store: live,
+                    allow_last: false,
+                },
+            ]);
+        }
+        let r = self.propose(Command::Batch(batch)).await?;
         let refused = match r {
-            Reply::Batch(r) => r.into_iter().find_map(Result::err),
+            Reply::Batch(r) => {
+                // Only undo the rename if creation itself was refused. A
+                // successful publication may already refer to the new key.
+                let mut replies = r.into_iter();
+                match replies.next() {
+                    Some(Err(e)) => Some(e),
+                    Some(Ok(_)) => {
+                        for reply in replies {
+                            reply?;
+                        }
+                        None
+                    }
+                    None => return Err(NestError::Io("empty import reply".into())),
+                }
+            }
             other => return Err(NestError::Io(format!("unexpected {other:?}"))),
         };
         if refused.is_some() {

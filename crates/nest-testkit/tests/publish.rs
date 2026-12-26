@@ -1179,3 +1179,58 @@ async fn fsck_only_reports_old_gateway_claims() {
     assert!(v.fsck(&opts).await.unwrap().findings.is_empty());
     assert_eq!(fs::read(&old).unwrap(), b"held");
 }
+
+/// Failure to recheck a listing keeps the disk's object pending, even
+/// when the primary holds an object with the very same key.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn extra_disk_lookup_error_keeps_recovery_pending() {
+    let (c, disk) = with_disk().await;
+    let n = c.node(4);
+    let key = ObjectKey::new(FileId(9_999_999), Generation(3));
+    let path = n.data.store_for(disk).unwrap().path(key);
+    std::fs::write(&path, b"other disk").unwrap();
+    dated(&path, 86_400);
+    *n.data.failing_list.lock() = Some(key);
+    let report = n.vfs.fsck(&recovery()).await.unwrap();
+    assert!(matches!(report.unsaved()[..], [(k, why)] if k == key &&
+        why.contains(path.to_str().unwrap()) && why.contains("a read that fails")));
+    assert_eq!(std::fs::read(&path).unwrap(), b"other disk");
+    stray(&c);
+    let report = n.vfs.fsck(&recovery()).await.unwrap();
+    assert!(report.unsaved().is_empty());
+    c.converge().await;
+    let mut dir = FileId::ROOT;
+    for name in [".lost+found", "run", "n4", "unknown"] {
+        dir = c.lookup(1, dir, name).unwrap();
+    }
+    let tag = "000000000098967f.3";
+    intact(
+        &c,
+        4,
+        c.lookup(1, dir, tag).unwrap(),
+        NodeId(4).live_store(),
+        b"stray",
+    );
+    intact(
+        &c,
+        4,
+        c.lookup(1, dir, &format!("{tag}.{tag}")).unwrap(),
+        disk,
+        b"other disk",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn recovery_refuses_an_unavailable_extra_disk() {
+    let (c, id) = with_disk().await;
+    let n = c.node(4);
+    let disk = n.data.disk(id).unwrap();
+    let root = disk.store.root();
+    let away = root.with_extension("absent");
+    std::fs::rename(root, &away).unwrap();
+    let error = n.vfs.fsck(&recovery()).await.unwrap_err();
+    assert!(error.to_string().contains("cannot open disk"), "{error}");
+    assert!(!root.exists());
+    std::fs::rename(away, root).unwrap();
+}

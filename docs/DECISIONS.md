@@ -4206,3 +4206,16 @@ fsck looks at the host's own store only: unknown objects on its extra disks
 host, another one, or all of them; with three hosts and with a bare
 majority; with a second power cut; and while joining a running cluster. It
 also brings back hosts at an outdated plan, and a leader that was cut off.
+
+## ADR-115 — Recovery checks each local disk (2026-12-27, amends ADR-111)
+
+A trusted start reconciles the primary and every extra disk, so recovery
+must check for unknown objects on all of them before it clears the marker.
+A registered disk that cannot be opened or scanned keeps recovery pending.
+Remote archives stay outside this check.
+
+Each disk has its own inventory and claims. The same file and generation
+can occur on several disks. Recovery renames an unknown object on its disk
+and records it in the cluster's `/.lost+found` using the same batch as a
+disk import (ADR-073). If the daemon dies between those steps, the next
+scan finds the new key on that disk. No file crosses disks in this process.

@@ -53,6 +53,10 @@ upgraded one at a time from 0.10.3, and can go back, until
 
 ### Recovery from a power cut (#1381, ADR-111)
 
+Recovery now checks extra disks too (#1412, ADR-115). An unavailable local
+disk keeps recovery pending. Unknown files saved to `/.lost+found` stay on
+the disk that held them.
+
 - A daemon that is killed or stopped while it recovers from a power cut
   carries on at its next start. Before, it took the power cut for a plain
   crash and skipped the rest: the host could stay outside the cluster, and
