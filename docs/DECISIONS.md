@@ -4021,3 +4021,17 @@ reads on each CPU left 28 MiB of payload pages resident at depth 18.
 Sixteen simultaneous reads on each CPU in turn left 137 MiB. The kernel
 split those reads into 128 KiB requests. These measurements understate
 the possible footprint with 1 MiB requests.
+
+## ADR-108 — Fence returned push grants and recover local read failures (2026-12-26)
+
+A rank may have accepted a Want and granted its returned slots to another
+writer before the reply was lost. Restore those grants only on the exact
+unknown-variant decoder refusal used for GroupProgress. On any other error
+discard the returned grants, cancel the stream and wake credit waiters.
+
+For a hub outside an archive's gateways, consider all gateways and count
+the store once at its first answering gateway. A source whose local read
+fails can still serve the same range from another host. Try the remote
+holders once in read order and require the planned generation and exact
+length. This can cost an extra network hop. A lost source still ends the
+load. There is no new message or source replacement protocol.

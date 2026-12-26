@@ -64,6 +64,7 @@ const PLAN_WAIT: Duration = Duration::from_secs(60);
 const STARTING: Duration = Duration::from_secs(5);
 /// RPC deadline between hosts.
 const RPC: Duration = Duration::from_secs(30);
+const DECODE_REFUSAL: &str = "remote error: encoding error: Serde Deserialization Error";
 /// How long a holder has to answer the hub before it counts as off; and
 /// again, when a file has no other (`Vfs::answering`, ADR-101). Generous:
 /// a loaded host may take seconds, and a wait costs less than a load
@@ -487,6 +488,22 @@ struct SourceState {
 }
 
 impl SourceState {
+    /// Only a decoder refusal proves the rank never applied the handback.
+    /// Otherwise the slots may already belong to a different writer. Stop
+    /// the stream and wake drain even if no further credit will arrive.
+    fn want_failed(&mut self, rank: usize, back: Vec<Grant>, error: &NestError) {
+        if matches!(error, NestError::Unavailable(msg) if msg == DECODE_REFUSAL) {
+            self.legacy[rank] = true;
+            self.wants[rank] = true;
+            for grant in back.into_iter().rev() {
+                self.credits[rank].push_front(grant);
+            }
+        } else {
+            self.cancelled = true;
+        }
+        self.notify.notify_waiters();
+    }
+
     /// A rank's grants beyond `KEEP`, taken to hand back.
     fn spare(&mut self, rank: usize) -> Vec<Grant> {
         let c = &mut self.credits[rank];
@@ -665,8 +682,10 @@ impl Resolved {
     fn reachable(&mut self, up: &std::collections::HashSet<NodeId>) -> bool {
         let live = || self.copies.iter().filter(|(s, _)| up.contains(&s.host));
         let nearest = live().map(|c| c.1).min();
+        // Count each archive disk once, at its first answering gateway.
+        let mut stores = std::collections::HashSet::new();
         self.holders = live()
-            .filter(|c| Some(c.1) == nearest)
+            .filter(|c| Some(c.1) == nearest && stores.insert(c.0.store))
             .map(|c| c.0)
             .collect();
         !self.holders.is_empty()
@@ -1750,7 +1769,7 @@ impl Push {
                     if let Err(NestError::Unavailable(error)) = me
                         .send(host, PushMsg::GroupProgress { group, done, total })
                         .await
-                        && error == "remote error: encoding error: Serde Deserialization Error"
+                        && error == DECODE_REFUSAL
                         && let Some(g) = me.state.lock().hub.get_mut(&group)
                     {
                         tracing::info!(group, %host, "push group progress refused by an older host; not sent there again");
@@ -2741,16 +2760,9 @@ impl Push {
                 returned,
             };
             if let Err(e) = me.send(to, m).await {
-                tracing::debug!(group, rank, error = %e, "push demand not taken; that host grants as before");
-                let mut st = me.state.lock();
-                if let Some(s) = st.sources.get_mut(&(group, src.store)) {
-                    let ri = rank as usize;
-                    s.legacy[ri] = true;
-                    s.wants[ri] = true;
-                    for g in back.into_iter().rev() {
-                        s.credits[ri].push_front(g);
-                    }
-                    s.notify.notify_waiters();
+                tracing::debug!(group, rank, error = %e, "push demand failed");
+                if let Some(s) = me.state.lock().sources.get_mut(&(group, src.store)) {
+                    s.want_failed(rank as usize, back, &e);
                 }
             }
         });
@@ -3138,6 +3150,16 @@ impl Stream {
             if failed.last().is_some_and(|f| f.0 == files[i].index) {
                 continue;
             }
+            let read = match read {
+                Err(why) if !self.cancelled() => {
+                    let f = &files[i];
+                    tracing::warn!(file = f.file.0, offset = at, %why, "push read failed; trying another holder");
+                    vfs.push_read_any(f.file, f.generation, at, (end - at) as usize)
+                        .await
+                        .map_err(|e| format!("{why}; from another copy: {e}"))
+                }
+                other => other,
+            };
             let packed = match read {
                 Ok(buf) => self.pack(patterns, &index[i], at, end, &buf).await,
                 Err(e) => Err(e),
@@ -3145,7 +3167,8 @@ impl Stream {
             if let Err(e) = packed {
                 failed.push((files[i].index, e));
                 if self.cancelled() {
-                    return failed;
+                    // Join posted writes below before reporting the failure.
+                    break;
                 }
             }
             window_bytes -= end - at;
@@ -3530,6 +3553,81 @@ mod tests {
             released: 0,
             last_release: None,
         }
+    }
+
+    #[tokio::test]
+    async fn lost_want_reply_never_restores_a_reassigned_grant() {
+        let src = Src::host(NodeId(2));
+        for refused in [false, true] {
+            let mut rank = rank_slot();
+            let mut source = SourceState {
+                src,
+                rank_hosts: vec![NodeId(1)],
+                wants: vec![false],
+                legacy: vec![false],
+                want_seq: 1,
+                cancelled: false,
+                notify: Arc::new(tokio::sync::Notify::new()),
+                credits: vec![VecDeque::new()],
+            };
+            for slot in 0..=KEEP as u32 {
+                rank.granted.insert(slot, (src, 7));
+                source.credits[0].push_back(Grant {
+                    slot,
+                    seq: 7,
+                    target: None,
+                });
+            }
+            let back = source.spare(0);
+            let slot = back[0].slot;
+            let error = if refused {
+                NestError::Unavailable(
+                    "remote error: encoding error: Serde Deserialization Error".into(),
+                )
+            } else {
+                assert_eq!(rank.give_back(src, &[(slot, 7)]), 1);
+                rank.granted
+                    .insert(rank.free.pop().unwrap(), (Src::host(NodeId(3)), 8));
+                NestError::Unavailable("outcome unknown".into())
+            };
+            let notify = source.notify.clone();
+            let waiting = notify.notified();
+            source.want_failed(0, back, &error);
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap();
+            assert_eq!(source.legacy[0], refused);
+            assert_eq!(source.cancelled, !refused);
+            assert_eq!(source.credits[0].iter().any(|g| g.slot == slot), refused);
+            for g in &source.credits[0] {
+                assert_eq!(rank.granted[&g.slot], (src, g.seq));
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_can_use_its_second_gateway() {
+        let mut f = files(1, 10, &[1]).pop().unwrap();
+        let store = StoreId(crate::local::ARCHIVE_STORE_BASE);
+        f.copies = [2, 3, 4]
+            .map(|i| {
+                (
+                    Src {
+                        store,
+                        host: NodeId(i),
+                    },
+                    1,
+                )
+            })
+            .to_vec();
+        assert!(f.reachable(&[NodeId(3), NodeId(4)].into()));
+        assert_eq!(
+            f.holders,
+            vec![Src {
+                store,
+                host: NodeId(3)
+            }]
+        );
     }
 
     #[test]

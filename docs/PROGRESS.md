@@ -3,6 +3,12 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-26 — Push grant returns and read fallback
+
+Ambiguous Want failures stop the stream. Push planning can use another
+archive gateway and a source can recover a failed local read from another
+holder (ADR-108).
+
 ## 2026-12-26 — Version 0.10.3: release notes
 
 Reads that wait for a host no longer stop everything else on the same CPU,
