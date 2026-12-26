@@ -353,6 +353,116 @@ async fn a_cut_off_host_is_left_behind() {
     cut_off_during_a_refound(true).await;
 }
 
+/// A host with an extra disk is cut off during a re-found, ends by itself and
+/// joins (#1406). That disk holds the only copy of a file the new cluster
+/// lists, which stays served, and one of a file whose metadata the others
+/// lost, which is kept in `/.lost+found` on the same disk (#1412), although
+/// the new cluster has given its id to another file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
+    use nest_store::{ObjectKey, ObjectStore};
+    let mut c = ready(3).await;
+    let leads = c.wait_leader().await;
+    let cut = leads % 3 + 1;
+    let others: Vec<u64> = (1..=3).filter(|i| *i != cut).collect();
+    let dir = c.state_dir(cut).parent().unwrap().join("extra");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = c.node(cut).placer.clone();
+    let host = format!("n{cut}");
+    let disk = p.add_disk(&host, dir.to_str().unwrap(), None).await;
+    let disk = disk.unwrap();
+    p.set_new_files(&host, &format!("{host} (D2)"))
+        .await
+        .unwrap();
+    drop(p);
+    let stores = |c: &TestCluster, on: u64, f: FileId| -> Vec<StoreId> {
+        let r = c.node(on).meta.open_reader().unwrap();
+        let copies = nest_meta::query::replicas(&r, f).unwrap();
+        copies.iter().map(|r| r.store).collect()
+    };
+    let listed = write_file(&c, cut, "listed").await;
+    c.converge().await;
+    assert_eq!(stores(&c, cut, listed), [disk]);
+    // What the disks of the others keep of the metadata ends here.
+    let mut kept = vec![];
+    for &i in &others {
+        c.stop(i).await;
+        kept.push(c.save_disk(i));
+        c.restart(i).await;
+        c.eventually("serving again", Duration::from_secs(8), |c| {
+            c.node(i).data.caught_up() && c.node(i).data.session().is_some()
+        })
+        .await;
+    }
+    let unlisted = write_file(&c, cut, "unlisted").await;
+    c.converge().await;
+    assert_eq!(stores(&c, cut, unlisted), [disk]);
+    for &i in &others {
+        c.node(cut).rpc.filter().block(NodeId(i));
+    }
+    for (&i, kept) in others.iter().zip(&kept) {
+        c.power_loss(i, Some(kept)).await;
+    }
+    c.restart_many(&others).await;
+    let one = others[0];
+    c.eventually("the others serve", Duration::from_secs(8), |c| {
+        others.iter().all(|&i| c.node(i).data.caught_up())
+    })
+    .await;
+    assert!(c.lookup(one, FileId::ROOT, "unlisted").is_none());
+    let mut again = None;
+    for n in 0..64 {
+        let name = format!("later{n}");
+        if write_file(&c, one, &name).await == unlisted {
+            again = Some(name);
+            break;
+        }
+    }
+    let again = again.expect("the new cluster gives the id out again");
+
+    c.node(cut).rpc.filter().unblock_all();
+    let ends = c.node(cut).run(std::future::pending());
+    let ended = tokio::time::timeout(Duration::from_secs(20), ends).await;
+    let why = ended.expect("it notices the new cluster").unwrap_err();
+    assert!(why.to_string().contains("re-founded"), "{why:#}");
+    c.stop(cut).await;
+    c.restart(cut).await;
+    c.eventually("the host serves", Duration::from_secs(20), |c| {
+        c.node(cut).data.caught_up() && c.node(cut).data.session().is_some()
+    })
+    .await;
+    c.converge().await;
+    assert_eq!(
+        c.node(cut).meta.incarnation(),
+        c.node(one).meta.incarnation()
+    );
+
+    let lost = c.lookup(one, FileId::ROOT, ".lost+found").unwrap();
+    let mut saved = vec![];
+    for (_, run) in c.node(one).vfs.readdir(lost, 0, 64).unwrap() {
+        let dir = c.lookup(one, run.id, &host);
+        let Some(dir) = dir.and_then(|d| c.lookup(one, d, "unknown")) else {
+            continue;
+        };
+        let files = c.node(one).vfs.readdir(dir, 0, 64).unwrap();
+        saved.extend(files.into_iter().filter(|(_, e)| !e.name.starts_with(b".")));
+    }
+    assert_eq!(saved.len(), 1, "one file is saved");
+    let saved = saved[0].1.id;
+    c.node(cut).data.reconcile().await.unwrap();
+    for f in [listed, saved] {
+        assert_eq!(stores(&c, one, f), [disk]);
+        let a = c.attr(one, f).unwrap();
+        let object = ObjectStore::open(&dir).unwrap();
+        assert!(object.stat(ObjectKey::new(f, a.generation)).is_ok());
+    }
+    for i in 1..=3 {
+        assert_eq!(read_all(&c, i, listed).await, b"listed", "n{i}");
+        assert_eq!(read_all(&c, i, saved).await, b"unlisted", "n{i}");
+        assert_eq!(read_all(&c, i, unlisted).await, again.as_bytes(), "n{i}");
+    }
+}
+
 /// A host in its own cluster does not take itself for left behind: alone,
 /// while the others start one by one, while it cannot catch up, and through
 /// changes of the leader and slow answers (#1406).
