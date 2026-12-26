@@ -273,10 +273,10 @@ async fn a_host_left_behind_keeps_what_was_written_there() {
 }
 
 /// Until its first election, host 3 asks the leader its saved vote names.
-/// That one leads the new cluster, and its answer makes host 3 believe it
-/// has caught up, even with a lease. It must notice all the same (#1406).
+/// Even if that host now leads the new cluster, no lease or session may
+/// be obtained there. Discovery must still be able to confirm its leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_host_that_wrongly_caught_up_notices_too() {
+async fn a_host_left_behind_cannot_catch_up_from_another_cluster() {
     let (mut c, _) = refounded_without_3().await;
     for i in 1..=2 {
         c.node(i).rpc.filter().block(NodeId(3));
@@ -287,13 +287,13 @@ async fn a_host_that_wrongly_caught_up_notices_too() {
     for i in 1..=2 {
         c.node(i).rpc.filter().unblock_all();
     }
-    c.eventually("wrongly caught up", Duration::from_secs(8), |c| {
-        c.node(3).data.caught_up()
-    })
-    .await;
+
     tokio::time::timeout(Duration::from_secs(20), c.node(3).left_behind())
         .await
         .expect("it notices the new cluster");
+    assert!(!c.node(3).data.caught_up());
+    assert!(!c.node(3).data.lease_valid());
+    assert!(c.node(3).data.session().is_none());
 }
 
 /// Host `cut` runs, cut off, while the others lose power and re-found the
@@ -673,4 +673,53 @@ async fn metadata_of_a_newer_release_is_refused_untouched() {
     c.wait_leader().await;
     c.converge().await;
     assert_eq!(read_all(&c, 3, f).await, b"kept");
+}
+
+/// A learner never calls an election. Its saved leader can be the current
+/// leader after a full outage, but in a different incarnation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_offgrid_host_cannot_renew_across_a_refound() {
+    let mut c = ready(3).await;
+    c.add_offgrid(4).await;
+    c.eventually("off-grid lease", Duration::from_secs(10), |c| {
+        c.node(4).data.lease_valid()
+    })
+    .await;
+    for i in 1..=3 {
+        c.node(4).rpc.filter().block(NodeId(i));
+    }
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    let leader = c.wait_leader().await;
+    c.eventually("old lease expired", Duration::from_secs(10), |c| {
+        !c.node(4).data.lease_valid()
+    })
+    .await;
+    assert_ne!(
+        c.node(4).meta.incarnation(),
+        c.node(leader).meta.incarnation()
+    );
+    c.node(4).rpc.filter().unblock_all();
+    let rpc = &c.node(4).rpc;
+    let t = Duration::from_secs(3);
+    // Even an unchecked legacy discovery call is refused by the receiver.
+    assert!(!nest_raft::node::leads(rpc, NodeId(leader), t).await);
+    let read = rpc
+        .call(
+            NodeId(leader),
+            nest_rpc::service::META,
+            nest_raft::node::read_index_probe(),
+            t,
+        )
+        .await;
+    assert!(
+        matches!(read, Err(nest_rpc::RpcError::Refused(_, ref e)) if e.contains("different cluster incarnation")),
+        "{read:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(12), c.node(4).left_behind())
+        .await
+        .expect("learner notices the re-found");
+    assert!(!c.node(4).data.lease_valid());
 }

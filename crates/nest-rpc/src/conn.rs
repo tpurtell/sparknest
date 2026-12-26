@@ -1,5 +1,5 @@
 use crate::path::{PathState, Paths, StandbyConfig};
-use crate::{Filter, RpcError, auth};
+use crate::{Filter, RpcError, auth, service};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use nest_types::NodeId;
@@ -60,7 +60,21 @@ pub struct Rpc {
     pub(crate) inner: Arc<Inner>,
 }
 
+/// The daemon sets this once before its first ordinary service starts.
+/// HELLO and Raft have their own recovery and incarnation rules.
+type Check = dyn Fn(&[u8]) -> Result<(), RpcError> + Send + Sync;
+struct Scope {
+    greeting: Bytes,
+    check: Box<Check>,
+    read_index: Bytes,
+}
+
+fn ordinary(service: u8) -> bool {
+    !matches!(service, service::HELLO | service::RAFT)
+}
+
 pub(crate) struct Inner {
+    scope: std::sync::OnceLock<Scope>,
     pub(crate) cfg: RpcConfig,
     pub(crate) standby: StandbyConfig,
     local_addr: SocketAddr,
@@ -169,6 +183,9 @@ struct Quiet {
 /// dials the peers it has an address for; a peer it cannot reach (behind
 /// NAT) dials in, and its connection is used for both directions.
 pub(crate) struct Conn {
+    /// Only a Running greeting can confirm a connection. Changing
+    /// incarnation requires a restart, so a reconnect always checks anew.
+    confirmed: tokio::sync::OnceCell<()>,
     peer: NodeId,
     tx: mpsc::Sender<Frame>,
     pending: Arc<Pending>,
@@ -183,6 +200,18 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
+    async fn confirm(&self, scope: &Scope) -> Result<(), RpcError> {
+        self.confirmed
+            .get_or_try_init(|| async {
+                // Never route this through Rpc: a failover or restart could
+                // otherwise answer on a different socket from the request.
+                let reply = self.call(service::HELLO, scope.greeting.clone()).await?;
+                (scope.check)(&reply)
+            })
+            .await
+            .map(|_| ())
+    }
+
     async fn open(
         inner: &Arc<Inner>,
         peer: NodeId,
@@ -263,6 +292,7 @@ impl Conn {
             closed.clone(),
         ));
         let conn = Arc::new(Conn {
+            confirmed: Default::default(),
             peer,
             tx: tx.clone(),
             pending: Arc::default(),
@@ -350,7 +380,7 @@ impl Conn {
                         inner.paths.accepted_standby(peer, this.clone());
                         let _ = tx.try_send(reply(f.id));
                     }
-                    KIND_REQ => answer(&inner, peer, &tx, f),
+                    KIND_REQ => answer(&inner, &this, &tx, f),
                     KIND_OK | KIND_ERR => {
                         let res = if f.kind == KIND_OK {
                             Ok(f.body)
@@ -457,17 +487,31 @@ impl Conn {
 }
 
 /// Run a request from `peer` and send the answer back on its connection.
-fn answer(inner: &Arc<Inner>, peer: NodeId, tx: &mpsc::Sender<Frame>, f: Frame) {
+fn answer(inner: &Arc<Inner>, conn: &Arc<Conn>, tx: &mpsc::Sender<Frame>, f: Frame) {
+    let peer = conn.peer;
     if inner.filter.is_blocked(peer) {
         return; // partitioned: the request is lost
     }
     let handler = inner.handlers.read().get(&f.service).cloned();
-    let (tx, inner) = (tx.clone(), inner.clone());
+    let (tx, inner, conn) = (tx.clone(), inner.clone(), conn.clone());
     tokio::spawn(async move {
         if let Some(by) = inner.filter.slowness(peer, f.service) {
             tokio::time::sleep(by).await;
         }
-        let (kind, service, body) = match handler {
+        // Even legacy callers understand a tagged KIND_ERR as NoService:
+        // the application request definitely did not execute.
+        let allowed = if handler.is_some()
+            && ordinary(f.service)
+            && let Some(scope) = inner.scope.get()
+        {
+            matches!(
+                tokio::time::timeout(Duration::from_secs(2), conn.confirm(scope)).await,
+                Ok(Ok(()))
+            )
+        } else {
+            true
+        };
+        let (kind, service, body) = match handler.filter(|_| allowed) {
             None => (KIND_ERR, f.service, Bytes::new()),
             Some(h) => match h.call(peer, f.body).await {
                 Ok(b) => (KIND_OK, 0, b),
@@ -504,6 +548,7 @@ impl Rpc {
             cfg,
             standby,
             local_addr,
+            scope: Default::default(),
             handlers: Default::default(),
             addrs: Default::default(),
             pinned: Default::default(),
@@ -684,6 +729,58 @@ impl Rpc {
         body: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, RpcError> {
+        self.request(peer, service, body, timeout, false).await
+    }
+
+    /// Install once before registering the daemon's ordinary handlers.
+    pub fn scope_connections(
+        &self,
+        greeting: Bytes,
+        read_index: Bytes,
+        check: impl Fn(&[u8]) -> Result<(), RpcError> + Send + Sync + 'static,
+    ) {
+        assert!(
+            self.inner
+                .scope
+                .set(Scope {
+                    greeting,
+                    read_index,
+                    check: Box::new(check)
+                })
+                .is_ok()
+        );
+    }
+
+    /// Recovery alone probes a leader in another incarnation. Do not
+    /// expose a read index to use for a lease or local readiness.
+    pub async fn probe_leader(
+        &self,
+        peer: NodeId,
+        read_index: Bytes,
+        timeout: Duration,
+        is_leader: fn(&[u8]) -> bool,
+    ) -> bool {
+        if self
+            .inner
+            .scope
+            .get()
+            .is_some_and(|s| s.read_index != read_index)
+        {
+            return false;
+        }
+        self.request(peer, service::META, read_index, timeout, true)
+            .await
+            .is_ok_and(|b| is_leader(&b))
+    }
+
+    async fn request(
+        &self,
+        peer: NodeId,
+        service: u8,
+        body: Bytes,
+        timeout: Duration,
+        discovery: bool,
+    ) -> Result<Bytes, RpcError> {
         if self.inner.filter.is_blocked(peer) {
             return Err(RpcError::Unreachable(peer, "blocked by filter".into()));
         }
@@ -696,12 +793,22 @@ impl Rpc {
                 .map_err(|_| RpcError::Timeout(peer))?
                 .map_err(RpcError::Remote);
         }
-        tokio::time::timeout(timeout, async {
-            let conn = self.route(peer).await?;
-            conn.call(service, body).await
-        })
-        .await
-        .map_err(|_| RpcError::Timeout(peer))?
+        let deadline = tokio::time::Instant::now() + timeout;
+        let conn = tokio::time::timeout_at(deadline, self.route(peer))
+            .await
+            .map_err(|_| RpcError::Refused(peer, "routing timed out".into()))??;
+        if !discovery
+            && ordinary(service)
+            && let Some(scope) = self.inner.scope.get()
+        {
+            tokio::time::timeout_at(deadline, conn.confirm(scope))
+                .await
+                .map_err(|_| RpcError::Refused(peer, "HELLO timed out".into()))?
+                .map_err(|e| RpcError::Refused(peer, e.to_string()))?;
+        }
+        tokio::time::timeout_at(deadline, conn.call(service, body))
+            .await
+            .map_err(|_| RpcError::Timeout(peer))?
     }
 
     /// The connection `peer`'s next request goes on: its standby while
@@ -1018,6 +1125,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_confirmed_socket_does_not_confirm_its_replacement() {
+        let a = node(1, b"s").await;
+        let b = node(2, b"s").await;
+        a.set_peer(NodeId(2), b.local_addr());
+        // Only a enforces a scope, as in a rolling upgrade.
+        a.scope_connections(Bytes::new(), Bytes::from_static(b"read"), |body| {
+            if body == b"same" {
+                Ok(())
+            } else {
+                Err(RpcError::Protocol("different incarnation".into()))
+            }
+        });
+        let t = Duration::from_secs(2);
+        let call = || a.call(NodeId(2), service::PUSH, Bytes::new(), t);
+        assert!(call().await.unwrap_err().not_delivered());
+        b.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| async { Ok(Bytes::from_static(b"same")) }.boxed()),
+        );
+        call().await.unwrap();
+        // A fresh socket must reject this different greeting in both
+        // directions, even if it only runs the old protocol.
+        let other = node(3, b"s").await;
+        other.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| async { Ok(Bytes::from_static(b"other")) }.boxed()),
+        );
+        other.set_peer(NodeId(1), a.local_addr());
+        assert!(matches!(
+            other.call(NodeId(1), service::PUSH, Bytes::new(), t).await,
+            Err(RpcError::NoService(service::PUSH))
+        ));
+        b.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| async { Ok(Bytes::from_static(b"other")) }.boxed()),
+        );
+        call().await.unwrap();
+        a.primary_now(NodeId(2)).unwrap().close("restart");
+        assert!(matches!(call().await, Err(RpcError::Refused(..))));
+    }
+
+    #[tokio::test]
     async fn reconnects_after_peer_restart() {
         let a = node(1, b"s").await;
         let b = node(2, b"s").await;
@@ -1050,6 +1199,20 @@ mod tests {
 
     /// ADR-047: a host behind NAT dials out; the host it dialled has no
     /// address for it and sends its own requests back over that connection.
+    fn scoped(rpc: &Rpc) {
+        rpc.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, body: Bytes| async move { Ok(body) }.boxed()),
+        );
+        rpc.scope_connections(Bytes::from_static(b"same"), Bytes::new(), |b| {
+            if b == b"same" {
+                Ok(())
+            } else {
+                Err(RpcError::Protocol("unexpected greeting".into()))
+            }
+        });
+    }
+
     #[tokio::test]
     async fn a_peer_behind_nat_is_reached_over_the_connection_it_opened() {
         let core = node(1, b"s").await;
@@ -1060,6 +1223,8 @@ mod tests {
             core.call(NodeId(2), 7, Bytes::new(), t).await,
             Err(RpcError::Unreachable(..))
         ));
+        scoped(&offgrid);
+        scoped(&core);
         offgrid.pin_peer(NodeId(1), core.local_addr());
         // Membership later names node 1 by a fabric address: ignored.
         offgrid.set_peer(NodeId(1), "10.255.255.1:9".parse().unwrap());
@@ -1108,6 +1273,7 @@ mod tests {
         })
         .await
         .unwrap();
+        scoped(&core);
         core.register(
             7,
             Arc::new(|p: NodeId, b: Bytes| {
@@ -1246,6 +1412,8 @@ mod tests {
     #[tokio::test]
     async fn fails_over_when_the_primary_breaks_and_returns() {
         let (a, b) = pair(true).await;
+        scoped(&a);
+        scoped(&b);
         assert_eq!(&echo(&a, 2, b"x").await.unwrap()[..], b"2<-1:x");
         assert_eq!(&echo(&b, 1, b"y").await.unwrap()[..], b"1<-2:y");
         let p = a.path(NodeId(2)).unwrap();

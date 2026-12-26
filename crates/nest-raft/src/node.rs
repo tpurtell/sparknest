@@ -220,18 +220,34 @@ async fn sync_to(
     }
 }
 
+/// Legacy discovery only, when the peer cannot decode HELLO Leads.
+pub fn read_index_probe() -> Bytes {
+    nest_rpc::encode(&MetaReq::ReadIndex)
+        .expect("unit variant")
+        .into()
+}
+
 /// Whether `peer` leads a group in which a majority of the voters answer it
 /// now. That it names itself leader does not say so: one that lost contact
 /// with the others goes on naming itself.
 pub async fn leads(rpc: &Rpc, peer: NodeId, timeout: Duration) -> bool {
-    let Ok(body) = nest_rpc::encode(&MetaReq::ReadIndex) else {
-        return false;
-    };
-    let answer = rpc.call(peer, service::META, body.into(), timeout).await;
-    answer.is_ok_and(|b| matches!(nest_rpc::decode(&b), Ok(MetaResp::ReadIndex(_))))
+    rpc.probe_leader(peer, read_index_probe(), timeout, |b| {
+        matches!(nest_rpc::decode(b), Ok(MetaResp::ReadIndex(_)))
+    })
+    .await
 }
 
 impl MetaNode {
+    /// Recovery discovery only. Never offer a one-voter seed as a live group.
+    pub async fn leads_now(&self) -> bool {
+        !self.founding.load(Ordering::SeqCst)
+            && self
+                .raft
+                .get_read_log_id(ReadPolicy::ReadIndex)
+                .await
+                .is_ok()
+    }
+
     /// Open local state and start Raft. Handlers for the RAFT and META
     /// services are registered on `rpc`.
     pub async fn start(

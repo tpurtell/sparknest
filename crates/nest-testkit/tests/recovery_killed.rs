@@ -802,24 +802,15 @@ async fn a_crashed_host_and_the_leader_make_a_majority() {
     assert_eq!(got, b"on the crashed host");
 }
 
-/// While the seed host is the only voter of the new group it is a majority
-/// by itself. It answers no client then, though its Raft would.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_group_of_one_answers_no_client() {
-    /// The requests and answers of the META service, by their place there.
-    #[derive(serde::Serialize)]
-    enum Ask {
-        Propose(nest_raft::Request),
-        ReadIndex,
-    }
-    const NO_QUORUM: u8 = 3;
+/// The requests and answers of the META service, by their place there.
+#[derive(serde::Serialize)]
+enum Ask {
+    Propose(nest_raft::Request),
+    ReadIndex,
+}
 
-    let all = [1, 2, 3];
-    let c = power_cut(3, &all).await;
-    let held = hold(&c, 2, "founded");
-    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
-    let _logs = Logs::of("group of one", &hosts);
-    hosts[1].says("step: founded").await;
+/// Unscoped like 0.10.3, with its original Info and META wire layouts.
+async fn legacy_client(incarnation: Option<String>) -> nest_rpc::Rpc {
     let rpc = nest_rpc::Rpc::bind(nest_rpc::RpcConfig {
         node: NodeId(9),
         cluster: "testkit".into(),
@@ -829,6 +820,102 @@ async fn a_group_of_one_answers_no_client() {
     })
     .await
     .unwrap();
+    #[derive(serde::Serialize)]
+    enum Greeting {
+        Info(sparknestd::recovery::Info),
+    }
+    let mut response = nest_rpc::encode(&Greeting::Info(sparknestd::recovery::Info {
+        version: "0.10.3".into(),
+        raft_format: nest_raft::RAFT_FORMAT,
+        phase: sparknestd::recovery::Phase::Running { leader: None },
+        incarnation,
+        accepted: None,
+        committed: false,
+        seed: None,
+        refounds: None,
+    }))
+    .unwrap();
+    // 0.10.3 Info ends at seed, before the optional refound count.
+    assert_eq!(response.pop(), Some(0));
+    rpc.register(
+        nest_rpc::service::HELLO,
+        Arc::new(move |_: NodeId, _: bytes::Bytes| {
+            let response = response.clone();
+            Box::pin(async move { Ok(bytes::Bytes::from(response)) })
+                as futures::future::BoxFuture<'static, Result<bytes::Bytes, String>>
+        }),
+    );
+    rpc
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_client_cannot_read_or_write_across_a_refound() {
+    let c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    let leader = c.wait_leader().await;
+    let meta = &c.node(leader).meta;
+    let setting = nest_types::Setting::SmallFileMib.name();
+    let settings = || nest_meta::query::settings(&meta.open_reader().unwrap()).unwrap();
+    let before = settings();
+    let stale = Some("older-group".to_string());
+    assert_ne!(meta.incarnation(), stale);
+    for incarnation in [stale, meta.incarnation()] {
+        let same = incarnation == meta.incarnation();
+        let rpc = legacy_client(incarnation).await;
+        rpc.set_peer(NodeId(leader), c.node(leader).rpc.local_addr());
+        let write = nest_raft::Request {
+            client: 9,
+            seq: 1,
+            cmd: nest_meta::Command::SetSetting {
+                name: setting.into(),
+                value: Some(7),
+            },
+        };
+        for (req, tag) in [(Ask::ReadIndex, 1), (Ask::Propose(write), 0)] {
+            let reply = rpc
+                .call(
+                    NodeId(leader),
+                    nest_rpc::service::META,
+                    nest_rpc::encode(&req).unwrap().into(),
+                    Duration::from_secs(3),
+                )
+                .await;
+            if same {
+                assert_eq!(reply.unwrap()[0], tag);
+            } else {
+                let e = reply.unwrap_err();
+                assert_eq!(e, nest_rpc::RpcError::NoService(nest_rpc::service::META));
+                assert!(e.not_delivered());
+            }
+        }
+        if same {
+            assert!(settings().contains(&(setting.into(), 7)));
+        } else {
+            assert_eq!(settings(), before);
+        }
+        rpc.shutdown();
+    }
+}
+
+/// While the seed host is the only voter of the new group it is a majority
+/// by itself. It answers no client then, though its Raft would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_group_of_one_answers_no_client() {
+    const NO_QUORUM: u8 = 3;
+
+    let all = [1, 2, 3];
+    let c = power_cut(3, &all).await;
+    let held = hold(&c, 2, "founded");
+    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("group of one", &hosts);
+    hosts[1].says("step: founded").await;
+    // The client must identify as a member of the group under test so
+    // that the proposal reaches the founding guard.
+    let db = nest_meta::open_read(&c.state_dir(2).join("meta.sqlite")).unwrap();
+    let incarnation = nest_raft::seed::refound_of(&db).unwrap();
+    drop(db);
+    assert!(incarnation.is_some());
+    let rpc = legacy_client(incarnation).await;
     rpc.set_peer(NodeId(2), c.node_config(2).node.listen);
     let write = nest_raft::Request {
         client: 9,

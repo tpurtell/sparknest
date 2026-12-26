@@ -138,6 +138,7 @@ enum HelloReq {
     Propose(Plan),
     Commit(String),
     SeedChunk { plan: String, offset: u64 },
+    Leads(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,6 +246,17 @@ impl Handler for Hello {
             let req: HelloReq = nest_rpc::decode(&body).map_err(|e| e.to_string())?;
             let resp = match req {
                 HelloReq::Info => HelloResp::Info(Box::new(me.info())),
+                HelloReq::Leads(expected) => {
+                    let meta = me.st.lock().meta.clone();
+                    if let Some(m) = meta
+                        && m.incarnation() == expected
+                        && m.leads_now().await
+                    {
+                        HelloResp::Ok
+                    } else {
+                        HelloResp::Refused("no live leader of that incarnation".into())
+                    }
+                }
                 HelloReq::Propose(plan) => {
                     let mut st = me.st.lock();
                     let stale = st.accepted.as_ref().is_some_and(|(_, at)| {
@@ -313,19 +325,56 @@ async fn read_chunk(f: Arc<std::fs::File>, offset: u64) -> std::io::Result<Vec<u
     .map_err(std::io::Error::other)?
 }
 
-async fn ask(rpc: &Rpc, peer: u64, req: &HelloReq, timeout: Duration) -> Option<HelloResp> {
-    let body = nest_rpc::encode(req).ok()?;
+/// Bind ordinary requests on both directions of each socket to the
+/// incarnation that Raft starts with. Recovering is transient: its greeting
+/// can still name the previous group, even when that is the one we expect.
+pub(crate) fn scope_connections(rpc: &Rpc, ours: Option<String>) {
+    let last_warning = Mutex::new(None::<Instant>);
+    rpc.scope_connections(
+        nest_rpc::encode(&HelloReq::Info)
+            .expect("unit variant")
+            .into(),
+        nest_raft::node::read_index_probe(),
+        move |bytes| {
+            let HelloResp::Info(i) = nest_rpc::decode(bytes)? else {
+                return Err(nest_rpc::RpcError::Protocol("expected HELLO Info".into()));
+            };
+            if !matches!(i.phase, Phase::Running { .. }) {
+                return Err(nest_rpc::RpcError::Protocol("peer still recovering".into()));
+            }
+            if i.incarnation != ours {
+                let mut last = last_warning.lock();
+                if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    tracing::warn!(here = ?ours, there = ?i.incarnation, "refusing RPC across cluster incarnations");
+                    *last = Some(Instant::now());
+                }
+                return Err(nest_rpc::RpcError::Protocol(format!(
+                    "different cluster incarnation ({:?}, here {:?})",
+                    i.incarnation, ours
+                )));
+            }
+            Ok(())
+        },
+    );
+}
+
+async fn ask(
+    rpc: &Rpc,
+    peer: u64,
+    req: &HelloReq,
+    timeout: Duration,
+) -> Result<HelloResp, nest_rpc::RpcError> {
+    let body = nest_rpc::encode(req)?;
     let b = rpc
         .call(NodeId(peer), service::HELLO, body.into(), timeout)
-        .await
-        .ok()?;
-    nest_rpc::decode(&b).ok()
+        .await?;
+    nest_rpc::decode(&b)
 }
 
 async fn infos(rpc: &Rpc, peers: &[u64]) -> BTreeMap<u64, Info> {
     let calls = peers.iter().map(|&p| async move {
         match ask(rpc, p, &HelloReq::Info, Duration::from_secs(1)).await {
-            Some(HelloResp::Info(i)) => Some((p, *i)),
+            Ok(HelloResp::Info(i)) => Some((p, *i)),
             _ => None,
         }
     });
@@ -407,9 +456,17 @@ fn leaders(infos: &BTreeMap<u64, Info>) -> impl Iterator<Item = (&u64, &Info)> {
 /// none, so the majority is there without it.
 async fn live<'a>(rpc: &Rpc, infos: &'a BTreeMap<u64, Info>) -> Option<&'a Info> {
     let asked = leaders(infos).map(|(id, i)| async move {
-        nest_raft::node::leads(rpc, NodeId(*id), Duration::from_secs(2))
-            .await
-            .then_some(i)
+        let timeout = Duration::from_secs(2);
+        let leads = match ask(rpc, *id, &HelloReq::Leads(i.incarnation.clone()), timeout).await {
+            Ok(HelloResp::Ok) => true,
+            // Older HELLO handlers reject the unknown variant at decode.
+            // Never retry a decoded refusal or a transport failure as META.
+            Err(nest_rpc::RpcError::Remote(_)) => {
+                nest_raft::node::leads(rpc, NodeId(*id), timeout).await
+            }
+            _ => false,
+        };
+        leads.then_some(i)
     });
     futures::future::join_all(asked)
         .await
@@ -763,7 +820,7 @@ async fn propose(rpc: &Rpc, hello: &Hello, plan: &Plan, need: usize) -> Option<P
                 Duration::from_secs(2)
             )
             .await,
-            Some(HelloResp::Ok)
+            Ok(HelloResp::Ok)
         )
     }))
     .await;
@@ -840,7 +897,7 @@ pub async fn execute(cfg: &Config, rpc: &Rpc, hello: &Hello, plan: &Plan) -> any
 async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
     // Wait for the seed host to build it.
     let info = loop {
-        if let Some(HelloResp::Info(i)) =
+        if let Ok(HelloResp::Info(i)) =
             ask(rpc, plan.seed, &HelloReq::Info, Duration::from_secs(2)).await
         {
             match i.seed {
@@ -867,8 +924,8 @@ async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
         )
         .await
         {
-            Some(HelloResp::Chunk(b)) if !b.is_empty() => buf.extend_from_slice(&b),
-            Some(HelloResp::Refused(e)) => {
+            Ok(HelloResp::Chunk(b)) if !b.is_empty() => buf.extend_from_slice(&b),
+            Ok(HelloResp::Refused(e)) => {
                 anyhow::bail!("the seed host does not hand out the seed any more: {e}")
             }
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
@@ -980,6 +1037,59 @@ mod tests {
         assert_eq!(seed(&hosts), (3, vec![1]));
         let hosts = [new("b", 2, (1, 20)), old("c", (1, 2)), old("c", (1, 9))];
         assert_eq!(seed(&hosts), (1, vec![2, 3]));
+    }
+
+    #[tokio::test]
+    async fn leader_discovery_uses_the_reply_instead_of_the_version() {
+        async fn bind(id: u64) -> Rpc {
+            Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "discovery".into(),
+                secret: b"test".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(2),
+            })
+            .await
+            .unwrap()
+        }
+        let (client, leader) = (bind(1).await, bind(2).await);
+        client.set_peer(NodeId(2), leader.local_addr());
+        let mut i = info(None, None, (1, 5));
+        i.phase = Phase::Running { leader: Some(2) };
+        i.version = "0.10.0".into();
+        let mut peers = BTreeMap::from([(2, i)]);
+        leader.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| async { Err("unknown variant".into()) }.boxed()),
+        );
+        leader.register(
+            service::META,
+            Arc::new(|_: NodeId, body: Bytes| {
+                async move {
+                    assert_eq!(body, nest_raft::node::read_index_probe());
+                    // Legacy postcard MetaResp::ReadIndex(5).
+                    Ok(nest_rpc::encode(&(1u8, 5u64)).unwrap().into())
+                }
+                .boxed()
+            }),
+        );
+        assert!(live(&client, &peers).await.is_some());
+        // A real refusal wins even when the advertised version looks old.
+        peers.get_mut(&2).unwrap().version = "0.10.3".into();
+        leader.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| {
+                async {
+                    Ok(nest_rpc::encode(&HelloResp::Refused("not leader".into()))
+                        .unwrap()
+                        .into())
+                }
+                .boxed()
+            }),
+        );
+        assert!(live(&client, &peers).await.is_none());
+        client.shutdown();
+        leader.shutdown();
     }
 
     #[test]
