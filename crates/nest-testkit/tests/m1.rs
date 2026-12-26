@@ -317,8 +317,20 @@ async fn wiped_node_rejoins_from_snapshot_and_reports_lost_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn gap_before_applied_refuses_start_and_metadata_only_rejoin_preserves_objects() {
     let mut c = TestCluster::start(3).await;
+    for id in 1..=3 {
+        c.power_loss(id, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.converge().await;
+    let incarnation = c.node(1).meta.incarnation().unwrap();
     let a = create_file(&c, 1, "kept.bin", b"kept bytes").await;
     replicate(&c, &a, 1, 3).await;
+    c.converge().await;
+    let leader = c.wait_leader().await;
+    for name in ["before", "gap", "after"] {
+        c.node(leader).meta.propose(mkdir(name)).await.unwrap();
+    }
     c.converge().await;
     let path = c
         .node(3)
@@ -328,24 +340,44 @@ async fn gap_before_applied_refuses_start_and_metadata_only_rejoin_preserves_obj
     let dir = c.state_dir(3);
     c.stop(3).await;
     let db = rusqlite::Connection::open(dir.join("raft.sqlite")).unwrap();
-    assert_eq!(db.execute("DELETE FROM log WHERE idx=1", []).unwrap(), 1);
+    let tail: i64 = db
+        .query_row("SELECT max(idx) FROM log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM log WHERE idx=?1", [tail - 1])
+            .unwrap(),
+        1
+    );
     drop(db);
     let err = c.try_restart(3).await.unwrap_err();
     let message = format!("{err:#}");
     assert!(
-        message.contains("node 3: Raft log gap: expected 1, got 2") && message.contains("rejoin"),
+        message.contains(&format!(
+            "node 3: Raft log gap: expected {}, got {tail}",
+            tail - 1
+        )) && message.contains("rejoin"),
         "{message}"
     );
     c.wait_leader().await;
-    let aside = nest_raft::seed::discard(&dir, "gap").unwrap();
+    std::fs::write(dir.join(nest_data::HOLD_FILE), "hold during log recovery").unwrap();
+    let aside = dir.join("gap");
+    std::fs::create_dir(&aside).unwrap();
+    for name in ["raft.sqlite", "raft.sqlite-wal", "raft.sqlite-shm"] {
+        if dir.join(name).exists() {
+            std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+        }
+    }
     assert!(aside.join("raft.sqlite").exists());
     c.restart(3).await;
     c.converge().await;
+    assert_eq!(c.node(3).meta.incarnation(), Some(incarnation));
+    assert!(c.node(3).data.held());
     assert_eq!(c.lookup(3, FileId::ROOT, "kept.bin").unwrap(), a.id);
     assert_eq!(std::fs::read(path).unwrap(), b"kept bytes");
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn wiped_host_has_everything() {
+async fn wiped_host_catches_up_after_purge_beyond_one_replication_window() {
     let mut tuning = nest_testkit::fast_tuning();
     tuning.snapshot_every = 50;
     let mut c = TestCluster::start_with(3, tuning).await;
@@ -353,22 +385,23 @@ async fn wiped_host_has_everything() {
     c.stop(3).await;
     c.wipe(3);
     let leader = c.wait_leader().await;
-    for i in 0..120 {
+    for i in 0..1000 {
         c.node(leader)
             .meta
             .propose(mkdir(&format!("d{i}")))
             .await
             .unwrap();
     }
-    c.node(leader)
-        .meta
-        .raft()
-        .trigger()
-        .snapshot()
+    let last = c.node(leader).meta.applied_index();
+    let raft = c.node(leader).meta.raft();
+    raft.trigger().snapshot().await.unwrap();
+    raft.wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.snapshot.is_some_and(|s| s.index >= last),
+            "snapshot covers stopped node's backlog",
+        )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let last = c.node(leader).meta.applied_index();
     c.node(leader)
         .meta
         .raft()
@@ -376,9 +409,16 @@ async fn wiped_host_has_everything() {
         .purge_log(last)
         .await
         .unwrap();
+    raft.wait(Some(Duration::from_secs(10)))
+        .metrics(
+            |m| m.purged.is_some_and(|s| s.index >= last),
+            "purge covers multiple 300-entry reads",
+        )
+        .await
+        .unwrap();
     c.restart(3).await;
     // Entries go on while it catches up.
-    for i in 120..140 {
+    for i in 1000..1020 {
         let l = c.wait_leader().await;
         c.node(l)
             .meta
@@ -391,7 +431,7 @@ async fn wiped_host_has_everything() {
         .await
         .unwrap()
         .unwrap();
-    for i in 0..140 {
+    for i in 0..1020 {
         assert!(
             c.lookup(3, FileId::ROOT, &format!("d{i}")).is_some(),
             "missing d{i}"

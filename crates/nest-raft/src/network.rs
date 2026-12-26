@@ -8,8 +8,8 @@ use crate::state_machine::SnapshotFile;
 use crate::stats::{Kind, Outcome, RaftStats};
 use crate::{Raft, TypeConfig, Vote};
 use bytes::Bytes;
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, Stream, stream::BoxStream};
 use nest_rpc::{Handler, Rpc, RpcError, service};
 use nest_types::NodeId;
 use openraft::alias::{SnapshotMetaOf, SnapshotOf};
@@ -246,11 +246,13 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             target,
             incarnation: self.incarnation.clone(),
             stats: self.stats.clone(),
+            empty_start: None,
         }
     }
 }
 
 pub struct Network {
+    empty_start: Option<u64>,
     rpc: Rpc,
     target: u64,
     incarnation: Option<String>,
@@ -359,6 +361,28 @@ fn unexpected() -> RPCError<TypeConfig> {
 impl RaftNetworkV2<TypeConfig> for Network {
     type SnapshotData = SnapshotFile;
 
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<
+        's,
+        Result<
+            BoxStream<
+                's,
+                Result<openraft::raft::StreamAppendResult<TypeConfig>, RPCError<TypeConfig>>,
+            >,
+            RPCError<TypeConfig>,
+        >,
+    >
+    where
+        S: Stream<Item = AppendEntriesRequest<TypeConfig>> + OptionalSend + Unpin + 'static,
+    {
+        // A heartbeat or probe gets its own one-request stream in alpha.35.
+        self.empty_start = None;
+        openraft::network::stream_append_sequential(self, input, option)
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -368,6 +392,17 @@ impl RaftNetworkV2<TypeConfig> for Network {
         let start = rpc.prev_log_id.map_or(0, |id| id.index.saturating_add(1));
         crate::check_sequence(start, &rpc.entries)
             .map_err(|e| net_err(&std::io::Error::other(e)))?;
+        // A completely purged read becomes an empty request in alpha.35.
+        // If a stream repeats it while committed data is still missing,
+        // force a fresh probe. A normal commit update at the tip can repeat.
+        let behind =
+            rpc.entries.is_empty() && rpc.leader_commit.is_some_and(|id| id.index >= start);
+        if behind && self.empty_start == Some(start) {
+            return Err(net_err(&std::io::Error::other(format!(
+                "stalled Raft replication at {start}: repeated empty append behind commit"
+            ))));
+        }
+        self.empty_start = behind.then_some(start);
         let kind = if rpc.entries.is_empty() {
             Kind::Heartbeat
         } else {

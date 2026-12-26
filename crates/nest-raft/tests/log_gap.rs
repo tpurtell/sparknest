@@ -159,3 +159,103 @@ async fn replay_stops_before_a_gap() {
         assert_eq!(sm.applied_state().await.unwrap().0, Some(id(2)));
     }
 }
+
+#[tokio::test]
+async fn sender_rejects_discontinuous_entries_without_contacting_receiver() {
+    let mut factory = NetworkFactory {
+        rpc: rpc(2).await,
+        incarnation: None,
+        stats: Default::default(),
+    };
+    // No address and no receiver: the error must originate locally.
+    let mut client = factory
+        .new_client(
+            1,
+            &BasicNode {
+                addr: String::new(),
+            },
+        )
+        .await;
+    let request = AppendEntriesRequest {
+        vote: Vote::new_committed(1, 2),
+        prev_log_id: Some(id(2)),
+        entries: vec![entry(5)],
+        leader_commit: Some(id(5)),
+    };
+    let err = client
+        .append_entries(request, RPCOption::new(Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Raft log gap: expected 3, got 5"),
+        "{err}"
+    );
+    factory.rpc.shutdown();
+}
+
+#[tokio::test]
+async fn empty_purged_window_ends_only_the_stalled_stream() {
+    use futures::StreamExt;
+    use openraft::storage::RaftLogReader;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = LogStore::open(&dir.path().join("sender.sqlite"), NodeId(2)).unwrap();
+    store.purge(id(1000)).await.unwrap();
+    let window = store.limited_get_log_entries(0, 300).await.unwrap();
+    assert!(window.is_empty());
+    let receiver = rpc(1).await;
+    let mut factory = NetworkFactory {
+        rpc: rpc(2).await,
+        incarnation: None,
+        stats: Default::default(),
+    };
+    let mut client = factory
+        .new_client(
+            1,
+            &BasicNode {
+                addr: receiver.local_addr().to_string(),
+            },
+        )
+        .await;
+    let cfg = MetaNodeConfig::new(NodeId(1), dir.path().into(), "test");
+    let node = MetaNode::start(cfg, receiver.clone(), Arc::new(|_: &SmEvent| {}))
+        .await
+        .unwrap();
+    // Alpha.35 turns the empty window into a heartbeat with the old prev.
+    let empty = |commit| AppendEntriesRequest {
+        vote: Vote::new_committed(1, 2),
+        prev_log_id: None,
+        entries: window.clone(),
+        leader_commit: commit,
+    };
+    let opt = || RPCOption::new(Duration::from_secs(2));
+    {
+        let input = futures::stream::iter([empty(Some(id(1000))), empty(Some(id(1001)))]);
+        let mut output = client.stream_append(input, opt()).await.unwrap();
+        assert!(output.next().await.unwrap().unwrap().is_ok());
+        let err = output.next().await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("stalled Raft replication"),
+            "{err}"
+        );
+        assert!(output.next().await.is_none());
+    }
+    // Independent heartbeat streams can legitimately report the same
+    // matching point, as can multiple commit updates at the tip.
+    for batch in [
+        vec![empty(Some(id(1001)))],
+        vec![empty(Some(id(1001)))],
+        vec![empty(None), empty(None)],
+    ] {
+        let count = batch.len();
+        let mut output = client
+            .stream_append(futures::stream::iter(batch), opt())
+            .await
+            .unwrap();
+        for _ in 0..count {
+            assert!(output.next().await.unwrap().unwrap().is_ok());
+        }
+    }
+    node.shutdown().await;
+    factory.rpc.shutdown();
+    receiver.shutdown();
+}

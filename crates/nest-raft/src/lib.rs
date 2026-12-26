@@ -62,9 +62,10 @@ pub type Entry = openraft::alias::EntryOf<TypeConfig>;
 
 fn local_gap(node: nest_types::NodeId, msg: String) -> rusqlite::Error {
     let detail = format!(
-        "node {}: {msg}. Stop this node. With a verified healthy quorum, preserve objects, \
-         set aside raft.sqlite and meta.sqlite (including WAL and SHM) and snapshots/, \
-         then rejoin with fresh metadata. Do not bootstrap.",
+        "node {}: {msg}. Stop this node. Only with a verified live leader and healthy quorum, \
+         create HOLD in the state directory and set aside only raft.sqlite and its WAL and SHM. \
+         Keep meta.sqlite, snapshots and objects for rejoin. Do not bootstrap. \
+         After catch-up and verification, use nest cluster release to lift HOLD.",
         node.0
     );
     tracing::error!("{detail}");
