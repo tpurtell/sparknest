@@ -1,3 +1,4 @@
+mod heartbeat_log;
 use anyhow::{Context, Result};
 use clap::Parser;
 use sparknestd::config::Config;
@@ -70,6 +71,7 @@ async fn main() -> Result<()> {
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| "info,openraft=warn".into()),
             )
+            .with(heartbeat_log::Transitions)
             .with(tracing_subscriber::fmt::layer())
             .with(nest_place::logs::RingLayer)
             .init();

@@ -51,6 +51,7 @@ pub(crate) enum Outcome {
 #[derive(Default)]
 struct Rtt {
     s: RttStats,
+    failing: bool,
     window_start: Option<Instant>,
     cur_max: u64,
     prev_max: u64,
@@ -120,7 +121,22 @@ pub(crate) type PeerRtts = [RttStats; KINDS];
 impl RaftStats {
     pub(crate) fn record(&self, peer: u64, kind: Kind, outcome: Outcome, took: Duration) {
         let now = Instant::now();
-        self.peers.lock().entry(peer).or_default()[kind.slot()].record(now, outcome, took);
+        let mut peers = self.peers.lock();
+        let rtt = &mut peers.entry(peer).or_default()[kind.slot()];
+        rtt.record(now, outcome, took);
+        // Includes OpenRaft dropping the RPC at its own timeout. Keep counting
+        // every attempt, but only report changes in this peer's heartbeat.
+        let failing = outcome != Outcome::Ok;
+        if kind != Kind::Heartbeat || rtt.failing == failing {
+            return;
+        }
+        rtt.failing = failing;
+        drop(peers);
+        if failing {
+            tracing::warn!(peer, ?outcome, "Raft heartbeat failed");
+        } else {
+            tracing::info!(peer, "Raft heartbeat recovered");
+        }
     }
 
     pub(crate) fn peer(&self, peer: u64) -> Option<PeerRtts> {
@@ -176,6 +192,45 @@ impl Drop for Timing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_transitions_are_independent_per_peer() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().unwrap())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let s = RaftStats::default();
+        tracing::subscriber::with_default(subscriber, || {
+            let beat = |id, outcome| s.time(id, Kind::Heartbeat).finish(outcome);
+            beat(3, Outcome::Ok);
+            drop(s.time(3, Kind::Heartbeat));
+            for _ in 0..20 {
+                beat(3, Outcome::Unreachable);
+            }
+            beat(6, Outcome::Unreachable);
+            s.time(3, Kind::Append).finish(Outcome::Ok);
+            beat(3, Outcome::Error);
+            beat(3, Outcome::Ok);
+            beat(3, Outcome::Ok);
+            beat(6, Outcome::Ok);
+            beat(3, Outcome::Timeout);
+        });
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(lines[0].contains("failed peer=3 outcome=Timeout"));
+        assert!(lines[1].contains("failed peer=6 outcome=Unreachable"));
+        assert!(lines[2].contains("recovered peer=3"));
+        assert!(lines[3].contains("recovered peer=6"));
+        assert!(lines[4].contains("failed peer=3"));
+        let [hb, ..] = s.peer(3).unwrap();
+        assert_eq!(
+            (hb.ok, hb.unreachable, hb.timeouts, hb.errors),
+            (3, 20, 2, 1)
+        );
+    }
 
     #[test]
     fn ewma_max_and_counts() {
