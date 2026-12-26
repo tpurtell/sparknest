@@ -153,6 +153,25 @@ pub fn replicas(c: &Connection, file: FileId) -> rusqlite::Result<Vec<ReplicaRow
     rows.collect()
 }
 
+/// The committed byte count only when this is a live replica of the
+/// current stable generation. Working objects can still change size.
+pub fn stable_replica_size(
+    c: &Connection,
+    file: FileId,
+    generation: Generation,
+    store: StoreId,
+) -> rusqlite::Result<Option<u64>> {
+    c.prepare_cached(
+        "SELECT f.size FROM files f JOIN replicas r ON r.file=f.id AND r.gen=f.gen
+         WHERE f.id=?1 AND f.gen=?2 AND r.store=?3 AND r.state=1 AND f.gen_state=0",
+    )?
+    .query_row(
+        params![file.0 as i64, generation.0 as i64, store.0 as i64],
+        |r| Ok(r.get::<_, i64>(0)? as u64),
+    )
+    .optional()
+}
+
 pub fn has_live_replica(
     c: &Connection,
     file: FileId,
