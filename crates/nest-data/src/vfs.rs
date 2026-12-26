@@ -1054,6 +1054,11 @@ impl Vfs {
                     me.adopt_ownership(file, generation, epoch).await;
                 });
             }
+            Effect::SessionOpened { node, .. } if *node != self.me() => {
+                if let Some(fabric) = self.fabric() {
+                    fabric.peer_session_opened(*node);
+                }
+            }
             Effect::SessionExpired { node, .. } => {
                 // That incarnation's handles are gone: drop its writers.
                 let owned: Vec<(FileId, Arc<Owned>)> = self

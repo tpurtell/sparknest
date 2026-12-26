@@ -4116,3 +4116,23 @@ fails can still serve the same range from another host. Try the remote
 holders once in read order and require the planned generation and exact
 length. This can cost an extra network hop. A lost source still ends the
 load. There is no new message or source replacement protocol.
+
+## ADR-110 — Check an RDMA link when its peer opens a session (2026-12-26)
+
+An idle reader can hold a link to an old daemon until its next SEND runs
+out of retries. Applying SessionOpened marks just that peer's current link
+for checking. The next user asks over the control connection whether the
+first paired rail still has the same queue pair numbers and initial
+sequence numbers at both ends. The dial gate shares the check. Until it
+succeeds, a new read cannot reserve a slot on that link.
+
+A session can also open late or after a partition. Keeping a matching link
+lets posted reads finish. A mismatch or missing answer takes the normal
+ConnectV path, including with older peers that reject the new Check request.
+The RDMA messages and the lifetime of buffers already posted are unchanged.
+Reads before the session event still rely on ordinary failure detection.
+
+**Rolling upgrades.** A 0.10.3 peer rejects Check. If it opens a new
+session while its link is still healthy, ConnectV replaces that link and
+can flush push transfers already posted to it. Avoid push loads while
+the cluster is running mixed versions.

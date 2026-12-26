@@ -724,7 +724,8 @@ pub type ReadDone = Box<dyn FnOnce(Result<&[u8], NestError>) + Send>;
 /// them back.
 pub struct Reservation {
     fabric: Arc<Fabric>,
-    lane: Arc<Lane>,
+    link: Arc<Link>,
+    index: usize,
     slot: Slot,
     budget: tokio::sync::OwnedSemaphorePermit,
     window: tokio::sync::OwnedSemaphorePermit,
@@ -749,6 +750,20 @@ pub(crate) struct Link {
     pub(crate) next: AtomicU32,
     /// The protocol both ends speak.
     protocol: u32,
+    /// The first paired rail's two queue numbers and initial sequence
+    /// numbers, dialler first. Known at both ends from ConnectV.
+    pair: Pair,
+    /// Nonzero after a peer opens a session, until checked over TCP.
+    unchecked: AtomicU64,
+}
+
+type Pair = [(u32, u32); 2];
+
+impl Link {
+    fn usable(&self) -> bool {
+        self.unchecked.load(Ordering::Acquire) == 0
+            && self.lanes.iter().all(|l| !l.dead.load(Ordering::SeqCst))
+    }
 }
 
 /// A write of ours awaiting its `WriteDone`. Owns the outgoing slot, which
@@ -784,12 +799,15 @@ struct LaneOffer {
 enum FabricReq {
     /// Here are my rails with a fresh QP on each; pair by subnet. (Protocol
     /// 1: refused now.)
-    Connect { lanes: Vec<LaneOffer> },
+    Connect {
+        lanes: Vec<LaneOffer>,
+    },
     /// The same, speaking read protocol `protocol`.
     ConnectV {
         lanes: Vec<LaneOffer>,
         protocol: u32,
     },
+    Check(Pair),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -799,6 +817,7 @@ enum FabricResp {
         pairs: Vec<(u32, QpInfo)>,
     },
     Refused(String),
+    Matches(bool),
 }
 
 pub struct Fabric {
@@ -1187,10 +1206,7 @@ impl Fabric {
 
     /// Whether a working link to `peer` exists or can be tried.
     pub fn has_link(&self, peer: NodeId) -> bool {
-        self.links
-            .lock()
-            .get(&peer)
-            .is_some_and(|l| l.lanes.iter().all(|x| !x.dead.load(Ordering::SeqCst)))
+        self.links.lock().get(&peer).is_some_and(|l| l.usable())
     }
 
     // ------------------------------------------------------------ lanes
@@ -1256,7 +1272,7 @@ impl Fabric {
         // writes into QPs in the error state until its retries run out. The
         // lower id's dial wins: while we are dialling a higher peer, its
         // dial is refused, and it uses the link our dial gives it.
-        if self.me < peer && self.dialling(peer) {
+        if !matches!(req, FabricReq::Check(_)) && self.me < peer && self.dialling(peer) {
             return FabricResp::Refused(SIMULTANEOUS.into());
         }
         let mine = self.cfg.protocol;
@@ -1265,6 +1281,12 @@ impl Fabric {
         // offers `MIN_PROTOCOL` next (hosts on 2 refuse every other
         // protocol in exactly that way).
         let (lanes, protocol) = match req {
+            FabricReq::Check(pair) => {
+                // Both ends may be checking at once. Only the QPs matter.
+                return FabricResp::Matches(self.links.lock().get(&peer).is_some_and(|l| {
+                    l.pair == pair && l.lanes.iter().all(|x| !x.dead.load(Ordering::SeqCst))
+                }));
+            }
             FabricReq::ConnectV { lanes, protocol }
                 if (MIN_PROTOCOL..=mine).contains(&protocol) =>
             {
@@ -1316,7 +1338,11 @@ impl Fabric {
         if made.is_empty() {
             return FabricResp::Refused("no rail shares a subnet".into());
         }
+        let (i, local) = &pairs[0];
+        let remote = &lanes[*i as usize].qp;
         let link = Arc::new(Link {
+            pair: [(remote.qpn, remote.psn), (local.qpn, local.psn)],
+            unchecked: AtomicU64::new(0),
             lanes: made.into_iter().map(|(_, l)| l).collect(),
             next: AtomicU32::new(0),
             protocol,
@@ -1391,6 +1417,42 @@ impl Fabric {
         self.reap_lanes()
     }
 
+    /// The session may have opened on a restarted daemon, or just after
+    /// pairing with the current one. Stop handing out this link until the
+    /// next user checks it. No verbs or RPC work on metadata apply.
+    pub fn peer_session_opened(&self, peer: NodeId) {
+        if let Some(link) = self.links.lock().get(&peer) {
+            link.unchecked.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Under the dial gate. A late session notification must not flush a
+    /// healthy QP out from under active reads, writes or push transfers.
+    async fn check_link(&self, peer: NodeId) {
+        let Some(link) = self.links.lock().get(&peer).cloned() else {
+            return;
+        };
+        let n = link.unchecked.load(Ordering::Acquire);
+        if n == 0 || link.lanes.iter().any(|l| l.dead.load(Ordering::SeqCst)) {
+            return;
+        }
+        let r = nest_rpc::typed::call(
+            &self.rpc,
+            peer,
+            nest_rpc::service::FABRIC,
+            &FabricReq::Check(link.pair),
+            Duration::from_secs(5),
+        )
+        .await;
+        // A previous version rejects Check; pair again with ConnectV.
+        // Neither a newer session nor a replacement link is cleared here.
+        if matches!(r, Ok(FabricResp::Matches(true))) {
+            let _ = link
+                .unchecked
+                .compare_exchange(n, 0, Ordering::Release, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) async fn link(&self, peer: NodeId) -> Result<Arc<Link>, NestError> {
         if let Some(l) = self.live_link(peer) {
             return Ok(l);
@@ -1406,6 +1468,10 @@ impl Fabric {
             return Err(NestError::Unavailable(format!(
                 "RDMA link to {peer} failed recently; retrying later"
             )));
+        }
+        self.check_link(peer).await;
+        if let Some(l) = self.live_link(peer) {
+            return Ok(l);
         }
         self.attempts.fetch_add(1, Ordering::Relaxed);
         let r = match self.connect(peer).await {
@@ -1455,11 +1521,7 @@ impl Fabric {
     }
 
     fn live_link(&self, peer: NodeId) -> Option<Arc<Link>> {
-        self.links
-            .lock()
-            .get(&peer)
-            .filter(|l| l.lanes.iter().all(|x| !x.dead.load(Ordering::SeqCst)))
-            .cloned()
+        self.links.lock().get(&peer).filter(|l| l.usable()).cloned()
     }
 
     async fn connect(&self, peer: NodeId) -> Result<Arc<Link>, NestError> {
@@ -1514,6 +1576,10 @@ impl Fabric {
                         .filter(|p| (MIN_PROTOCOL..protocol).contains(p))
                         .unwrap_or(MIN_PROTOCOL);
                 }
+                Ok(FabricResp::Matches(_)) => {
+                    self.retire_lanes(&lanes);
+                    return Err(NestError::Io("unexpected RDMA check reply".into()));
+                }
                 Ok(FabricResp::Refused(why)) => {
                     for l in &lanes {
                         self.lanes.lock().remove(&l.id);
@@ -1528,6 +1594,12 @@ impl Fabric {
                 }
             }
         };
+        let Some((i, remote)) = pairs.first() else {
+            self.retire_lanes(&lanes);
+            return Err(NestError::Io("no paired RDMA rail".into()));
+        };
+        let local = &offers[*i as usize].qp;
+        let pair = [(local.qpn, local.psn), (remote.qpn, remote.psn)];
         let mut used = Vec::new();
         for (i, remote) in pairs {
             let lane = lanes[i as usize].clone();
@@ -1554,6 +1626,8 @@ impl Fabric {
         }
         tracing::info!(%peer, lanes = used.len(), protocol, "RDMA link established");
         let link = Arc::new(Link {
+            pair,
+            unchecked: AtomicU64::new(0),
             lanes: used,
             next: AtomicU32::new(0),
             protocol,
@@ -1601,7 +1675,7 @@ impl Fabric {
         self.stats
             .read_window_wait_ns
             .fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
-        if lane.dead.load(Ordering::SeqCst) {
+        if !link.usable() {
             return Err(NestError::Unavailable("RDMA link failed".into()));
         }
         let (tx, rx) = oneshot::channel();
@@ -1703,7 +1777,7 @@ impl Fabric {
             .acquire()
             .await
             .map_err(|_| WriteError::Unsent(NestError::Unavailable("lane closed".into())))?;
-        if lane.dead.load(Ordering::SeqCst) {
+        if !link.usable() {
             return Err(WriteError::Unsent(NestError::Unavailable(
                 "RDMA link failed".into(),
             )));
@@ -1783,15 +1857,9 @@ impl Fabric {
         if len > RESERVE_MAX {
             return None;
         }
-        let link = self
-            .links
-            .lock()
-            .get(&peer)
-            .cloned()
-            .filter(|l| l.lanes.iter().all(|x| !x.dead.load(Ordering::SeqCst)))?;
-        let lane = link.lanes
-            [link.next.fetch_add(1, Ordering::Relaxed) as usize % link.lanes.len()]
-        .clone();
+        let link = self.live_link(peer)?;
+        let index = link.next.fetch_add(1, Ordering::Relaxed) as usize % link.lanes.len();
+        let lane = &link.lanes[index];
         let budget = self
             .inflight
             .clone()
@@ -1801,7 +1869,8 @@ impl Fabric {
         let window = lane.window.clone().try_acquire_owned().ok()?;
         Some(Reservation {
             fabric: self.clone(),
-            lane,
+            link,
+            index,
             slot,
             budget,
             window,
@@ -2433,14 +2502,22 @@ impl Reservation {
     /// runs on the completion thread when the answer arrives (or the lane
     /// fails, or `READ_TIMEOUT` passes): no thread waits for it.
     pub fn send(self, file: FileId, generation: Generation, offset: u64, done: ReadDone) {
+        // A session change between reserve and send invalidates the
+        // reservation. No SEND yet: the caller can retry, the slot is free.
+        if !self.link.usable() {
+            drop(self);
+            return done(Err(NestError::Unavailable("RDMA link changed".into())));
+        }
         let Reservation {
             fabric,
-            lane,
+            link,
+            index,
             slot,
             budget,
             window,
             len,
         } = self;
+        let lane = &link.lanes[index];
         let t0 = std::time::Instant::now();
         let key = (lane.dev.id, slot.id());
         let mut msg = [0u8; MSG_SIZE];
@@ -2499,7 +2576,7 @@ impl Reservation {
         }
         if let Err(e) = posted {
             let w = fabric.pending.lock().remove(&key);
-            fabric.fail_lane(&lane);
+            fabric.fail_lane(lane);
             if let Some(w) = w {
                 // Never sent: nothing will write the slot.
                 w.fail(NestError::Unavailable(e.to_string()));

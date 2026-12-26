@@ -12,6 +12,10 @@ upgraded one at a time from 0.10.3, and can go back, until
 
 ### Reads
 
+- Once the reader sees a new session at the source, it checks the cached
+  RDMA link before using it again (#1376, ADR-110). A private testkit run
+  with simulated queue pairs reproduced the stale send and verified the
+  reconnect. Hardware retry time was not measured.
 - Large reads other hosts ask for are done by up to 8 kernel worker threads
   per RDMA device, no longer by the one thread that also sends the answers
   (#1367, ADR-108): 4.8 -> 9.3 GB/s for two readers on one machine

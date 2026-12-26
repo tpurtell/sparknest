@@ -672,3 +672,58 @@ async fn replicated_scattered_reads_reconnect_a_cold_link() {
     assert!(v.prepare_remote(fh, 0, 5).is_some());
     v.release(fh, None).await;
 }
+
+/// The reader has done no I/O since the source stopped. Its first read
+/// after the new session reaches it must work without a failed SEND.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn first_read_after_source_restart() {
+    let Some(mut c) = fabric_cluster(3).await else {
+        return;
+    };
+    let source = NodeId(3);
+    let writer = &c.node(source.0).vfs;
+    let (a, fh, _) = writer
+        .create(FileId::ROOT, b"restart", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    writer.write(fh, 0, b"hello".to_vec()).await.unwrap();
+    writer.release(fh, None).await;
+    c.eventually("stable", Duration::from_secs(5), |c| {
+        c.attr(2, a.id)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    let reader = c.node(2).fabric().unwrap();
+    let generation = c.attr(2, a.id).unwrap().generation;
+    let first = reader.read(source, a.id, generation, 0, 5).await.unwrap();
+    assert_eq!(first.as_slice(), b"hello");
+    let attempts = reader.link_attempts();
+    let unsent = reader.reserve(source, 5).unwrap();
+    let old = c.node(source.0).data.session();
+    c.stop(source.0).await;
+    c.restart(source.0).await;
+    c.eventually("source serving again", Duration::from_secs(10), |c| {
+        let data = &c.node(source.0).data;
+        data.lease_valid() && data.session().is_some() && data.session() != old
+    })
+    .await;
+    c.converge().await;
+    assert!(reader.reserve(source, 5).is_none());
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    unsent.send(
+        a.id,
+        generation,
+        0,
+        Box::new(move |r| tx.send(r.is_err()).unwrap()),
+    );
+    assert!(
+        rx.try_recv().unwrap(),
+        "stale reservation must fail before posting"
+    );
+    let next = reader.read(source, a.id, generation, 1, 4).await.unwrap();
+    assert_eq!(next.as_slice(), b"ello");
+    assert_eq!(first.as_slice(), b"hello");
+    assert_eq!(reader.link_attempts(), attempts + 1);
+    assert_eq!(reader.stats.errors.load(Ordering::Relaxed), 0);
+}

@@ -1184,3 +1184,81 @@ async fn simultaneous_dials_leave_one_working_link() {
         drop(src);
     }
 }
+
+/// Session reopen does not always mean a restart. Check the link while a
+/// callback read is posted and its landing slot still belongs to the NIC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_open_during_read_preserves_the_live_pair() {
+    let cfg = FabricConfig {
+        chunk: 1 << 20,
+        server_slots: 2,
+        client_slots: 2,
+        small_tiers: vec![],
+        ..FabricConfig::default()
+    };
+    let Some(n) = linked(cfg, &[1, 2]).await else {
+        return;
+    };
+    let (source, reader) = (&n[0].1, &n[1].1);
+    let src: Arc<dyn ReadSource> = Arc::new(Pattern);
+    source.set_source(Arc::downgrade(&src));
+    let read = || reader.read(NodeId(1), FileId(7), Generation(3), 0, 4096);
+    read().await.unwrap();
+    let attempts = reader.link_attempts();
+    #[derive(Default)]
+    struct Held {
+        started: tokio::sync::Notify,
+        resume: Arc<tokio::sync::Notify>,
+    }
+
+    impl ReadSource for Held {
+        fn open_now(&self, _: FileId, _: Generation) -> Option<Result<ServeFile, NestError>> {
+            None
+        }
+
+        fn open(
+            &self,
+            file: FileId,
+            generation: Generation,
+        ) -> BoxFuture<'static, Result<ServeFile, NestError>> {
+            self.started.notify_one();
+            let resume = self.resume.clone();
+            async move {
+                resume.notified().await;
+                open_pattern(file, generation)
+            }
+            .boxed()
+        }
+    }
+    let held = Arc::new(Held::default());
+    let slow: Arc<dyn ReadSource> = held.clone();
+    source.set_source(Arc::downgrade(&slow));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    reader.reserve(NodeId(1), 4096).unwrap().send(
+        FileId(7),
+        Generation(3),
+        7,
+        Box::new(move |r| tx.send(r.map(|b| b.to_vec())).unwrap()),
+    );
+    tokio::time::timeout(Duration::from_secs(2), held.started.notified())
+        .await
+        .unwrap();
+    source.set_source(Arc::downgrade(&src));
+    reader.peer_session_opened(NodeId(1));
+    assert!(reader.reserve(NodeId(1), 4096).is_none());
+    let second = read().await.unwrap();
+    held.resume.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        first
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == byte(7 + i as u64))
+    );
+    assert_eq!(second.as_slice()[0], byte(0));
+    assert_eq!(reader.link_attempts(), attempts);
+}
