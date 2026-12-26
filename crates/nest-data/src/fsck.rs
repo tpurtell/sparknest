@@ -23,7 +23,7 @@ use crate::vfs::Vfs;
 use nest_meta::{Command, Reply, query};
 use nest_store::ObjectKey;
 use nest_types::{
-    FileId, FileKind, GenState, Generation, NestError, NestResult, ReplicaState, Timestamp,
+    FileId, FileKind, GenState, Generation, NestError, NestResult, ReplicaState, StoreId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -140,6 +140,8 @@ pub enum Issue {
     },
     /// The metadata lists a copy here that is not on disk.
     Missing {
+        #[serde(default)]
+        store: Option<u64>,
         file: u64,
         generation: u64,
         path: String,
@@ -147,6 +149,8 @@ pub enum Issue {
     },
     /// A stable copy whose size differs from the metadata.
     Damaged {
+        #[serde(default)]
+        store: Option<u64>,
         file: u64,
         generation: u64,
         path: String,
@@ -427,18 +431,6 @@ impl Vfs {
         let mut verified = opts
             .deep
             .then(|| Verified::load(d.state_dir(), store.root()));
-        let others = |f: FileId, g: Generation| -> usize {
-            self.q(|c| query::replicas(c, f))
-                .map(|rs| {
-                    rs.iter()
-                        .filter(|r| {
-                            r.generation == g && r.state == ReplicaState::Live && r.store != live
-                        })
-                        .count()
-                })
-                .unwrap_or(0)
-        };
-
         // A later reconcile deletes unlisted objects on *every* local disk.
         // Query the registry directly: disks() silently omits unavailable disks.
         let mut extras = Vec::new();
@@ -523,6 +515,7 @@ impl Vfs {
             let expected: HashSet<_> = self
                 .q(|c| query::store_inventory(c, id))?
                 .into_iter()
+                .map(|(f, g)| ObjectKey::new(f, g))
                 .collect();
             let st = disk.store.clone();
             let objects = tokio::task::spawn_blocking(move || st.scan())
@@ -532,107 +525,33 @@ impl Vfs {
                     NestError::Io(format!("scanning {}: {e}", disk.store.root().display()))
                 })?;
             report.objects += objects.len();
-            for o in objects {
-                if !expected.contains(&(o.key.file, o.key.generation))
-                    && working.get(&o.key) != Some(&id)
-                {
-                    self.check_orphan(
-                        id,
-                        &disk.store,
-                        (o.key, o.size),
-                        opts,
-                        &previous,
-                        &mut report,
-                    )
-                    .await;
+            let sizes: HashMap<_, _> = objects.into_iter().map(|o| (o.key, o.size)).collect();
+            for (&key, &size) in &sizes {
+                if !expected.contains(&key) && working.get(&key) != Some(&id) {
+                    self.check_orphan(id, &disk.store, (key, size), opts, &previous, &mut report)
+                        .await;
                 }
             }
+            // The deep hash cache is scoped to the primary store.
+            self.check_listed(
+                (id, &disk.store),
+                (&expected, &sizes),
+                opts,
+                None,
+                &sha_of_xet,
+                &mut report,
+            )
+            .await?;
         }
-        // Copies the metadata lists here.
-        for &key in &expected {
-            let Some(&found) = disk.get(&key) else {
-                let other = others(key.file, key.generation);
-                let path = self.fsck_path(key.file);
-                let issue = Issue::Missing {
-                    file: key.file.0,
-                    generation: key.generation.0,
-                    path: path.clone(),
-                    other_copies: other,
-                };
-                let action = if !opts.repair {
-                    Action::Reported
-                } else {
-                    self.retire(key, other, path, None, None, opts).await
-                };
-                report.findings.push(Finding { issue, action });
-                continue;
-            };
-            let Some(a) = self.q(|c| query::getattr(c, key.file))? else {
-                continue;
-            };
-            if a.kind != FileKind::Regular
-                || a.generation != key.generation
-                || a.gen_state != GenState::Stable
-            {
-                continue;
-            }
-            let path = self.fsck_path(key.file);
-            let issue = if found != a.size {
-                Some(Issue::Damaged {
-                    file: key.file.0,
-                    generation: key.generation.0,
-                    path: path.clone(),
-                    expected: a.size,
-                    found,
-                    other_copies: others(key.file, key.generation),
-                })
-            } else if let Some(v) = verified.as_mut()
-                && let Some(want) = hf_sha256(&path, &sha_of_xet)
-            {
-                if !opts.recheck && v.contains(key) {
-                    report.already_verified += 1;
-                    None
-                } else {
-                    report.hashed += 1;
-                    match self.sha256_matches(key, &want).await {
-                        Some(true) => {
-                            v.insert(key);
-                            None
-                        }
-                        Some(false) => {
-                            v.remove(key);
-                            Some(Issue::Corrupt {
-                                file: key.file.0,
-                                generation: key.generation.0,
-                                path: path.clone(),
-                                other_copies: others(key.file, key.generation),
-                            })
-                        }
-                        // Unreadable: checked again next run.
-                        None => None,
-                    }
-                }
-            } else {
-                None
-            };
-            let Some(issue) = issue else { continue };
-            let other = match &issue {
-                Issue::Damaged { other_copies, .. } | Issue::Corrupt { other_copies, .. } => {
-                    *other_copies
-                }
-                _ => 0,
-            };
-            let action = if !opts.repair {
-                Action::Reported
-            } else {
-                let hash = matches!(issue, Issue::Corrupt { .. })
-                    .then(|| hf_sha256(&path, &sha_of_xet))
-                    .flatten();
-                self.retire(key, other, path, Some(found), hash.as_deref(), opts)
-                    .await
-            };
-            report.findings.push(Finding { issue, action });
-        }
+        self.check_listed(
+            (live, &store),
+            (&expected, &disk),
+            opts,
+            verified.as_mut(),
+            &sha_of_xet,
+            &mut report,
+        )
+        .await?;
         if let Some(v) = verified.as_mut() {
             v.save(&disk);
         }
@@ -678,6 +597,113 @@ impl Vfs {
             }
         }
         Ok(report)
+    }
+
+    async fn check_listed(
+        &self,
+        (id, store): (StoreId, &std::sync::Arc<nest_store::ObjectStore>),
+        (expected, disk): (&HashSet<ObjectKey>, &HashMap<ObjectKey, u64>),
+        opts: &FsckOptions,
+        mut verified: Option<&mut Verified>,
+        sha_of_xet: &HashMap<String, String>,
+        report: &mut FsckReport,
+    ) -> NestResult<()> {
+        let others = |f: FileId, g: Generation| -> NestResult<usize> {
+            self.q(|c| query::replicas(c, f)).map(|rs| {
+                rs.iter()
+                    .filter(|r| r.generation == g && r.state == ReplicaState::Live && r.store != id)
+                    .count()
+            })
+        };
+
+        // Copies the metadata lists here.
+        for &key in expected {
+            let Some(&found) = disk.get(&key) else {
+                let other = others(key.file, key.generation)?;
+                let path = self.fsck_path(key.file);
+                let issue = Issue::Missing {
+                    store: Some(id.0),
+                    file: key.file.0,
+                    generation: key.generation.0,
+                    path,
+                    other_copies: other,
+                };
+                let action = if !opts.repair {
+                    Action::Reported
+                } else {
+                    self.retire((id, store), key, other, None, None, opts).await
+                };
+                report.findings.push(Finding { issue, action });
+                continue;
+            };
+            let Some(a) = self.q(|c| query::getattr(c, key.file))? else {
+                continue;
+            };
+            if a.kind != FileKind::Regular
+                || a.generation != key.generation
+                || a.gen_state != GenState::Stable
+            {
+                continue;
+            }
+            let path = self.fsck_path(key.file);
+            let issue = if found != a.size {
+                Some(Issue::Damaged {
+                    store: Some(id.0),
+                    file: key.file.0,
+                    generation: key.generation.0,
+                    path: path.clone(),
+                    expected: a.size,
+                    found,
+                    other_copies: others(key.file, key.generation)?,
+                })
+            } else if let Some(v) = verified.as_mut()
+                && let Some(want) = hf_sha256(&path, sha_of_xet)
+            {
+                if !opts.recheck && v.contains(key) {
+                    report.already_verified += 1;
+                    None
+                } else {
+                    report.hashed += 1;
+                    match self.sha256_matches(key, &want).await {
+                        Some(true) => {
+                            v.insert(key);
+                            None
+                        }
+                        Some(false) => {
+                            v.remove(key);
+                            Some(Issue::Corrupt {
+                                file: key.file.0,
+                                generation: key.generation.0,
+                                path: path.clone(),
+                                other_copies: others(key.file, key.generation)?,
+                            })
+                        }
+                        // Unreadable: checked again next run.
+                        None => None,
+                    }
+                }
+            } else {
+                None
+            };
+            let Some(issue) = issue else { continue };
+            let other = match &issue {
+                Issue::Damaged { other_copies, .. } | Issue::Corrupt { other_copies, .. } => {
+                    *other_copies
+                }
+                _ => 0,
+            };
+            let action = if !opts.repair {
+                Action::Reported
+            } else {
+                let hash = matches!(issue, Issue::Corrupt { .. })
+                    .then(|| hf_sha256(&path, sha_of_xet))
+                    .flatten();
+                self.retire((id, store), key, other, Some(found), hash.as_deref(), opts)
+                    .await
+            };
+            report.findings.push(Finding { issue, action });
+        }
+        Ok(())
     }
 
     fn fsck_path(&self, f: FileId) -> String {
@@ -781,23 +807,23 @@ impl Vfs {
 
     async fn retire(
         &self,
+        (live, store): (StoreId, &std::sync::Arc<nest_store::ObjectStore>),
         key: ObjectKey,
         other: usize,
-        path: String,
         damaged: Option<u64>,
         hash: Option<&str>,
         opts: &FsckOptions,
     ) -> Action {
         let d = self.data().clone();
-        let live = self.me().live_store();
+        let path = self.fsck_path(key.file);
         let failed = |error: &str| Action::Failed {
             error: error.into(),
         };
-        let Some(claim) = d.try_claim(live, d.store(), key) else {
+        let Some(claim) = d.try_claim(live, store, key) else {
             return failed("copy busy; retry fsck");
         };
         // The inventory and even the digest may predate a successful restore.
-        let unchanged = match (d.store().size(key), &damaged) {
+        let unchanged = match (store.size(key), &damaged) {
             (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
             (Ok(size), Some(found)) if size == *found => match hash {
                 Some(want) => self.sha256_matches(key, want).await == Some(false),
@@ -844,7 +870,7 @@ impl Vfs {
             } else {
                 None
             };
-            let _claim = match d.retire_claimed(live, claim, other == 0).await {
+            let retired = match d.retire_claimed(live, claim, other == 0).await {
                 None => return stopped,
                 Some(Err(e)) => {
                     tracing::warn!(?key, %path, ?to, error = %e, "fsck: retirement failed");
@@ -853,7 +879,7 @@ impl Vfs {
                 Some(Ok(claim)) => claim,
             };
             if damaged.is_some() {
-                let _ = d.store().delete(key);
+                let _ = retired.dest().delete(key);
             }
             // The caller may already have timed out or disconnected.
             if other == 0 {

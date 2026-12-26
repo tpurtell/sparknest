@@ -55,7 +55,9 @@ upgraded one at a time from 0.10.3, and can go back, until
 
 Recovery now checks extra disks too (#1412, ADR-115). An unavailable local
 disk keeps recovery pending. Unknown files saved to `/.lost+found` stay on
-the disk that held them.
+the disk that held them. Recovery also checks each listed copy on each
+extra disk for missing or truncated data (#1418). It names the affected
+store and saves any remaining bytes of a damaged last copy on that disk.
 
 - A daemon that is killed or stopped while it recovers from a power cut
   carries on at its next start. Before, it took the power cut for a plain

@@ -828,3 +828,104 @@ async fn recovery_checks_the_working_object_before_deleting_strays() {
     }
     assert_eq!(stores_of(&c, a.id), vec![d3]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn recovery_checks_listed_extra_copies_by_store() {
+    use nest_data::fsck::{Action, FsckOptions, Issue, Orphans};
+    use nest_store::ObjectKey;
+    let c = ready(3).await;
+    let p = &c.node(1).placer;
+    let disk = p
+        .add_disk("n2", &disk_dir(&c, 2, "one"), None)
+        .await
+        .unwrap();
+    let n = c.node(2);
+    let store = n.data.store_for(disk).unwrap();
+    set_new_files(&c, "n2").await;
+    let copied = write_file(&c, 2, "copied", 42, 4096).await;
+    let absent = write_file(&c, 2, "absent", 43, 4096).await;
+    let intact = write_file(&c, 2, "intact", 44, 4096).await;
+    for name in ["/copied", "/absent", "/intact"] {
+        let job = p
+            .replicate(
+                Selector::parse(name, "/hub").unwrap(),
+                vec!["n2 (D2)".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(wait_job(&c, job).await.error.is_none());
+    }
+    c.converge().await;
+    let key = |f| ObjectKey::new(f, c.attr(2, f).unwrap().generation);
+    for f in [copied, absent, intact] {
+        assert_eq!(stores_of(&c, f), [StoreId(2), disk]);
+    }
+    std::fs::write(store.path(key(copied)), b"short").unwrap();
+    std::fs::remove_file(store.path(key(absent))).unwrap();
+    let opts = FsckOptions {
+        repair: true,
+        orphans: Orphans::Quarantine,
+        deep: false,
+        recheck: false,
+        settle_owned: true,
+        min_age: Duration::ZERO,
+        host: "n2".into(),
+        stamp: "test".into(),
+    };
+    let report = n.vfs.fsck(&opts).await.unwrap();
+    c.converge().await;
+    assert_eq!(report.findings.len(), 2, "{report:?}");
+    for finding in &report.findings {
+        assert!(matches!(finding.action, Action::Retired), "{finding:?}");
+        match finding.issue {
+            Issue::Damaged {
+                store: Some(id),
+                file,
+                expected: 4096,
+                found: 5,
+                other_copies: 1,
+                ..
+            } => assert_eq!((id, file), (disk.0, copied.0)),
+            Issue::Missing {
+                store: Some(id),
+                file,
+                other_copies: 1,
+                ..
+            } => assert_eq!((id, file), (disk.0, absent.0)),
+            _ => panic!("unexpected finding {finding:?}"),
+        }
+    }
+    for f in [copied, absent] {
+        assert_eq!(stores_of(&c, f), [StoreId(2)]);
+        assert_eq!(n.data.store().size(key(f)).unwrap(), 4096);
+    }
+    assert_eq!(stores_of(&c, intact), [StoreId(2), disk]);
+    assert_eq!(store.size(key(intact)).unwrap(), 4096);
+    assert!(!store.path(key(copied)).exists());
+
+    // A nonempty fragment with no other listing must be preserved on D2.
+    set_new_files(&c, "n2 (D2)").await;
+    let only = write_file(&c, 2, "only", 45, 4096).await;
+    c.converge().await;
+    assert_eq!(stores_of(&c, only), [disk]);
+    std::fs::write(store.path(key(only)), b"fragment").unwrap();
+    let report = n.vfs.fsck(&opts).await.unwrap();
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+    let finding = &report.findings[0];
+    assert!(matches!(finding.issue, Issue::Damaged {
+        store: Some(id), file, expected: 4096, found: 8, other_copies: 0, ..
+    } if id == disk.0 && file == only.0));
+    assert!(
+        matches!(&finding.action, Action::Lost { to: Some(to) }
+        if to == "/.lost+found/test/n2/only"),
+        "{finding:?}"
+    );
+    c.converge().await;
+    let mut saved = FileId::ROOT;
+    for part in [".lost+found", "test", "n2", "only"] {
+        saved = c.lookup(1, saved, part).unwrap();
+    }
+    assert_eq!(stores_of(&c, saved), [disk]);
+    assert_eq!(read_all(&c.node(1).vfs, saved).await, b"fragment");
+}
