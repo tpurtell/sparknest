@@ -224,11 +224,13 @@ async fn a_lost_reader_does_not_free_slots_still_read_into() {
     slots_work(&h[2].1, 16).await;
 }
 
-/// This host stops serving while reads are running: everything is let go
-/// and nothing waits for them. (That their slots stay out of the pool is
-/// tested in the engine, `slots_of_running_reads_outlive_the_ring`.)
+/// This host stops serving while reads are running: the fabric goes without
+/// waiting for them, and a new one serves the same file. (What the reads
+/// use stays in memory until the process ends; that their slots are not
+/// reused is tested in the engine,
+/// `slots_of_running_reads_stay_out_of_the_pool`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stopping_with_reads_running_lets_go() {
+async fn stopping_does_not_wait_for_running_reads() {
     let dir = tempfile::tempdir().unwrap();
     let file = data(&dir, 64 * MIB);
     for round in 0..6 {

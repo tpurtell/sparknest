@@ -105,9 +105,10 @@ async fn main() {
         if warm {
             use std::os::unix::fs::FileExt;
             let mut b = vec![0u8; 8 << 20];
-            (0..bytes).step_by(b.len()).for_each(|at| {
-                f.read_exact_at(&mut b, at).unwrap();
-            });
+            for at in (0..bytes).step_by(b.len()) {
+                let n = b.len().min((bytes - at) as usize);
+                f.read_exact_at(&mut b[..n], at).unwrap();
+            }
         } else {
             drop_pages(f);
         }

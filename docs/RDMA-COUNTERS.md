@@ -80,8 +80,10 @@ one row, both addresses listed.
 answers every read other hosts make here (#1367). `busy_ns` is the time it
 spent on rounds that found work: its rise over that of `mono_ns` is the
 share of time it is busy, and near 1 it limits all readers together.
-`wait_ns / requests` is how long a request had been there when the thread
-took it, at most. Neither `nest io` nor `fabric_timing` counts that wait.
+`wait_ns / requests` estimates how long a request had been there when the
+thread took it: the time since the thread last emptied its queue, or since
+it woke up. It leaves out how long waking took, and is too high while more
+than 256 completions keep waiting. Neither `nest io` nor `fabric_timing` counts that wait.
 The stream does not carry them.
 
 `mono_ns` is `CLOCK_MONOTONIC`: comparable only on the same host and boot

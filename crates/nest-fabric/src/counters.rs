@@ -77,8 +77,9 @@ pub struct ServingValues {
     pub busy_ns: u64,
     /// Read requests taken from the completion queue.
     pub requests: u64,
-    /// How long they had been there, summed: at most this (counted from the
-    /// last time the thread had emptied the queue).
+    /// How long they had been there, summed, as far as the thread can tell:
+    /// since it last emptied the queue, or since it woke up. Leaves out the
+    /// time waking took.
     pub wait_ns: u64,
 }
 

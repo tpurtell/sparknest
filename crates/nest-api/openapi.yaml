@@ -4010,7 +4010,7 @@ components:
                     description: Read requests taken.
                   wait_ns:
                     type: integer
-                    description: How long those had been there, summed; an upper bound.
+                    description: How long those had been there, summed; an estimate (docs/RDMA-COUNTERS.md).
 
     WsPageMessage:
       description: Page-to-server WebSocket frames (`/v1/ws`).

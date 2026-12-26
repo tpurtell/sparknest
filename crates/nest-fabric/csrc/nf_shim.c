@@ -191,12 +191,15 @@ void nf_cq_destroy(struct nf_cq *q)
 	free(q);
 }
 
+/* As Cq::POLL_MAX in verbs.rs. */
+#define NF_POLL_MAX 256
+
 int nf_poll(struct nf_cq *q, nf_wc *out, int max)
 {
-	struct ibv_wc wc[32];
+	struct ibv_wc wc[NF_POLL_MAX];
 	int n, i;
-	if (max > 32)
-		max = 32;
+	if (max > NF_POLL_MAX)
+		max = NF_POLL_MAX;
 	n = ibv_poll_cq(q->cq, max, wc);
 	for (i = 0; i < n; i++) {
 		out[i].wr_id = wc[i].wr_id;

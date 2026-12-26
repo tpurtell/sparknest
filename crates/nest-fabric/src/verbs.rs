@@ -407,10 +407,16 @@ impl Cq {
         }))
     }
 
+    /// The most completions one `poll` takes (NF_POLL_MAX in the shim).
+    pub const POLL_MAX: usize = 256;
+
+    /// Takes completions into `out`; fewer than it holds (or `POLL_MAX`)
+    /// means the queue is now empty.
     pub fn poll(&self, out: &mut [sys::nf_wc]) -> io::Result<usize> {
         // SAFETY: out is valid for out.len() entries; poll is serialized by
         // the owning poller.
-        let n = unsafe { sys::nf_poll(self.raw, out.as_mut_ptr(), out.len().min(32) as i32) };
+        let max = out.len().min(Self::POLL_MAX) as i32;
+        let n = unsafe { sys::nf_poll(self.raw, out.as_mut_ptr(), max) };
         if n < 0 {
             Err(last_err("ibv_poll_cq"))
         } else {

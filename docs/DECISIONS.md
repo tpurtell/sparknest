@@ -4040,7 +4040,7 @@ Sparks loading a model got 3.0 GB/s together (#1367).
    to look after. It holds nobody up there, and handing it over made a lone
    cached 1 MiB read about 12% slower. To know, requests are started once
    per round, after finished reads are taken off the ring.
-3. At most 8 workers per device (`serve_workers`). Two readers got 4.7 GB/s
+3. At most 8 workers per device for these reads (`serve_workers`). Two readers got 4.7 GB/s
    with one, 7.9 with 4, 9.4 with 8, 10.1 with 12, 10.9 with 16 and 11.5
    with 32, on 8 cores: past 8, twice the threads bring a sixth more. The
    Sparks serve too, with 20 cores and an engine beside us.
@@ -4051,8 +4051,12 @@ Sparks loading a model got 3.0 GB/s together (#1367).
 the workers has no file looked up yet, and the kernel (7.0) counts work
 without a file as unbounded. That kind is limited by `RLIMIT_NPROC` only,
 so setting the bounded limit alone changed nothing: 29 threads for a limit
-of 1. `tests/worker_limit.rs` counts them. The limit belongs to the thread
-that submits, not to the ring or the host; its default for bounded work is
+of 1. Both are set to 8, and count apart: unbounded are the reads sent
+straight to the workers, bounded are smaller ones, which the kernel hands
+over by itself when they would block (always on a file system that cannot
+say so beforehand, like tmpfs). So a device can have 16 workers at most.
+`tests/worker_limit.rs` counts them. The limits belong to the thread
+that submits, not to the ring or the host; the default for bounded work is
 min(ring entries, 4 x CPUs). None of this depends on the architecture.
 Workers follow a cgroup's cpuset, not the affinity mask of the thread they
 work for (`taskset` does not hold them). Setting the limit needs Linux 5.15;
@@ -4068,6 +4072,10 @@ as long as they did (17 ms, 33 ms before). The 64 large staging slots did
 fill up, but starved nobody, so nothing is reserved per reader.
 
 **A slot belongs to its read until the kernel is done with it**, whatever
-happens to the reader's connection or to the fabric. When serving stops
-with reads running, their slots are not returned: the process keeps that
-memory until it ends.
+happens to the reader's connection or to the fabric. Reads still running
+when serving stops keep their device in memory, with its slots, its ring
+and their open files, until the process ends. The daemon stops serving only
+then.
+
+**Reads the kernel refuses** (short of memory) stay queued and are offered
+again every round. They used to wait for the next read to be started.

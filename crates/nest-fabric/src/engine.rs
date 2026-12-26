@@ -72,7 +72,8 @@ pub struct FabricConfig {
     /// io_uring worker threads instead of the completion thread, unless
     /// the thread has no other read to look after (ADR-107).
     pub serve_workers_from: usize,
-    /// At most this many such threads per device.
+    /// At most this many such threads per device; and as many again for
+    /// smaller reads that would block, which the kernel counts apart.
     pub serve_workers: u32,
     /// Outstanding requests per lane (per direction).
     pub window: u32,
@@ -547,6 +548,8 @@ struct ServeRing {
     ops: Vec<Option<ServeOp>>,
     free: Vec<usize>,
     waiting: std::collections::VecDeque<Waiting>,
+    /// The kernel has refused reads once (logged the first time).
+    refused: bool,
 }
 
 impl ServeRing {
@@ -556,8 +559,9 @@ impl ServeRing {
         // Both kinds of worker: a read sent straight to the workers has no
         // file looked up yet, so the kernel counts it as unbounded work,
         // even on a regular file, and that kind is unlimited unless set.
-        // The bounded kind does small reads that would block. The limit is
-        // kept with the ring and applies to the thread that submits.
+        // The bounded kind does the other reads, when they would block. So
+        // there can be n of each. The limits are kept with the ring and
+        // apply to the thread that submits.
         let n = cfg.serve_workers.max(1);
         ring.submitter().register_iowq_max_workers(&mut [n, n])?;
         ring.submitter().register_eventfd(wake.as_raw_fd())?;
@@ -566,15 +570,31 @@ impl ServeRing {
             ops: (0..SERVE_DEPTH).map(|_| None).collect(),
             free: (0..SERVE_DEPTH).rev().collect(),
             waiting: Default::default(),
+            refused: false,
         })
     }
 
-    /// Queue the (rest of the) read of op `idx`. Returns false if the
-    /// submission queue is full (it is sized for every op, so never).
-    fn push(&mut self, idx: usize) -> bool {
+    /// Hand the queued reads to the kernel. Those it does not take (it may
+    /// be short of memory) stay queued for the next round: the poller
+    /// calls this every round, and does not sleep while a read is out.
+    fn submit(&mut self) {
+        if self.ring.submission().is_empty() {
+            return;
+        }
+        if let Err(error) = self.ring.submit()
+            && !self.refused
+        {
+            self.refused = true;
+            tracing::warn!(%error, "the kernel refused reads for other hosts; trying again (logged once)");
+        }
+    }
+
+    /// Queue the (rest of the) read of op `idx`, for `submit`. The queue
+    /// has room for every op.
+    fn push(&mut self, idx: usize) {
         use std::os::fd::AsRawFd;
         let Some(op) = self.ops[idx].as_ref() else {
-            return false;
+            return;
         };
         let flags = if op.workers {
             io_uring::squeue::Flags::ASYNC
@@ -593,7 +613,8 @@ impl ServeRing {
         // SAFETY: the buffer is op's staging slot and the fd its open
         // object, both owned by `ops[idx]` until this read's completion is
         // reaped (and leaked with the ring if it never is, see Drop).
-        unsafe { self.ring.submission().push(&e) }.is_ok()
+        let queued = unsafe { self.ring.submission().push(&e) };
+        debug_assert!(queued.is_ok());
     }
 }
 
@@ -1932,8 +1953,7 @@ impl Fabric {
 
     // ------------------------------------------------------------ completions
 
-    /// `emptied`: when the queue was last known to be empty, so this
-    /// completion arrived after it.
+    /// `emptied`: when the thread last found the queue empty, or woke up.
     fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc, emptied: std::time::Instant) {
         let (kind, lane_id, idx) = wr_parts(wc.wr_id);
         let lane = self.lanes.lock().get(&lane_id).cloned();
@@ -2253,11 +2273,11 @@ impl Fabric {
             || self.pulls.lock().values().any(|p| p.lane.dev.id == dev.id)
     }
 
-    /// Start waiting reads that have a staging slot and ring room.
+    /// Start waiting reads that have a staging slot and ring room, and
+    /// whatever `reap` queued again.
     fn pump(&self, dev: &Device) {
         let mut g = dev.serve.lock();
         let s = &mut *g;
-        let mut started = false;
         let mut i = 0;
         while i < s.waiting.len() && !s.free.is_empty() {
             let len = (s.waiting[i].req.len as usize).min(self.cfg.chunk);
@@ -2287,11 +2307,9 @@ impl Fabric {
                 at: w.at,
                 submitted: std::time::Instant::now(),
             });
-            started |= s.push(idx);
+            s.push(idx);
         }
-        if started {
-            let _ = s.ring.submit();
-        }
+        s.submit();
     }
 
     /// Finished io_uring reads: continue short ones, answer the rest.
@@ -2308,14 +2326,13 @@ impl Fabric {
             if cqes.is_empty() {
                 return false;
             }
-            let mut again = false;
             for (ud, res) in cqes {
                 let idx = ud as usize;
                 let Some(op) = s.ops.get_mut(idx).and_then(|o| o.as_mut()) else {
                     continue;
                 };
                 if res == -libc::EINTR || res == -libc::EAGAIN {
-                    again |= s.push(idx);
+                    s.push(idx);
                     continue;
                 }
                 if res > 0 {
@@ -2323,7 +2340,7 @@ impl Fabric {
                     // A short read mid-file is not the end: read the rest
                     // (taking it for EOF once truncated a reader's file).
                     if op.done < op.want {
-                        again |= s.push(idx);
+                        s.push(idx);
                         continue;
                     }
                 }
@@ -2337,9 +2354,6 @@ impl Fabric {
                     Ok(op.done)
                 };
                 finished.push((op, r));
-            }
-            if again {
-                let _ = s.ring.submit();
             }
         }
         for (op, r) in finished {
@@ -2498,9 +2512,9 @@ impl Reservation {
 /// completion channel and the serving ring's eventfd.
 fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
     use std::os::fd::AsRawFd;
-    // Room for more than readers usually have waiting, so that one poll
-    // empties the queue (the serving counters' wait counts from there).
-    let mut wcs = [nf_wc::default(); 256];
+    // More than readers usually have waiting, so that one poll empties the
+    // queue: the wait counted for a request starts from there.
+    let mut wcs = [nf_wc::default(); crate::verbs::Cq::POLL_MAX];
     let fd = dev.cq.fd();
     let mut idle_spins = 0u32;
     let mut armed = false;
@@ -2568,7 +2582,8 @@ fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
         ];
         // SAFETY: valid pollfds for the duration of the call.
         let r = unsafe { libc::poll(pfd.as_mut_ptr(), 2, 50) };
-        // What woke us arrived just now, not when we went to sleep.
+        // What woke us arrived before this, but not when we went to sleep:
+        // the wait counted leaves out how long waking took.
         emptied = std::time::Instant::now();
         if r > 0 {
             if pfd[0].revents != 0 {
@@ -2634,9 +2649,13 @@ mod tests {
     }
 
     /// When serving stops with reads still running, the kernel may yet
-    /// write into their staging slots: these never go back to the pool.
+    /// write into their staging slots: these do not go back to the pool.
+    /// They stay with their device, which such reads keep in memory for as
+    /// long as the process runs, with its ring and their open files. The
+    /// daemon stops serving only to end; this test does not show that
+    /// anything is freed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slots_of_running_reads_outlive_the_ring() {
+    async fn slots_of_running_reads_stay_out_of_the_pool() {
         let mut hosts = Vec::new();
         for id in 1..=2 {
             let rpc = nest_rpc::Rpc::bind(nest_rpc::RpcConfig {
@@ -2699,6 +2718,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(free(), all - 3, "a slot went back while being read into");
         drop((feed, reader, reader_rpc));
+    }
+
+    /// Reads the kernel refuses are not lost: they are offered again.
+    #[test]
+    fn refused_reads_stay_queued() {
+        // A disabled ring refuses every submission until it is enabled.
+        let mut s = ServeRing {
+            ring: io_uring::IoUring::builder()
+                .setup_r_disabled()
+                .build(4)
+                .unwrap(),
+            ops: Vec::new(),
+            free: Vec::new(),
+            waiting: Default::default(),
+            refused: false,
+        };
+        // SAFETY: a no-op uses no memory of ours.
+        unsafe {
+            s.ring
+                .submission()
+                .push(&io_uring::opcode::Nop::new().build())
+        }
+        .unwrap();
+        s.submit();
+        s.submit();
+        assert!(s.refused);
+        assert_eq!(s.ring.submission().len(), 1);
+        assert_eq!(s.ring.completion().len(), 0);
+        s.ring.submitter().register_enable_rings().unwrap();
+        s.submit();
+        assert_eq!(s.ring.submission().len(), 0);
+        assert_eq!(s.ring.completion().len(), 1);
     }
 
     #[test]
