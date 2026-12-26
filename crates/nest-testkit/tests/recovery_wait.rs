@@ -471,8 +471,9 @@ async fn a_silent_holder_gets_only_one_slow_recheck() {
         .expect("healed read waited for an older ping");
     assert_eq!(first.unwrap(), b"remote");
     // The old read can now find the healed peer on its quorum refresh.
-    if let Ok(bytes) = probe.await {
-        assert_eq!(bytes, b"remote");
+    match probe.await {
+        Ok(bytes) => assert_eq!(bytes, b"remote"),
+        Err(e) => assert!(matches!(e, NestError::Unavailable(_)), "{e:?}"),
     }
     assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
     for handle in [fh, second, good] {
@@ -1161,4 +1162,53 @@ async fn first_read_after_healing_during_eight_second_backoff() {
     assert_eq!(r.unwrap(), b"remote");
     assert!(t.elapsed() < lease);
     v.release(fh, None).await;
+}
+
+/// Measure both unrestricted VFS requests and a burst queued entirely on
+/// one CPU's ADR-106 budget. The semaphore models admission, not kernel I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "latency measurement, run with --ignored --nocapture"]
+async fn healthy_read_behind_256_silent_reads() {
+    let (c, reader, holder, healthy) = slow_pings(Duration::ZERO).await;
+    let f = file(&c, holder, "shard", b"remote").await;
+    let other = file(&c, healthy, "other", b"healthy").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    let (good, _) = v.open(other, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    assert_eq!(v.read(good, 0, 64).await.unwrap(), b"healthy");
+    let rpc = &c.node(reader).rpc;
+    rpc.filter().mute(NodeId(holder));
+    assert!(matches!(
+        v.read(fh, 0, 64).await,
+        Err(NestError::Unavailable(_))
+    ));
+    for depth in [257, 18] {
+        let slots = tokio::sync::Semaphore::new(depth);
+        let blocked = futures::future::join_all((0..256).map(|_| async {
+            let _slot = slots.acquire().await.unwrap();
+            assert!(matches!(
+                v.read(fh, 0, 64).await,
+                Err(NestError::Unavailable(_))
+            ));
+        }));
+        let mut blocked = std::pin::pin!(blocked);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        assert!(rpc.connected(NodeId(holder)));
+        let unrelated = async {
+            let start = Instant::now();
+            let _slot = slots.acquire().await.unwrap();
+            let queued = start.elapsed();
+            assert_eq!(v.read(good, 0, 64).await.unwrap(), b"healthy");
+            println!(
+                "depth {depth} healthy read: {:?}, queued {queued:?}",
+                start.elapsed()
+            );
+        };
+        tokio::join!(unrelated, blocked);
+        assert!(rpc.connected(NodeId(holder)));
+    }
+    c.heal();
+    v.release(fh, None).await;
+    v.release(good, None).await;
 }
