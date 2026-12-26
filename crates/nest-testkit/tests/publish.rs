@@ -852,6 +852,47 @@ async fn a_delayed_archive_unlink_never_takes_a_new_copy() {
     intact(&c, 4, f, nas, &[5; 4096]);
 }
 
+/// A job's copy into an archive with two gateways is listed, the answer to
+/// that is lost. Trying again would meet the claim this one left and report
+/// "refused" for a copy that is there (#1356).
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_job_does_not_repeat_a_copy_whose_answer_is_lost() {
+    let (c, _) = with_disk().await;
+    let leader = c.wait_leader().await;
+    let other = if leader == 2 { 3 } else { 2 };
+    let (nas, _) = archive(&c, &["n4", &format!("n{other}")]).await;
+    let f = file(&c, 4, "one", 4096).await;
+    let (reached, go) = pause(&c.node(4).data.store_for(nas).unwrap());
+    // The job takes the gateway it reaches.
+    let filter = c.node(4).rpc.filter().clone();
+    filter.block(NodeId(other));
+    let p = &c.node(4).placer;
+    let sel = nest_place::spec::Selector::parse("/one", "/hub").unwrap();
+    let id = p.replicate(sel, vec!["nas".into()], 2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the copy goes through n4")
+        .unwrap();
+    for i in 1..=3 {
+        filter.mute(NodeId(i));
+        filter.mute_lan(NodeId(i));
+    }
+    go();
+    c.eventually("job", Duration::from_secs(60), |c| {
+        c.node(4).placer.job(id).is_some_and(|j| j.finished)
+    })
+    .await;
+    let j = p.job(id).unwrap();
+    let why = j.error.clone().expect("no answer, so not known as copied");
+    eprintln!("reason: {why}");
+    assert!(!why.contains("claim"), "tried again: {why}");
+    assert!(!why.contains(nest_data::vfs::NO_SOURCE), "{why}");
+    c.heal();
+    c.converge().await;
+    intact(&c, 4, f, nas, &[5u8; 4096]);
+}
+
 /// The writer has installed the old generation when the file changes.
 /// Its refusal clears only that generation and releases the shared claim.
 #[cfg(debug_assertions)]
