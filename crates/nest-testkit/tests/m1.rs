@@ -315,6 +315,16 @@ async fn wiped_node_rejoins_from_snapshot_and_reports_lost_replicas() {
     .await;
 }
 
+/// Stores listed as holding a live copy of `file`, as node 1 sees it.
+fn listed(c: &TestCluster, file: FileId) -> Vec<u64> {
+    let r = c.node(1).meta.open_reader().unwrap();
+    query::replicas(&r, file)
+        .unwrap()
+        .iter()
+        .map(|r| r.store.0)
+        .collect()
+}
+
 /// `file` read as a program on `on` would.
 async fn read(c: &TestCluster, on: u64, file: FileId) -> Vec<u8> {
     let v = &c.node(on).vfs;
@@ -322,6 +332,90 @@ async fn read(c: &TestCluster, on: u64, file: FileId) -> Vec<u8> {
     let b = v.read(fh, 0, 1 << 20).await.unwrap();
     v.release(fh, None).await;
     b.to_vec()
+}
+
+/// Node 3, wiped or not, is back and `file`'s copy there is not listed any
+/// more (or a while has passed). Then the copy on node 1 is evicted, which
+/// must be refused: it is the last one.
+async fn real_copy_survives(c: &TestCluster, a: &FileAttr, name: &str) {
+    let key = ObjectKey::new(a.id, a.generation);
+    c.converge().await;
+    assert!(c.node(3).data.wait_caught_up(Duration::from_secs(10)).await);
+    for _ in 0..150 {
+        if listed(c, a.id) == [1] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = listed(c, a.id);
+    let got = read(c, 3, a.id).await;
+    let sel = nest_place::Selector::parse(&format!("/{name}"), "/hub").unwrap();
+    let evicted = c.node(1).placer.evict(&sel, &["n1".into()]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let real: Vec<u64> = (1..=3)
+        .filter(|i| {
+            let p = c.node(*i).data.store().path(key);
+            std::fs::read(p).is_ok_and(|b| b == b"0123456789")
+        })
+        .collect();
+    let facts = format!(
+        "listed {before:?}, read on n3 {:?}, evict {evicted:?}, now listed {:?}",
+        String::from_utf8_lossy(&got),
+        listed(c, a.id)
+    );
+    assert_eq!(real, [1], "hosts with the bytes; {facts}");
+    assert_eq!(before, [1], "{facts}");
+    assert_eq!(got, b"0123456789", "{facts}");
+}
+
+/// A wiped host that catches up from the log alone (no snapshot, so no
+/// wholesale resync) must stop listing the copies it lost: the check for a
+/// file's last copy counts listed ones, and an evict would remove the only
+/// real one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn wiped_node_rejoining_by_log_replay_reports_lost_replicas() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 1, "big.bin", b"0123456789").await;
+    replicate(&c, &a, 1, 3).await;
+    c.converge().await;
+    c.stop(3).await;
+    c.wipe(3);
+    c.restart(3).await;
+    real_copy_survives(&c, &a, "big.bin").await;
+    assert!(c.node(3).meta.metrics().snapshot.is_none(), "by the log");
+}
+
+/// The same for a file the wiped host wrote itself: replaying that it was
+/// granted ownership must not leave an empty object that passes for a copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn wiped_node_rejoining_by_log_replay_has_no_empty_copies() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "own.bin", b"0123456789").await;
+    replicate(&c, &a, 3, 1).await;
+    c.converge().await;
+    c.stop(3).await;
+    c.wipe(3);
+    c.restart(3).await;
+    real_copy_survives(&c, &a, "own.bin").await;
+    let key = ObjectKey::new(a.id, a.generation);
+    assert!(!c.node(3).data.store().exists(key));
+}
+
+/// A snapshot is only as new as when it was made: copies listed after it
+/// are in the log that follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn wiped_node_reports_replicas_listed_after_the_snapshot() {
+    let mut c = TestCluster::start(3).await;
+    let leader = c.wait_leader().await;
+    c.node(leader).meta.compact_now().await.unwrap();
+    let a = create_file(&c, 3, "late.bin", b"0123456789").await;
+    replicate(&c, &a, 3, 1).await;
+    c.converge().await;
+    c.stop(3).await;
+    c.wipe(3);
+    c.restart(3).await;
+    real_copy_survives(&c, &a, "late.bin").await;
+    assert!(c.node(3).meta.metrics().snapshot.is_some(), "by a snapshot");
 }
 
 /// Nothing that is only on its way is reported as lost: a file being
@@ -377,4 +471,53 @@ async fn reconcile_leaves_unfinished_objects_alone() {
     .await;
     assert_eq!(read(&c, 1, new.id).await, b"abcdef");
     assert_eq!(read(&c, 1, old.id).await, b"X123");
+}
+
+/// Write and remove a file through node `on`; the object goes too.
+async fn write_and_remove(c: &TestCluster, on: u64, name: &str) -> NestResult<()> {
+    let v = &c.node(on).vfs;
+    let flags = oflags::WRONLY | oflags::EXCL;
+    let (a, fh, _) = v
+        .create(FileId::ROOT, name.as_bytes(), 0o644, flags)
+        .await?;
+    v.write(fh, 0, b"abc".to_vec()).await?;
+    v.release(fh, None).await;
+    c.eventually("settled", Duration::from_secs(5), |c| {
+        c.attr(on, a.id)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    assert_eq!(read(c, on, a.id).await, b"abc");
+    let key = ObjectKey::new(a.id, a.generation);
+    v.unlink(FileId::ROOT, name.as_bytes()).await?;
+    c.eventually("object removed", Duration::from_secs(5), |c| {
+        !c.node(on).data.store().exists(key)
+    })
+    .await;
+    Ok(())
+}
+
+/// File work waits for the first check after a start, never for good: not
+/// on a cluster of one, nor after a start without a majority, where writes
+/// are refused rather than left hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn file_work_goes_on_after_any_start() {
+    let mut one = TestCluster::start(1).await;
+    write_and_remove(&one, 1, "a").await.unwrap();
+    one.stop(1).await;
+    one.restart(1).await;
+    write_and_remove(&one, 1, "b").await.unwrap();
+
+    let mut c = TestCluster::start(3).await;
+    for i in 1..=3 {
+        c.stop(i).await;
+    }
+    c.restart(1).await;
+    let began = std::time::Instant::now();
+    let r = write_and_remove(&c, 1, "alone").await;
+    assert!(r.is_err(), "no majority");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    c.restart_many(&[2, 3]).await;
+    c.wait_leader().await;
+    write_and_remove(&c, 1, "together").await.unwrap();
 }

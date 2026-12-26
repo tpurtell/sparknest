@@ -155,6 +155,8 @@ pub struct DataNode {
     /// Set once this node has passed a leader read barrier after start:
     /// before that its view may predate invalidations and it serves nothing.
     caught_up: std::sync::atomic::AtomicBool,
+    /// Set once `spawn_first_check` is past its wait.
+    checked: std::sync::atomic::AtomicBool,
     /// False while a host that crashed is being checked (fsck): it serves
     /// nothing until admitted.
     admitted: std::sync::atomic::AtomicBool,
@@ -264,6 +266,7 @@ impl DataNode {
             stopping,
             deletions: AtomicU64::new(0),
             caught_up: std::sync::atomic::AtomicBool::new(false),
+            checked: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(true),
             lease_until: Mutex::new(None),
             lease,
@@ -776,10 +779,12 @@ impl DataNode {
             self.admitted.store(false, Ordering::SeqCst);
             ReconcileReport::default()
         };
-        let _ = self.gate.send(true);
         self.clone().spawn_catch_up();
         if trust_local {
             self.clone().spawn_startup_duties(report.clone());
+            self.spawn_first_check();
+        } else {
+            let _ = self.gate.send(true);
         }
         crate::session::spawn(self.clone());
         Ok(report)
@@ -828,24 +833,50 @@ impl DataNode {
                     // rolled back past. Deleting them here would lose data.
                     return;
                 }
-                let weak = self.weak.clone();
-                let _ = self.gate.send(false);
-                tokio::spawn(async move {
-                    let Some(d) = weak.upgrade() else { return };
-                    match d.reconcile().await {
-                        Ok(r) => {
-                            tracing::info!(?r, "reconciled after snapshot install");
-                            let _ = d.gate.send(true);
-                            d.retire_missing(r.missing).await;
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "reconcile after snapshot failed");
-                            let _ = d.gate.send(true);
-                        }
-                    }
-                });
+                // Before the first check: that one covers the log after the
+                // snapshot too.
+                if self.checked.load(Ordering::SeqCst) {
+                    self.spawn_reconcile();
+                }
             }
         }
+    }
+
+    /// Reconcile again once what was committed at the start is applied: only
+    /// then is it known which copies are listed here (a wiped host started
+    /// with no metadata at all). Until then the workers wait, so nothing the
+    /// log says about this host's past is done again.
+    fn spawn_first_check(&self) {
+        let (weak, meta) = (self.weak.clone(), self.meta().clone());
+        let mut stop = self.stopping.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = meta.wait_current() => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            if let Some(d) = weak.upgrade() {
+                d.checked.store(true, Ordering::SeqCst);
+                d.spawn_reconcile();
+            }
+        });
+    }
+
+    /// Reconcile with the workers held, and report lost copies.
+    fn spawn_reconcile(&self) {
+        let weak = self.weak.clone();
+        let _ = self.gate.send(false);
+        tokio::spawn(async move {
+            let Some(d) = weak.upgrade() else { return };
+            let r = d.reconcile().await;
+            let _ = d.gate.send(true);
+            match r {
+                Ok(r) => {
+                    tracing::info!(?r, "reconciled with the cluster's metadata");
+                    d.retire_missing(r.missing).await;
+                }
+                Err(e) => tracing::error!(error = %e, "reconcile failed"),
+            }
+        });
     }
 
     fn on_effect(&self, e: &Effect) {
@@ -1196,10 +1227,20 @@ impl DataNode {
         });
     }
 
+    /// Whether a copy found missing has been put there since, or its disk
+    /// cannot tell now (a long list takes a while to report).
+    fn back(&self, store: StoreId, k: ObjectKey) -> bool {
+        self.store_for(store)
+            .is_none_or(|s| s.exists(k))
+    }
+
     /// Metadata says we hold these copies but the disk does not: stop
     /// advertising them.
     async fn retire_missing(&self, missing: Vec<ObjectKey>) {
         for k in missing {
+            if self.back(self.id.live_store(), k) {
+                continue;
+            }
             tracing::error!(?k, "replica missing from local store; retiring it");
             let r = self
                 .meta()
@@ -1224,6 +1265,9 @@ impl DataNode {
         let Some(d) = self.weak.upgrade() else { return };
         tokio::spawn(async move {
             for (store, k) in missing {
+                if d.back(store, k) {
+                    continue;
+                }
                 tracing::error!(?k, %store, "copy missing from its disk; retiring it");
                 let _ = d
                     .meta()
