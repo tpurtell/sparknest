@@ -1631,6 +1631,9 @@ impl Placer {
         hosts: Vec<String>,
         parallel: usize,
     ) -> NestResult<u64> {
+        // Eviction commits on the target. Catch up before selecting files
+        // and skipping copies that still appear live on this planner.
+        self.vfs.data().meta().barrier().await?;
         let m = self.manifest(&sel).await?;
         let hosts = self.resolve_targets(&hosts).await?;
         let (id, job) = self.new_job(format!("replicate {}", sel.describe()));
