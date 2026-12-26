@@ -3684,6 +3684,13 @@ is closed, so such a read lock can last longer than POSIX says. It keeps out
 only writers with locks, and a sealed file cannot be opened for writing.
 Other requests on such a CPU still wait.
 
+One case can notice, and is accepted: a process takes an `fcntl` read lock
+on a sealed file and forks, then closes its descriptor or ends while the
+child keeps the inherited one. If somebody now unseals the file, another
+process that wants an `fcntl` write lock waits until the child closes it too
+(a try without waiting is refused). Before, the lock ended at the first
+close. No data is affected, and `flock` works as before.
+
 ## ADR-100 — A filled push slot counts only for the grant it was sent for (2026-12-25; amends ADR-063)
 
 **Context.** One grant can be filled twice: a source whose RDMA write

@@ -67,7 +67,7 @@ the control plane.
 | Visibility | A completed write is visible to subsequent reads on any node without waiting for close (all readers of a file under mutation are routed to the owner). |
 | Concurrent writers | Allowed; all writers of a mutable file submit to its single owner, which orders them. |
 | Durability | `fsync` = data durable on the owner's local disk and the associated metadata committed. Redundancy only via a rule-driven replica or backup. |
-| Locks | `flock`/`fcntl` advisory locks are cluster-wide (a Raft-managed lock table with session-bound leases). Required because HF's `filelock` coordinates concurrent downloads with them. |
+| Locks | `flock`/`fcntl` advisory locks are cluster-wide (a Raft-managed lock table with session-bound leases). Required because HF's `filelock` coordinates concurrent downloads with them. One difference from POSIX: an `fcntl` read lock taken on a sealed file ends when the last descriptor of that open is closed, including those a forked child inherited, not at the process's first close (ADR-099). |
 | Quorum loss | Minority side: no mutations (EROFS-style errors), no new ownership. Reads of **sealed** files with a local replica continue from local applied state; everything else fails fast rather than lying. |
 | Sole holder down | That file is unavailable (EIO after timeout); other files unaffected. No promotion of stale generations. |
 
@@ -249,6 +249,8 @@ STABLE(g) --first mutation--> REVOKING(g) --> OWNED(g+1, owner, epoch)
   plugin seals a blob when the downloader renames `*.incomplete` to its final
   name (the download boundary in `huggingface_hub`); users can seal anything
   via `nest seal`. Sealing is what unlocks the fast paths below.
+  After unsealing, an `fcntl` write lock may have to wait for a process that
+  inherited a read lock's descriptor from before (ADR-099); `flock` does not.
 
 ### 6.2 Read paths
 
