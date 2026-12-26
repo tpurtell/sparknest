@@ -804,7 +804,14 @@ async fn all_replicas_down_then_the_first_read_after_healing() {
         assert!(prior.set(original).is_ok());
     }
     c.heal();
-    assert_eq!(v.read(shared, 0, 64).await.unwrap(), b"replicated");
+    let first = v.read(shared, 0, 64).await;
+    if first.is_err() {
+        // Known since 0.10.3: a ping still under way when the hosts come
+        // back fails this read. Then the next one has to be right.
+        let next = v.read(shared, 0, 64).await;
+        println!("the first read: {first:?}; the next one: {next:?}");
+    }
+    assert_eq!(first.unwrap(), b"replicated");
     for handle in [ha, hb, shared] {
         v.release(handle, None).await;
     }
