@@ -3913,3 +3913,28 @@ On a gateway, `nest fsck` inspects the roots of identity-verified archives
 last modified more than an hour ago. Age cannot establish whether a
 gateway is still working. Even with `-y`, fsck leaves claims untouched.
 Startup recovery skips this remote check.
+
+## ADR-105 — Lost copies are reported once a host has caught up (2026-12-26; amends ADR-013)
+
+**Context.** Startup reconciliation (ADR-013) sees only the metadata a host
+already has. A host whose disk was wiped has none, and learned what it had
+held from the log, or from a snapshot and the log after it. Only the
+snapshot was followed by another look. Copies listed by the log stayed
+listed, and replaying "this host owns the file" made an empty object for
+each file it once wrote, which then passed for a good copy. The check for a
+file's last copy counts listed copies, so evicting the only real one was
+allowed (#1342).
+
+**Decision.**
+1. After every start that trusts its local state, object work (creating and
+   deleting) waits until the host has applied what was committed when a
+   leader first answered. That target does not move. Then the disk is
+   compared with the metadata once more and missing copies are retired.
+   Reads do not wait for this. A crashed host has its fsck (ADR-027).
+2. A working object is created only while the host owns that generation.
+3. A copy counts as missing if its object is not there, or is empty while
+   the file is not. Any other wrong size is left to fsck, which keeps the
+   bytes when no other copy is listed.
+
+**Not covered.** The last-copy check still trusts the list, so a copy on a
+host that is off, or wiped and not back yet, counts.
