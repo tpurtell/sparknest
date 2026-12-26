@@ -2850,7 +2850,9 @@ impl Vfs {
                     answered = Box::pin(ask());
                 }
                 _ = tokio::time::sleep(RESTART_CHECK.min(left)) => {
-                    if self.servable_without(fh, holders) {
+                    // A healthy copy that turns up in the last moment is
+                    // used: better than EIO. `give_up` still ends the wait.
+                    if !self.abandoned(tid) && self.servable_without(fh, holders) {
                         return true;
                     }
                 }

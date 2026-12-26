@@ -701,7 +701,7 @@ async fn reads_wait_out_a_restart_of_the_only_holder() {
 /// mount alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_host_that_stays_off_is_waited_for_once() {
-    let wait = Duration::from_secs(4);
+    let wait = nest_data::vfs::RESTART_WAIT;
     let (mut c, reader, holder, _) = sole_holder(wait).await;
     let v = c.node(reader).vfs.clone();
     let shard = v.lookup(FileId::ROOT, b"shard").await.unwrap().id;
@@ -908,4 +908,39 @@ async fn a_new_copy_ends_the_wait() {
             "copy at {at:?}: {took:?}"
         );
     }
+}
+
+/// Once the daemon ends, a copy that turns up in the same moment does not
+/// send waiting reads back to work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn waiting_reads_end_with_the_daemon_though_a_copy_appears() {
+    let (c, reader, holder, healthy) = slow_pings(Duration::from_secs(60)).await;
+    let f = file(&c, holder, "shard", b"remote").await;
+    let v = &c.node(reader).vfs;
+    let (fh, _) = v.open(f, 0).await.unwrap();
+    assert_eq!(v.read(fh, 0, 64).await.unwrap(), b"remote");
+    c.node(reader).rpc.filter().mute(NodeId(holder));
+    // They join the wait one by one, so that their looks around, one every
+    // 100 ms, are spread over that time.
+    let joins = std::iter::once(0).chain((5200..6000).step_by(13));
+    let reads = futures::future::join_all(joins.map(|ms| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        v.read(fh, 0, 64).await
+    }));
+    let end = async {
+        tokio::time::sleep(Duration::from_millis(6500)).await;
+        c.node(healthy)
+            .vfs
+            .replicate_into(f, NodeId(healthy).live_store())
+            .await
+            .unwrap();
+        while v.copies(f).unwrap().1.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        v.end_waits();
+    };
+    let (got, ()) = tokio::join!(reads, end);
+    // Whoever looked before the end may have read the copy.
+    let ended = got.iter().filter(|r| r.is_err()).count();
+    assert!(ended > got.len() / 2, "{ended} of {}", got.len());
 }

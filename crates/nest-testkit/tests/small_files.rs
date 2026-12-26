@@ -141,7 +141,11 @@ async fn a_new_small_file_gets_a_copy_on_every_fabric_host_by_itself() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_host_that_is_down_is_named_skipped_and_caught_up_later() {
-    let mut c = ready(5).await;
+    // Not for the first 15 s, in which the host may be restarting (ADR-099).
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.restart_wait = Duration::ZERO;
+    let mut c = TestCluster::start_with(5, tuning).await;
+    settled(&c, 5).await;
     let dir = hub(&c).await;
     let sole = file(&c, 5, dir, "tokenizer.json", 4096).await;
     let other = file(&c, 2, dir, "config.json", 100).await;
