@@ -209,6 +209,17 @@ impl RaftLogReader<TypeConfig> for LogStore {
         .await
     }
 
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        let entries = self.try_get_log_entries(start..end).await?;
+        // A purge can overtake an old replication stream. Alpha.35 treats
+        // an empty read as a heartbeat without advancing prev_log_id.
+        if entries.first().is_some_and(|e| e.index() > start) {
+            return Ok(Vec::new());
+        }
+        crate::check_sequence(start, &entries).map_err(io::Error::other)?;
+        Ok(entries)
+    }
+
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
         self.blocking(|c| Self::get_state(c, "vote")).await
     }

@@ -60,6 +60,20 @@ pub type LogId = openraft::alias::LogIdOf<TypeConfig>;
 pub type Vote = openraft::alias::VoteOf<TypeConfig>;
 pub type Entry = openraft::alias::EntryOf<TypeConfig>;
 
+/// Openraft only checks this with debug assertions. Never acknowledge or
+/// apply a suffix whose missing prefix would be treated as committed.
+fn check_sequence(start: u64, entries: &[Entry]) -> Result<(), String> {
+    for (expected, entry) in (start..).zip(entries) {
+        if entry.log_id.index != expected {
+            return Err(format!(
+                "Raft log gap: expected {expected}, got {}",
+                entry.log_id.index
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// On-disk format of `raft.sqlite` and of the openraft values kept in
 /// `meta.sqlite` (`sm_state`). 2 = openraft 0.10. Independent of the
 /// metadata schema (`nest_meta::FORMAT_VERSION`, `SCHEMA_VERSION`).

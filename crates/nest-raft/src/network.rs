@@ -180,7 +180,12 @@ impl Handler for RaftHandler {
                 ));
             }
             let resp = match env.req {
-                RaftReq::Append(r) => RaftResp::Append(me.raft.append_entries(r).await),
+                RaftReq::Append(r) => {
+                    // Mixed clusters may still have a leader sending a purged range.
+                    let start = r.prev_log_id.map_or(0, |id| id.index.saturating_add(1));
+                    crate::check_sequence(start, &r.entries)?;
+                    RaftResp::Append(me.raft.append_entries(r).await)
+                }
                 RaftReq::Vote(r) => RaftResp::Vote(me.raft.vote(r).await),
                 RaftReq::PreVote(r) => RaftResp::Vote(me.raft.pre_vote(r).await),
                 RaftReq::SnapshotChunk(c) => {
