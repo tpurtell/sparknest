@@ -2762,7 +2762,7 @@ impl Vfs {
     /// until the cluster's read recovery wait is spent (ADR-056): a model
     /// load would rather stall through an election than fail. If a fresh
     /// quorum barrier still leaves only offline holders, free the reply
-    /// slot: FUSE over io_uring has just two per CPU. Only a holder that
+    /// slot: FUSE over io_uring has a fixed number per CPU. Only a holder that
     /// answered a moment ago is waited for, as it may be restarting
     /// (ADR-099). A read that stays `Stale` met a rewrite its owner has not
     /// carried out yet, and retries for one lease (ADR-056).

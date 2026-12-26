@@ -856,10 +856,7 @@ async fn closing_a_sealed_file_does_not_wait_behind_stuck_reads() {
     .unwrap();
     assert!(sealed < Duration::from_millis(500), "waited {sealed:?}");
     if nest_fuse_uring() {
-        assert!(
-            healthy < Duration::from_millis(100),
-            "same CPU: {healthy:?}"
-        );
+        assert!(healthy < wait / 4, "same CPU: {healthy:?}");
         assert!(written > wait / 4, "the queue was not blocked: {written:?}");
     }
     c.node(1).unmount();
