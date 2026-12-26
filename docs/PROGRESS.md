@@ -62,10 +62,6 @@ upgraded one at a time from 0.10.3, and can go back, until
 
 ### Recovery from a power cut (#1381, ADR-111)
 
-Recovery now checks extra disks too (#1412, ADR-115). An unavailable local
-disk keeps recovery pending. Unknown files saved to `/.lost+found` stay on
-the disk that held them.
-
 - A daemon that is killed or stopped while it recovers from a power cut
   carries on at its next start. Before, it took the power cut for a plain
   crash and skipped the rest: the host could stay outside the cluster, and
@@ -73,6 +69,9 @@ the disk that held them.
 - Metadata of a newer release is refused before anything is moved aside.
   This helps from this version on, not 0.10.3 (see below).
 - Do not go back to 0.10.3 in the middle of such a recovery.
+- Recovery checks extra disks too (#1412, ADR-115). An unavailable local disk
+  keeps it pending. Unknown files saved to `/.lost+found` stay on the disk
+  that held them.
 - A host that was off while the others re-founded the cluster no longer wins
   with its older metadata after the next power cut (#1386, ADR-113). While the
   host with the lowest id still runs 0.10.3, it can; the others then log it.

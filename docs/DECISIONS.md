@@ -4217,11 +4217,10 @@ on, as before: let the recovery finish first.
 
 **Not covered.** A seed host that is gone for good still leaves the others
 waiting until their daemons are restarted. A host stopped between setting
-its state aside and joining needs a majority without it. Which metadata
-seeds a plan is still decided by the applied position alone. The recovery
-fsck looks at the host's own store only: unknown objects on its extra disks
-(ADR-073) are not saved, and a later start deletes them. **Update:** ADR-115
-removes this extra-disk limitation.
+its state aside and joining needs a majority without it. **Update:** two
+limits named here are gone. Which metadata seeds a plan is no longer decided
+by the applied position alone (ADR-113), and the recovery fsck looks at the
+extra disks (ADR-073) too, not only at the host's own store (ADR-115).
 
 `tests/recovery_killed.rs` kills real processes at every step: the seed
 host, another one, or all of them; with three hosts and with a bare
