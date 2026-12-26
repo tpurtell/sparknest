@@ -4119,8 +4119,10 @@ load. There is no new message or source replacement protocol.
 
 ## ADR-112 — Order push rank events behind the join reply (2026-12-26)
 
-The hub can wake Start before its reply reaches the rank host. Stage rank
-events while that RPC is in flight. On success, queue Joined, drain the
-staged events and switch to direct delivery under the rank lock. On failure,
-remove the rank and discard staged events so the engine sees only Refused.
+In 0.10.3, a push load can rarely fail at startup when the engine sees a
+filled slot before Joined. The hub can wake Start before its reply reaches
+the rank host. Stage rank events while that RPC is in flight. On success,
+queue Joined, drain the staged events and switch to direct delivery under
+the rank lock. On failure, remove the rank and discard staged events so
+the engine sees only Refused.
 This preserves the wire protocol and keeps the steady-state path unchanged.

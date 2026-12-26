@@ -587,17 +587,20 @@ impl State {
     /// the handshake first, then drain and switch senders under the same
     /// lock used by every rank event producer (including End).
     fn finish_join(
-        &mut self,
+        state: &Mutex<Self>,
         key: (u64, u32),
         token: u64,
         mut pending: tokio::sync::mpsc::UnboundedReceiver<Event>,
         engine: EngineTx,
         reply: NestResult<()>,
     ) -> NestResult<()> {
-        let rank = self.ranks.get_mut(&key).filter(|r| r.token == token);
+        let mut st = state.lock();
+        let rank = st.ranks.get_mut(&key).filter(|r| r.token == token);
         if let Err(e) = reply {
             if rank.is_some() {
-                self.remove_rank(key.0, key.1);
+                let removed = st.remove_rank(key.0, key.1);
+                drop(st); // Unregister the ring outside the lock.
+                drop(removed);
             }
             return Err(e);
         }
@@ -2185,9 +2188,7 @@ impl Push {
                 },
             )
             .await;
-        self.state
-            .lock()
-            .finish_join((group, rank), token, pending, engine, reply)
+        State::finish_join(&self.state, (group, rank), token, pending, engine, reply)
     }
 
     /// The sources owing this rank, at Start and again whenever one
@@ -3749,7 +3750,9 @@ mod tests {
             let reply = accepted
                 .then_some(())
                 .ok_or_else(|| invalid("no such group"));
-            let result = st.finish_join((1, 0), 0, pending, engine, reply);
+            let state = Mutex::new(st);
+            let result = State::finish_join(&state, (1, 0), 0, pending, engine, reply);
+            let st = state.into_inner();
             if accepted {
                 result.unwrap();
                 st.ranks[&(1, 0)]
