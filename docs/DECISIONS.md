@@ -559,7 +559,8 @@ The user enabled `fuse.enable_uring=1` on every host (kernel command line;
 FUSE is built into these kernels, so modprobe options do not apply).
 sparknest now negotiates `FUSE_OVER_IO_URING` at INIT whenever the kernel
 offers it (`[fuse] io_uring = true`, the default) and runs one queue thread
-per possible CPU, pinned, each with its own ring and two entries. It warns
+per possible CPU, pinned, each with its own ring (originally two entries,
+now sized for readahead bursts by ADR-106). It warns
 and stays on /dev/fuse when the parameter is off.
 
 - **fuser is vendored** (`vendor/fuser`, `SPARKNEST.md`) with a small patch:
@@ -3630,10 +3631,10 @@ first), and a file deleted another way leaves its rule listed `gone`.
 ## ADR-099 — Bound the cost of reading from an offline holder (2026-12-23)
 
 **Context.** A mount stopped answering listings while readers waited on
-shards held only by a powered-off node. An async read holds one of just two
+shards held only by a powered-off node. An async read held one of two
 FUSE io_uring entries on the issuing CPU until reply. Six rounds of holder
 selection and refresh could each spend a full RPC timeout before the
-ADR-056 recovery wait even started. Two such reads can stall unrelated
+ADR-056 recovery wait even started. Two such reads could stall unrelated
 requests on that queue even with idle executor threads.
 
 **Decision.** Mount reads share a DATA ping per peer on cold connections
@@ -3684,7 +3685,7 @@ takes 1 to 11 s.
 
 **Addition (2026-12-26): closing a sealed file asks the daemon nothing.** A
 descriptor's close sends a FLUSH, which the kernel waits for even in a
-process being killed. On a CPU whose two entries are held by waiting reads,
+process being killed. On a CPU whose entries were all held by waiting reads,
 servers that had only files of this host open hung for two minutes and kept
 their GPUs. Sealed files opened for reading are now opened with
 `FOPEN_NOFLUSH`; everything else keeps its FLUSH. Nothing is left to write
@@ -3984,3 +3985,34 @@ allowed (#1342).
 
 **Not covered.** The last-copy check still trusts the list, so a copy on a
 host that is off, or wiped and not back yet, counts.
+
+## ADR-106 — Leave room for a burst of stalled reads (2026-12-26, amends ADR-025 and ADR-099)
+
+A 16 MiB readahead can issue 16 reads of 1 MiB on one CPU. If the only
+holder just went offline, these can wait together for up to 15 s. Register
+18 entries per possible CPU at mount time, leaving the usual pair for
+other work during that burst. Registering after saturation cannot by
+itself dispatch a request already queued in the kernel. Submit finished
+answers before serving the next completion, which might read a slow disk
+synchronously.
+
+The entries are shared, with no reserved class. Two such readers on one CPU
+can occupy all 18 entries. Request 19 can then wait for a reply, including
+the full restart wait. Sealed read-only closes still avoid FLUSH.
+
+Budget the full negotiated payload times depth times possible CPUs, plus
+headers, ring and dispatcher overhead. Healthy reads can touch every page
+and the buffers stay allocated until unmount. With 1 MiB payloads the
+payload capacity per mount in MiB is
+
+| CPUs | 2 entries | 6 entries | 10 entries | 18 entries |
+| ---: | ---: | ---: | ---: | ---: |
+| 20 | 40 | 120 | 200 | 360 |
+| 24 | 48 | 144 | 240 | 432 |
+| 64 | 128 | 384 | 640 | 1152 |
+
+In a private 64-CPU mount with 128 KiB kernel readahead, cold sequential
+reads on each CPU left 28 MiB of payload pages resident at depth 18.
+Sixteen simultaneous reads on each CPU in turn left 137 MiB. The kernel
+split those reads into 128 KiB requests. These measurements understate
+the possible footprint with 1 MiB requests.

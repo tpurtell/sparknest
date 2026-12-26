@@ -38,8 +38,12 @@ const IN_HEADER: usize = 40; // struct fuse_in_header
 const OUT_HEADER: usize = 16; // struct fuse_out_header
 const CMD_REGISTER: u32 = 1;
 const CMD_COMMIT_AND_FETCH: u32 = 2;
-/// Entries per queue: one being answered while the next request waits.
-const DEPTH: usize = 2;
+/// Leave the normal pair available behind a burst of 16 readahead
+/// requests waiting for a restarting holder (#1346). Register up front:
+/// REGISTER alone cannot dispatch requests already queued by the kernel.
+/// Budget the full payload per entry until unmount, even if pages are
+/// initially untouched (ADR-106).
+const DEPTH: usize = 16 + 2;
 const EVENTFD_TAG: u64 = u64::MAX;
 const _: () = assert!(std::mem::size_of::<Entry128>() == 128);
 
@@ -352,81 +356,13 @@ fn run_queue(
 
     let mut live = DEPTH;
     let mut req = Vec::with_capacity(IN_HEADER + OP_IN + payload);
-    let mut done: Vec<(u64, i32)> = Vec::with_capacity(DEPTH + 1);
+    let mut ready = Vec::with_capacity(DEPTH);
     while live > 0 {
-        match ring.submit_and_wait(1) {
-            Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-            Err(e) => {
-                tracing::warn!(qid, error = %e, "FUSE io_uring queue stopped");
-                break;
-            }
-        }
-        done.clear();
-        done.extend(ring.completion().map(|c| (c.user_data(), c.result())));
-        for &(tag, res) in &done {
-            if tag == EVENTFD_TAG {
-                if let Err(e) = arm_wake(&mut ring) {
-                    tracing::warn!(qid, error = %e, "cannot re-arm wakeup");
-                }
-                continue;
-            }
-            let slot = tag as usize;
-            if res < 0 {
-                live -= 1;
-                match -res {
-                    libc::ENOTCONN | libc::ENODEV | libc::ECANCELED => {}
-                    e => {
-                        if !WARNED.swap(true, Ordering::Relaxed) {
-                            tracing::warn!(
-                                qid,
-                                error = %io::Error::from_raw_os_error(e),
-                                "FUSE io_uring entry failed; requests fall back to /dev/fuse"
-                            );
-                        }
-                    }
-                }
-                continue;
-            }
-            stats.requests.fetch_add(1, Ordering::Relaxed);
-            if serve_read_fast(&q, slot, &read_fast) {
-                continue;
-            }
-            // A request is in the entry: rebuild the /dev/fuse layout.
-            req.clear();
-            let unique;
-            {
-                let mut guard = q.entries[slot].lock();
-                let e = &mut *guard;
-                let h = &e.header.0;
-                let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
-                unique = u64::from_ne_bytes(h[8..16].try_into().unwrap());
-                let commit_id =
-                    u64::from_ne_bytes(h[ENT_COMMIT_ID..ENT_COMMIT_ID + 8].try_into().unwrap());
-                let psz =
-                    u32::from_ne_bytes(h[ENT_PAYLOAD_SZ..ENT_PAYLOAD_SZ + 4].try_into().unwrap())
-                        as usize;
-                let op_len = len.checked_sub(IN_HEADER + psz).filter(|n| *n <= OP_IN);
-                e.commit_id = commit_id;
-                if let Some(op_len) = op_len.filter(|_| psz <= e.payload.len()) {
-                    req.extend_from_slice(&h[..IN_HEADER]);
-                    req.extend_from_slice(&h[IN_OUT..IN_OUT + op_len]);
-                    req.extend_from_slice(&e.payload[..psz]);
-                }
-            }
-            let sink: Arc<dyn RingSink> = q.clone();
-            if req.is_empty() || !dispatcher.dispatch(&req, sink, slot as u64) {
-                tracing::warn!(qid, unique, "malformed FUSE io_uring request");
-                let mut out = [0u8; OUT_HEADER];
-                out[0..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
-                out[4..8].copy_from_slice(&(-libc::EIO).to_ne_bytes());
-                out[8..16].copy_from_slice(&unique.to_ne_bytes());
-                let _ = q.reply(slot as u64, &[IoSlice::new(&out)]);
-            }
-        }
-        // Commit answered entries and fetch their next requests.
-        let ready: Vec<usize> = std::mem::take(&mut *q.ready.lock());
-        for slot in ready {
+        // Send completed replies before handling the next request, which
+        // might block on a disk. A queued completion already satisfies
+        // submit_and_wait(1). Swap buffers to keep producers off the syscall.
+        std::mem::swap(&mut *q.ready.lock(), &mut ready);
+        for slot in ready.drain(..) {
             let commit_id = q.entries[slot].lock().commit_id;
             let e = ring_cmd(
                 fd,
@@ -440,6 +376,75 @@ fn run_queue(
             while unsafe { ring.submission().push(&e) }.is_err() {
                 let _ = ring.submit();
             }
+        }
+        match ring.submit_and_wait(1) {
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+            Err(e) => {
+                tracing::warn!(qid, error = %e, "FUSE io_uring queue stopped");
+                break;
+            }
+        }
+        let Some(cqe) = ring.completion().next() else {
+            continue;
+        };
+        let (tag, res) = (cqe.user_data(), cqe.result());
+        if tag == EVENTFD_TAG {
+            if let Err(e) = arm_wake(&mut ring) {
+                tracing::warn!(qid, error = %e, "cannot re-arm wakeup");
+            }
+            continue;
+        }
+        let slot = tag as usize;
+        if res < 0 {
+            live -= 1;
+            match -res {
+                libc::ENOTCONN | libc::ENODEV | libc::ECANCELED => {}
+                e => {
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            qid,
+                            error = %io::Error::from_raw_os_error(e),
+                            "FUSE io_uring entry failed; requests fall back to /dev/fuse"
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        stats.requests.fetch_add(1, Ordering::Relaxed);
+        if serve_read_fast(&q, slot, &read_fast) {
+            continue;
+        }
+        // A request is in the entry: rebuild the /dev/fuse layout.
+        req.clear();
+        let unique;
+        {
+            let mut guard = q.entries[slot].lock();
+            let e = &mut *guard;
+            let h = &e.header.0;
+            let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
+            unique = u64::from_ne_bytes(h[8..16].try_into().unwrap());
+            let commit_id =
+                u64::from_ne_bytes(h[ENT_COMMIT_ID..ENT_COMMIT_ID + 8].try_into().unwrap());
+            let psz = u32::from_ne_bytes(h[ENT_PAYLOAD_SZ..ENT_PAYLOAD_SZ + 4].try_into().unwrap())
+                as usize;
+            let op_len = len.checked_sub(IN_HEADER + psz).filter(|n| *n <= OP_IN);
+            e.commit_id = commit_id;
+            if let Some(op_len) = op_len.filter(|_| psz <= e.payload.len()) {
+                req.extend_from_slice(&h[..IN_HEADER]);
+                req.extend_from_slice(&h[IN_OUT..IN_OUT + op_len]);
+                req.extend_from_slice(&e.payload[..psz]);
+            }
+        }
+        let sink: Arc<dyn RingSink> = q.clone();
+        if req.is_empty() || !dispatcher.dispatch(&req, sink, slot as u64) {
+            tracing::warn!(qid, unique, "malformed FUSE io_uring request");
+            let mut out = [0u8; OUT_HEADER];
+            out[0..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
+            out[4..8].copy_from_slice(&(-libc::EIO).to_ne_bytes());
+            out[8..16].copy_from_slice(&unique.to_ne_bytes());
+            let _ = q.reply(slot as u64, &[IoSlice::new(&out)]);
         }
     }
     stats.queues.fetch_sub(1, Ordering::Relaxed);
