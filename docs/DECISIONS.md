@@ -4225,8 +4225,9 @@ older metadata: names created since the first re-found were lost (#1386).
    the id then does not match, which counts as one more. Without a row, a
    re-found cluster counts as one. So the count is a lower bound, and never
    puts an earlier re-found above a later one. A host on 0.10.3 does not
-   report it; only "never re-founded" is known of it. Metadata gives way only
-   to metadata that is surely later, otherwise the applied position decides
+   report it. The count belongs to the re-found, so any host of the same one
+   tells it. If none does, only that there was one is known. Metadata gives
+   way only to metadata that is surely later, otherwise the applied position decides
    as before. The coordinator decides: while that is a host on 0.10.3, the
    old rule holds.
 4. **Doubt is logged.** Metadata of another re-found that is not known to be

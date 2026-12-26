@@ -418,15 +418,25 @@ async fn live<'a>(rpc: &Rpc, infos: &'a BTreeMap<u64, Info>) -> Option<&'a Info>
         .next()
 }
 
+/// Fill in the count of re-founds for hosts on 0.10.3, which do not report
+/// it: it is the same on every host of that re-found, and 0 without one.
+fn share_counts(here: &mut BTreeMap<u64, Info>) {
+    let known: BTreeMap<_, _> = here
+        .values()
+        .filter_map(|i| Some((i.incarnation.clone(), i.refounds?)))
+        .chain([(None, 0)])
+        .collect();
+    for i in here.values_mut() {
+        i.refounds = known.get(&i.incarnation).copied();
+    }
+}
+
 /// Whether the metadata of `a` is surely of an earlier re-found than that of
-/// `b`. A host on 0.10.3 does not say how many there were, but whether there
-/// was one.
+/// `b`. If nobody here knows the count, it is at least one.
 fn older(a: &Info, b: &Info) -> bool {
-    let count = |i: &Info| i.refounds.or(i.incarnation.is_none().then_some(0));
-    match (count(a), count(b)) {
+    match (a.refounds, b.refounds) {
         (Some(a), Some(b)) => a < b,
-        (Some(0), None) => true,
-        _ => false,
+        (a, _) => a == Some(0),
     }
 }
 
@@ -457,8 +467,7 @@ fn in_doubt(here: &BTreeMap<u64, Info>, seed: u64) -> Vec<u64> {
         return vec![];
     };
     here.iter()
-        .filter(|(_, i)| i.incarnation.is_some() && i.incarnation != s.incarnation)
-        .filter(|(_, i)| !older(i, s))
+        .filter(|(_, i)| i.incarnation != s.incarnation && !older(i, s))
         .map(|(id, _)| *id)
         .collect()
 }
@@ -645,6 +654,7 @@ pub async fn decide(
         let mut here = infos.clone();
         here.insert(me, hello.info());
         here.retain(|_, i| matches!(i.phase, Phase::Recovering { .. }));
+        share_counts(&mut here);
         if let Some(p) = mine.or_else(|| under_way(&infos, me, local)) {
             tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
             warn_in_doubt(cfg, &here, p);
@@ -900,7 +910,8 @@ mod tests {
 
     /// The seed among hosts 1, 2, ... and the hosts in doubt.
     fn seed(hosts: &[Info]) -> (u64, Vec<u64>) {
-        let here = (1..).zip(hosts.iter().cloned()).collect();
+        let mut here = (1..).zip(hosts.iter().cloned()).collect();
+        share_counts(&mut here);
         let s = choose_seed(&here).unwrap();
         (s, in_doubt(&here, s))
     }
@@ -951,6 +962,24 @@ mod tests {
         // The same re-found.
         let hosts = [new(Some("a"), 1, (1, 5)), old(Some("a"), (1, 9))];
         assert_eq!(seed(&hosts), (2, vec![]));
+    }
+
+    /// The count belongs to the re-found: one host that knows it is enough.
+    #[test]
+    fn a_count_holds_for_every_host_of_that_refound() {
+        let old = |of, at| info(Some(of), None, at);
+        let new = |of, n, at| info(Some(of), Some(n), at);
+        let (a, b) = (new("a", 1, (9, 900)), new("b", 2, (1, 3)));
+        // Host 3 is of the latest re-found too, and further.
+        let hosts = [a.clone(), b.clone(), old("b", (1, 9))];
+        assert_eq!(seed(&hosts), (3, vec![]));
+        // Host 3 is the furthest, but of the re-found known to be earlier.
+        assert_eq!(seed(&[a, b.clone(), old("a", (9, 901))]), (2, vec![]));
+        // Nobody knows the count of c: the furthest applied one, in doubt.
+        let hosts = [b.clone(), old("c", (1, 2)), old("c", (1, 9))];
+        assert_eq!(seed(&hosts), (3, vec![1]));
+        let hosts = [new("b", 2, (1, 20)), old("c", (1, 2)), old("c", (1, 9))];
+        assert_eq!(seed(&hosts), (1, vec![2, 3]));
     }
 
     #[test]
