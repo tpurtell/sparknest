@@ -4169,11 +4169,17 @@ objects nobody had checked, or was held as a new host (ADR-090).
    metadata or a marker that is there and cannot be read, is refused before
    the marker, the port or any file is touched. A seed of a newer release is
    refused before it is installed.
-10. **The fsck counts as done only if it saved every object the metadata
-   does not know.** Without a majority it cannot record them in
-   `/.lost+found`. The daemon then ends with an error and the recovery stays
-   pending. Taken for done, the start after it deleted them. An object
-   already moved to its new id is found there again.
+10. **The fsck counts as done only if no unknown object is left.** Each one
+   is saved in `/.lost+found` (or deleted, where the metadata is complete),
+   or proven gone, or proven listed by now. Any other keeps the recovery
+   pending: one that cannot be read or looked up, that something still
+   uses, or whose listing got no answer, as without a majority. Taken for
+   done, the start after it deleted them. The date of an object does not
+   count here, as the clock may have been wrong. The daemon ends with an
+   error, names each object, why, and what to do, and systemd starts it
+   again. So one unreadable object keeps its host out until it is repaired
+   or moved away by hand. Outside a recovery `nest fsck` keeps its age
+   rule, and reports what it cannot read.
 11. **A restarted leader is elected anew**, also after a plain daemon crash.
    openraft by default lets it go on in its term. It then writes no entry of
    its own, and its read index leaves out what its log had not committed. A
@@ -4192,7 +4198,9 @@ on, as before: let the recovery finish first.
 **Not covered.** A seed host that is gone for good still leaves the others
 waiting until their daemons are restarted. A host stopped between setting
 its state aside and joining needs a majority without it. Which metadata
-seeds a plan is still decided by the applied position alone.
+seeds a plan is still decided by the applied position alone. The recovery
+fsck looks at the host's own store only: unknown objects on its extra disks
+(ADR-073) are not saved, and a later start deletes them.
 
 `tests/recovery_killed.rs` kills real processes at every step: the seed
 host, another one, or all of them; with three hosts and with a bare

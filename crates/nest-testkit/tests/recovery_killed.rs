@@ -924,6 +924,59 @@ async fn objects_the_fsck_cannot_save_are_kept() {
     check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
 }
 
+/// An object that stays unreadable keeps the host out, and the daemon says
+/// which one and what to do. Once it is moved away the recovery goes on. The
+/// other one is dated in the future, and saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_object_that_cannot_be_read_is_named() {
+    let all = [1, 2, 3];
+    let mut c = power_cut(3, &all).await;
+    let path = |c: &TestCluster, id: u64, file: u64| {
+        let key = nest_store::ObjectKey::new(FileId(file), Generation(1));
+        let store = nest_store::ObjectStore::open(&c.state_dir(id)).unwrap();
+        std::fs::create_dir_all(store.path(key).parent().unwrap()).unwrap();
+        store.path(key)
+    };
+    let future = std::time::SystemTime::now() + Duration::from_secs(86_400);
+    let other = std::fs::File::options()
+        .write(true)
+        .open(path(&c, 2, 7_000_002));
+    other.unwrap().set_modified(future).unwrap();
+    let bad = path(&c, 2, 8_000_000);
+    std::os::unix::fs::symlink(&bad, &bad).unwrap();
+    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("an unreadable object", &hosts);
+    for _ in 0..2 {
+        let mut limit = Limit::new(IN_TIME);
+        loop {
+            let over = hosts[1].ended() || hosts[1].runs();
+            limit.check("the fsck is over", over, || on_disk(&hosts[1]));
+            if over {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let said = hosts[1].text()[hosts[1].from..].to_string();
+        assert!(!hosts[1].runs(), "it serves");
+        for part in [
+            bad.to_str().unwrap(),
+            "to a safe place",
+            "refused: 1 objects",
+        ] {
+            assert!(said.contains(part), "{part:?} is not in\n{said}");
+        }
+        hosts[1].again();
+    }
+    hosts[1].kill();
+    std::fs::remove_file(&bad).unwrap();
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
+}
+
 /// The term in the vote on `h`'s disk.
 fn term(h: &Host) -> u64 {
     let c = nest_meta::open_read(&h.cfg.with_extension("").join("raft.sqlite")).unwrap();

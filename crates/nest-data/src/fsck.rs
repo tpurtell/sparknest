@@ -50,11 +50,14 @@ pub struct FsckOptions {
     pub deep: bool,
     /// With `deep`: hash copies already verified again (bit rot).
     pub recheck: bool,
-    /// Settle files this host owned when the previous run ended. Startup
-    /// only: while running, owned files have live writers.
+    /// The recovery of a host that crashed, before it serves. Settles files
+    /// this host owned when the previous run ended (while running, owned
+    /// files have live writers), and leaves no unknown object undecided:
+    /// see [`FsckReport::unsaved`].
     pub settle_owned: bool,
     /// Leave objects younger than this alone (a copy that is still being
-    /// published looks like an orphan for a moment).
+    /// published looks like an orphan for a moment). Not in a recovery,
+    /// where nothing is, and the clock may have been wrong.
     pub min_age: Duration,
     /// Name used for this host's lost+found directory.
     pub host: String,
@@ -221,15 +224,26 @@ impl FsckReport {
             .count()
     }
 
-    /// Objects no metadata knows that could not be saved. The next
-    /// reconcile of a host that trusts its store would delete them.
-    pub fn unsaved(&self) -> usize {
+    /// Objects the metadata does not list and that are not dealt with, and
+    /// why. The next reconcile of a host that trusts its store would delete
+    /// them. After a recovery, any other object is listed or gone, or its
+    /// finding says where it went.
+    pub fn unsaved(&self) -> Vec<(ObjectKey, &str)> {
         self.findings
             .iter()
-            .filter(|f| {
-                matches!(f.issue, Issue::Orphan { .. }) && matches!(f.action, Action::Failed { .. })
+            .filter_map(|f| match (&f.issue, &f.action) {
+                (
+                    Issue::Orphan {
+                        file, generation, ..
+                    },
+                    Action::Failed { error },
+                ) => {
+                    let key = ObjectKey::new(FileId(*file), Generation(*generation));
+                    Some((key, error.as_str()))
+                }
+                _ => None,
             })
-            .count()
+            .collect()
     }
 }
 
@@ -470,26 +484,40 @@ impl Vfs {
 
         // Objects on disk that nothing refers to.
         let now = Timestamp::now();
+        let recovery = opts.settle_owned;
         for (&key, &size) in &disk {
             if expected.contains(&key) || working.contains(&key) {
                 continue;
             }
-            let fresh = store
-                .stat(key)
-                .map(|(_, m)| now.0.saturating_sub(m.0) < opts.min_age.as_nanos() as i64)
-                .unwrap_or(true);
-            if fresh {
+            // Its age does not tell whether someone is putting it in place: a
+            // linked file keeps its own.
+            let young = |m: Timestamp| now.0.saturating_sub(m.0) < opts.min_age.as_nanos() as i64;
+            if !recovery && store.stat(key).is_ok_and(|(_, m)| young(m)) {
                 continue;
             }
-            // Someone is putting it in place, or its publishing got no
-            // answer. Its age does not tell: a linked file keeps its own.
-            let Some(claim) = d.try_claim(live, &store, key).filter(|c| !c.unanswered()) else {
-                continue;
+            let claim = if recovery {
+                let wait = d.meta().propose_deadline();
+                let claim = d.claim(live, &store, key);
+                tokio::time::timeout(wait, claim).await.ok()
+            } else {
+                d.try_claim(live, &store, key)
             };
-            // Re-check: a copy may have been published since we looked.
-            if d.lists(live, key).unwrap_or(true) {
-                continue;
+            let free = match &claim {
+                None => Err("something on this host is using it"),
+                Some(c) if c.unanswered() => Err("listing it got no answer"),
+                Some(c) => Ok(c),
+            };
+            if free.is_err() && !recovery {
+                continue; // It may be listed yet; a later run sees.
             }
+            // Gone or listed by now, or unknown, or it cannot be told.
+            let unknown = match (store.stat(key), d.lists(live, key)) {
+                (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                (_, Ok(true)) => continue,
+                (Err(e), _) => Err(format!("cannot look at it: {e}")),
+                (_, Err(e)) => Err(format!("cannot tell if the metadata lists it: {e}")),
+                (Ok(_), Ok(false)) => free.map_err(String::from),
+            };
             let note = self
                 .q(|c| query::getattr(c, key.file))
                 .ok()
@@ -510,17 +538,18 @@ impl Vfs {
             };
             // A held host (ADR-090) keeps them until it is released.
             let held = self.data().held();
-            let action = match (opts.repair, opts.orphans) {
+            let action = match (unknown, opts.repair, opts.orphans) {
+                (Err(error), ..) => Action::Failed { error },
                 _ if held => Action::Reported,
-                (false, _) | (_, Orphans::Report) => Action::Reported,
-                (true, Orphans::Delete) => match store.delete(key) {
+                (_, false, _) | (_, _, Orphans::Report) => Action::Reported,
+                (_, true, Orphans::Delete) => match store.delete(key) {
                     Ok(_) => Action::Deleted,
                     Err(e) => Action::Failed {
                         error: e.to_string(),
                     },
                 },
-                (true, Orphans::Quarantine) => match self
-                    .quarantine(&claim, old_path(&previous, key.file), opts, false)
+                (Ok(claim), true, Orphans::Quarantine) => match self
+                    .quarantine(claim, old_path(&previous, key.file), opts, false)
                     .await
                 {
                     Ok(to) => Action::Quarantined { to },

@@ -451,6 +451,10 @@ impl DataNode {
     }
 
     pub(crate) fn lists(&self, store: StoreId, key: ObjectKey) -> NestResult<bool> {
+        #[cfg(debug_assertions)]
+        if self.failing_list.lock().take_if(|k| *k == key).is_some() {
+            return Err(NestError::Io("a read that fails".into()));
+        }
         self.with_reader(|c| query::has_live_replica(c, key.file, key.generation, store))
             .map_err(|e| NestError::Io(e.to_string()))
     }

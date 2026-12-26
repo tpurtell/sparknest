@@ -781,12 +781,18 @@ impl Node {
             .await?;
         // Still pending then: the next start finds them, also where a move
         // that got no answer left them.
-        anyhow::ensure!(
-            report.unsaved() == 0,
-            "{} objects unknown to the cluster could not be saved to /.lost+found; \
-             the recovery goes on at the next start",
-            report.unsaved()
-        );
+        let unsaved = report.unsaved();
+        for (key, why) in &unsaved {
+            let object = data.store().path(*key);
+            tracing::error!(object = %object.display(), why, "recovery: could not save this object, which the cluster does not know; this host does not serve until it is dealt with. If it stays: repair what keeps it from being read, or move the file to a safe place outside the store. The recovery then goes on by itself");
+        }
+        if let Some((key, why)) = unsaved.first() {
+            anyhow::bail!(
+                "{} objects unknown to the cluster could not be saved to /.lost+found, the first is {}: {why}. The recovery goes on at the next start",
+                unsaved.len(),
+                data.store().path(*key).display()
+            );
+        }
         tracing::info!(
             objects = report.objects,
             findings = report.findings.len(),
