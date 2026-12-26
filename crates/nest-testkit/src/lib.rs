@@ -170,7 +170,23 @@ impl TestCluster {
         // Off, or files tests count the copies of would get more by
         // themselves; `small_files.rs` turns it on.
         c.small_files(Some(0)).await;
+        // Exercise the same integration suites on both sides of the
+        // rolling-upgrade boundary without changing production timing.
+        if std::env::var_os("NEST_TEST_ACTIVATE_LISTINGS").is_some() {
+            c.activate_listings().await;
+        }
         c
+    }
+
+    pub async fn activate_listings(&self) {
+        let leader = self.wait_leader().await;
+        let index = self.node(leader).meta.activate_listings().await.unwrap();
+        for node in self.nodes.values() {
+            node.meta.wait_applied(index).await.unwrap();
+            assert!(
+                nest_meta::query::listing_ids_enabled(&node.meta.open_reader().unwrap()).unwrap()
+            );
+        }
     }
 
     /// Set the size limit (MiB) of files kept on every fabric host, on all

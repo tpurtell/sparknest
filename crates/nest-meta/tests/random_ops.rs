@@ -174,12 +174,7 @@ fn to_command(db: &mut Db, op: &Op) -> Option<Command> {
         }
         Op::Retire(f, s) => {
             let a = pick_file(db, f)?;
-            Command::RetireReplica {
-                file: a.id,
-                generation: a.generation,
-                store: node(s).live_store(),
-                allow_last: false,
-            }
+            query::retirement(&db.c, a.id, a.generation, node(s).live_store(), false).unwrap()
         }
         Op::Seal(f, s) => Command::Seal {
             file: pick_file(db, f)?.id,
@@ -261,7 +256,11 @@ proptest! {
     fn invariants_and_determinism(ops in proptest::collection::vec(op(), 1..120)) {
         let mut a = Db::new();
         let mut log = Vec::new();
-        for op in &ops {
+        for (i,op) in ops.iter().enumerate() {
+            if i == ops.len()/2 {
+                a.ok(Command::EnableListingIds);
+                log.push(Command::EnableListingIds);
+            }
             if let Some(cmd) = to_command(&mut a, op) {
                 let (r, _) = a.run(cmd.clone());
                 // Owned files never have replicas; stable regular files keep

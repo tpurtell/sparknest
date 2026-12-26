@@ -76,7 +76,6 @@ enum MetaReq {
     /// Make the log durable up to this entry (once it is here).
     Sync(crate::LogId),
     ListingSupport,
-    ActivateListings,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,8 +91,6 @@ enum MetaResp {
     Failed(String),
     Synced,
     ListingSupport,
-    ListingsActive(u64),
-    Legacy,
 }
 
 pub struct MetaNode {
@@ -113,7 +110,6 @@ pub struct MetaNode {
 }
 
 struct MetaService {
-    node: std::sync::Weak<MetaNode>,
     raft: Raft,
     log: LogStore,
     /// How long a Sync waits for the entry to arrive.
@@ -126,7 +122,6 @@ struct MetaService {
 impl Handler for MetaService {
     fn call(&self, _peer: NodeId, body: Bytes) -> BoxFuture<'static, Result<Bytes, String>> {
         let raft = self.raft.clone();
-        let node = self.node.clone();
         let lease_ms = self.lease_ms;
         let log = self.log.clone();
         let sync_wait = self.sync_wait;
@@ -149,16 +144,6 @@ impl Handler for MetaService {
             };
             let resp = match req {
                 MetaReq::ListingSupport => MetaResp::ListingSupport,
-                MetaReq::ActivateListings => {
-                    let node = node.upgrade().ok_or("stopped")?;
-                    match node.activate_listings().await {
-                        Ok(index) => MetaResp::ListingsActive(index),
-                        Err(e) => {
-                            tracing::debug!(%e, "listing IDs not activated");
-                            MetaResp::Legacy
-                        }
-                    }
-                }
                 MetaReq::Propose(_) if stale_leader => MetaResp::NoQuorum,
                 MetaReq::Propose(r) => match raft.client_write(r).await {
                     Ok(w) => MetaResp::Written {
@@ -281,6 +266,15 @@ impl MetaNode {
             incarnation.clone(),
             lead.legacy.clone(),
         );
+        rpc.register(
+            service::META,
+            Arc::new(MetaService {
+                raft: raft.clone(),
+                log: log_handle,
+                sync_wait: cfg.propose_deadline,
+                lease_ms: cfg.election_max_ms,
+            }),
+        );
         // Every member with an address is dialled there, off-grid hosts
         // included (ADR-071): a learner never gets Raft appends, so this is
         // how the others learn where it is. A member whose address is
@@ -323,16 +317,26 @@ impl MetaNode {
             lead,
             membership_change: tokio::sync::Mutex::new(()),
         });
-        node.rpc.register(
-            service::META,
-            Arc::new(MetaService {
-                node: Arc::downgrade(&node),
-                raft: node.raft.clone(),
-                log: log_handle,
-                sync_wait: node.cfg.propose_deadline,
-                lease_ms: node.cfg.election_max_ms,
-            }),
-        );
+        // A slow/offline member must never delay individual loss reports.
+        let weak = Arc::downgrade(&node);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(180)).await;
+                let Some(node) = weak.upgrade() else { return };
+                if node.listings_active().unwrap_or(false) {
+                    return;
+                }
+                if node.leader() == Some(node.id()) {
+                    match node.activate_listings().await {
+                        Ok(_) => {
+                            tracing::info!("replica listing identities activated");
+                            return;
+                        }
+                        Err(e) => tracing::debug!(%e, "deferring replica listing activation"),
+                    }
+                }
+            }
+        });
         leadership::watch_leader(&node);
         leadership::watch_preferred(&node);
         Ok(node)
@@ -416,7 +420,8 @@ impl MetaNode {
                 self.rpc.set_peer(NodeId(*id), a);
             }
             if !have.contains(id) {
-                self.check_admission(NodeId(*id)).await?;
+                // Recovery reinstates the prior voters, including hosts
+                // that have not booted yet. This is not a fresh admission.
                 self.raft.add_learner(*id, n.clone(), false).await?;
             }
         }
@@ -714,52 +719,31 @@ impl MetaNode {
         }
     }
 
-    async fn listing_rpc(&self, peer: NodeId, req: MetaReq) -> Option<MetaResp> {
-        let body = nest_rpc::encode(&req).ok()?.into();
-        let reply = self
+    // None is an absent peer, Some(false) a peer that rejected the RPC.
+    // Admission permits add-before-start, activation needs positive proof.
+    async fn listing_support(&self, peer: NodeId) -> Option<bool> {
+        let body = nest_rpc::encode(&MetaReq::ListingSupport).ok()?.into();
+        match self
             .rpc
             .call(peer, service::META, body, Duration::from_secs(2))
             .await
-            .ok()?;
-        nest_rpc::decode(&reply).ok()
-    }
-
-    /// Older leaders do not understand this RPC. No new command is sent
-    /// through normal proposal forwarding, including on leader changes.
-    pub async fn ensure_listing_ids(&self) -> bool {
-        if self.listings_active().unwrap_or(false) {
-            return true;
+        {
+            Ok(reply) => Some(matches!(
+                nest_rpc::decode(&reply),
+                Ok(MetaResp::ListingSupport)
+            )),
+            Err(nest_rpc::RpcError::Remote(_)) => Some(false),
+            Err(_) => None,
         }
-        let Some(leader) = self.leader() else {
-            return false;
-        };
-        let Some(MetaResp::ListingsActive(index)) =
-            self.listing_rpc(leader, MetaReq::ActivateListings).await
-        else {
-            return false;
-        };
-        self.wait_applied(index).await.is_ok() && self.listings_active().unwrap_or(false)
     }
 
     fn listings_active(&self) -> rusqlite::Result<bool> {
         nest_meta::query::listing_ids_enabled(&self.open_reader()?)
     }
 
-    async fn require_support(&self, peer: NodeId) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(
-                self.listing_rpc(peer, MetaReq::ListingSupport).await,
-                Some(MetaResp::ListingSupport)
-            ),
-            "cannot confirm replica listing support on {peer}"
-        );
-        Ok(())
-    }
-
-    // Serialize admission and the capability census on the leader. A
-    // replica applying a different membership cannot reuse a stale probe.
-    async fn activate_listings(&self) -> anyhow::Result<u64> {
-        let _guard = self.membership_change.lock().await;
+    /// Leader-only. Probe before taking the admission lock, then recheck
+    /// membership under the lock before committing the one-way transition.
+    pub async fn activate_listings(&self) -> anyhow::Result<u64> {
         let (read, _) = self.raft.get_read_log_id(ReadPolicy::ReadIndex).await?;
         self.wait_applied(read.index()).await?;
         if self.listings_active()? {
@@ -770,7 +754,15 @@ impl MetaNode {
             .nodes()
             .map(|(id, _)| NodeId(*id))
             .filter(|id| *id != self.id());
-        futures::future::try_join_all(peers.map(|peer| self.require_support(peer))).await?;
+        futures::future::try_join_all(peers.map(|peer| async move {
+            anyhow::ensure!(
+                self.listing_support(peer).await == Some(true),
+                "cannot confirm listing support on {peer}"
+            );
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
+        let _guard = self.membership_change.try_lock()?;
         anyhow::ensure!(
             self.metrics().membership_config == members,
             "membership changed"
@@ -791,7 +783,10 @@ impl MetaNode {
         let (read, _) = self.raft.get_read_log_id(ReadPolicy::ReadIndex).await?;
         self.wait_applied(read.index()).await?;
         if self.listings_active()? {
-            self.require_support(id).await?;
+            anyhow::ensure!(
+                self.listing_support(id).await != Some(false),
+                "host {id} rejected listing support probe"
+            );
         }
         Ok(())
     }

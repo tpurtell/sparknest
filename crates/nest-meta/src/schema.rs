@@ -3,9 +3,10 @@
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
-/// Bumped whenever the schema changes. Snapshots carry the version so a node
-/// never installs a snapshot it cannot read.
+/// Highest supported database version. Schema 4 is opt-in through Raft,
+/// with a distinct snapshot ID key to fence older readers.
 pub const SCHEMA_VERSION: i64 = 4;
+const BASE_VERSION: i64 = 3;
 
 /// Migrations from version N to N+1, applied in order at open.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -35,22 +36,20 @@ CREATE TABLE IF NOT EXISTS groups (
 ) WITHOUT ROWID;
 "#,
     ),
-    (
-        3,
-        r#"
+];
+
+/// 3 -> 4, run by the replicated activation entry, never at start.
+const LISTINGS: &str = r#"
 -- All pre-activation listings start at zero. The replicated barrier
 -- creates the counter, so differing upgrade dates cannot affect it.
 ALTER TABLE replicas ADD COLUMN listing INTEGER NOT NULL DEFAULT 0;
 CREATE TRIGGER stamp_listing AFTER INSERT ON replicas
-WHEN EXISTS (SELECT 1 FROM kv WHERE k='listing_id')
 BEGIN
     UPDATE kv SET v=v+1 WHERE k='listing_id';
     UPDATE replicas SET listing=(SELECT v FROM kv WHERE k='listing_id')
       WHERE file=NEW.file AND gen=NEW.gen AND store=NEW.store;
 END;
-"#,
-    ),
-];
+"#;
 
 const SCHEMA: &str = r#"
 CREATE TABLE files (
@@ -201,12 +200,12 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         0 => {
             let all: String = MIGRATIONS.iter().map(|(_, m)| *m).collect();
             conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA} {all} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA} {all} PRAGMA user_version = {BASE_VERSION}; COMMIT;"
             ))?;
             Ok(())
         }
-        SCHEMA_VERSION => Ok(()),
-        v if v > 0 && v < SCHEMA_VERSION => {
+        BASE_VERSION | SCHEMA_VERSION => Ok(()),
+        v if v > 0 && v < BASE_VERSION => {
             for (from, sql) in MIGRATIONS.iter().filter(|(f, _)| *f >= v) {
                 conn.execute_batch(&format!(
                     "BEGIN; {sql} PRAGMA user_version = {}; COMMIT;",
@@ -224,16 +223,14 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
-/// While older members may still receive a snapshot, export the actual
-/// v3 schema. Only called on the private VACUUM output, never live state.
-pub fn prepare_snapshot(conn: &Connection) -> rusqlite::Result<()> {
-    if !crate::query::listing_ids_enabled(conn)? {
-        conn.execute_batch(
-            "BEGIN; DROP TRIGGER stamp_listing;
-            ALTER TABLE replicas DROP COLUMN listing; PRAGMA user_version=3; COMMIT;",
-        )?;
+pub(crate) fn enable_listings(c: &Connection) -> rusqlite::Result<()> {
+    if crate::query::listing_ids_enabled(c)? {
+        return Ok(());
     }
-    Ok(())
+    c.execute_batch(LISTINGS)?;
+    c.execute_batch(&format!(
+        "PRAGMA user_version = {SCHEMA_VERSION}; INSERT INTO kv (k,v) VALUES ('listing_id',0);"
+    ))
 }
 
 #[cfg(test)]
@@ -255,7 +252,7 @@ mod tests {
         let v: i64 = c
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(v, BASE_VERSION);
         c.execute("INSERT INTO backups (name, store, created, selector, files, bytes) VALUES ('b', 1, 0, 's', 0, 0)", []).unwrap();
         let probe: i64 = c
             .query_row("SELECT v FROM kv WHERE k = 'probe'", [], |r| r.get(0))

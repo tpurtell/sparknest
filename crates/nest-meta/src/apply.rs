@@ -148,7 +148,7 @@ fn exec(c: &Connection, cmd: &Command, fx: &mut Vec<Effect>) -> R<Reply> {
             store,
         } => publish_replica(c, *file, *generation, *store, fx),
         Command::EnableListingIds => {
-            c.execute("INSERT OR IGNORE INTO kv (k,v) VALUES ('listing_id',0)", [])?;
+            crate::schema::enable_listings(c)?;
             Ok(Reply::Done)
         }
         Command::RetireListing {
@@ -158,10 +158,13 @@ fn exec(c: &Connection, cmd: &Command, fx: &mut Vec<Effect>) -> R<Reply> {
             allow_last,
             listing,
         } => {
+            if !query::listing_ids_enabled(c)? {
+                return err(NestError::Stale);
+            }
             let Some(actual) = query::listing(c, *file, *generation, *store)? else {
                 return err(NestError::NotFound);
             };
-            if !query::listing_ids_enabled(c)? || actual != *listing {
+            if actual != *listing {
                 return err(NestError::Stale);
             }
             retire_replica(c, *file, *generation, *store, *allow_last, fx)
@@ -1525,11 +1528,19 @@ fn adopt_store(c: &Connection, from: StoreId, into: StoreId, fx: &mut Vec<Effect
             "{clash} files have a copy in both stores already"
         )));
     }
-    // One stamp for the whole adoption, independent of SQLite row order.
-    c.prepare_cached("UPDATE kv SET v=v+1 WHERE k='listing_id'")?
-        .execute([])?;
-    c.prepare_cached("UPDATE replicas SET store = ?2, listing=COALESCE((SELECT v FROM kv WHERE k='listing_id'),0) WHERE store = ?1")?
-        .execute(params![from.0 as i64, into.0 as i64])?;
+    let (f, t) = (from.0 as i64, into.0 as i64);
+    if query::listing_ids_enabled(c)? {
+        let n = kv_next(c, "listing_id")? + 1;
+        c.execute(
+            "UPDATE replicas SET store = ?2, listing = ?3 WHERE store = ?1",
+            params![f, t, n],
+        )?;
+    } else {
+        c.execute(
+            "UPDATE replicas SET store = ?2 WHERE store = ?1",
+            params![f, t],
+        )?;
+    }
     c.prepare_cached("DELETE FROM stores WHERE id = ?1")?
         .execute(params![from.0 as i64])?;
     fx.push(Effect::StoreAdopted { from, into });

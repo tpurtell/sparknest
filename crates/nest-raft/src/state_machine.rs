@@ -238,13 +238,25 @@ fn rd_leftovers(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+// Old code checks for snapshot_id before touching the live database.
+// Use a distinct key for schema 4 so it refuses the snapshot immediately.
+fn snapshot_key(c: &Connection) -> rusqlite::Result<&'static str> {
+    match c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
+        1..=3 => Ok("snapshot_id"),
+        4 => Ok("snapshot_id_v4"),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 /// Read the snapshot meta and id embedded in a snapshot database file.
 fn snapshot_meta_of(path: &Path) -> rusqlite::Result<Option<(Meta, String)>> {
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let id: Option<String> = c
-        .query_row("SELECT v FROM sm_state WHERE k = 'snapshot_id'", [], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })
+        .query_row(
+            "SELECT v FROM sm_state WHERE k = ?1",
+            [snapshot_key(&c)?],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
         .optional()?
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     let Some(snapshot_id) = id else {
@@ -468,7 +480,6 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
             src.execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
             drop(src);
             let c = Connection::open(&tmp)?;
-            nest_meta::schema::prepare_snapshot(&c)?;
             let (last, _) = read_applied(&c)?;
             let id = format!(
                 "{}-{}-{:08x}",
@@ -476,9 +487,14 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 last.map(|l| l.index()).unwrap_or(0),
                 rand::random::<u32>()
             );
+            // A restored snapshot may still carry the previous format's id.
             c.execute(
-                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('snapshot_id', ?1)",
-                params![id.as_bytes()],
+                "DELETE FROM sm_state WHERE k IN ('snapshot_id','snapshot_id_v4')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO sm_state (k, v) VALUES (?1, ?2)",
+                params![snapshot_key(&c)?, id.as_bytes()],
             )?;
             // Persist WAL mode in the header so a restore keeps the live
             // database in WAL mode.
@@ -656,7 +672,6 @@ async fn delayed_retirement_cannot_remove_a_restored_listing() {
     sm.install_snapshot(&snap.meta, SnapshotFile(incoming))
         .await
         .unwrap();
-    assert_eq!(listing(&sm.db.lock()), 0);
 
     let old = Command::RetireListing {
         file,

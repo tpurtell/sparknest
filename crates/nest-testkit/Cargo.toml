@@ -26,11 +26,12 @@ tracing-subscriber.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+toml.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 nest-api.workspace = true
 nest-push.workspace = true
-nix = { workspace = true, features = ["fs", "user"] }
+nix = { workspace = true, features = ["fs", "user", "signal"] }
 libc.workspace = true
 bytes.workspace = true
 sha2.workspace = true

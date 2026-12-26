@@ -4482,7 +4482,8 @@ impl Placer {
                     for (r, &(file, _, _)) in rs.into_iter().zip(chunk) {
                         match r {
                             Ok(_) | Err(NestError::NotFound) => retired += 1,
-                            Err(_) => kept.push(file),
+                            Err(NestError::Busy(_)) => kept.push(file),
+                            Err(e) => return Err(e),
                         }
                     }
                 }

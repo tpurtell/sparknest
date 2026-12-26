@@ -1329,7 +1329,6 @@ impl DataNode {
     ) -> Option<nest_types::NestResult<Claim>> {
         let k = claim.key();
         let mut stop = self.stopping.subscribe();
-        self.meta().ensure_listing_ids().await;
         let retire = match self
             .with_reader(|c| query::retirement(c, k.file, k.generation, store, allow_last))
         {
@@ -1343,11 +1342,30 @@ impl DataNode {
                 f();
             }
         }
+        let legacy = matches!(retire, nest_meta::Command::RetireReplica { .. });
+        let settle = async {
+            let result = self.meta().propose_settled(retire).await;
+            if legacy && matches!(result, Err(nest_types::NestError::Stale)) {
+                // Activation crossed this request. Only stamp zero can be
+                // the observed pre-activation listing. Never re-read its ID.
+                self.meta()
+                    .propose_settled(nest_meta::Command::RetireListing {
+                        file: k.file,
+                        generation: k.generation,
+                        store,
+                        allow_last,
+                        listing: 0,
+                    })
+                    .await
+            } else {
+                result
+            }
+        };
         tokio::select! {
             biased;
             // Unanswered: this process never touches the key again.
             _ = stop.wait_for(|s| *s) => { std::mem::forget(claim); None },
-            r = self.meta().propose_settled(retire) => {
+            r = settle => {
                 claim.settled();
                 if let Err(e) = &r {
                     tracing::warn!(?k, %store, error = %e, "retiring missing replica failed");

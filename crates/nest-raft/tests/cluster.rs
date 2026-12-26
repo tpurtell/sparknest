@@ -319,7 +319,7 @@ async fn listing_gate_includes_learners_and_survives_restart() {
     m.add_node(NodeId(4), String::new(), false).await.unwrap();
     let follower = &c.nodes[&(leader % 3 + 1)].meta;
     follower.barrier().await.unwrap();
-    assert!(!follower.ensure_listing_ids().await);
+    assert!(m.activate_listings().await.is_err());
     assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
     m.remove_node(NodeId(4)).await.unwrap();
     // Simulate an old but reachable member rejecting an unknown RPC.
@@ -333,16 +333,18 @@ async fn listing_gate_includes_learners_and_survives_restart() {
             }),
         )
         .unwrap();
-    assert!(!follower.ensure_listing_ids().await);
+    assert!(m.activate_listings().await.is_err());
     other.register(nest_rpc::service::META, handler);
-    assert!(follower.ensure_listing_ids().await);
+    m.activate_listings().await.unwrap();
     c.converge().await;
     for n in c.nodes.values() {
         assert!(query::listing_ids_enabled(&n.meta.open_reader().unwrap()).unwrap());
     }
-    assert!(m.add_node(NodeId(4), String::new(), false).await.is_err());
+    m.add_node(NodeId(4), String::new(), false).await.unwrap();
     let id = follower.id().0;
     c.stop(id).await;
-    c.restart(id).await;
-    assert!(c.nodes[&id].meta.ensure_listing_ids().await);
+    // Only reopening the state matters here. Rpc::shutdown signals the
+    // old listener asynchronously, so let the OS pick a fresh port.
+    c.start(id, "127.0.0.1:0".parse().unwrap()).await;
+    assert!(query::listing_ids_enabled(&c.nodes[&id].meta.open_reader().unwrap()).unwrap());
 }

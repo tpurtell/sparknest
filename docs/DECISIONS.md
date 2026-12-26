@@ -4030,13 +4030,16 @@ names the incarnation of the copy at (file, generation, store). A mismatch
 leaves the copy and the object alone. An import or disk finalize can move
 the primary listing it just made in that same batch.
 
-Schema 4 adds a listing stamp. Until activation all stamps are zero, exported
-Raft snapshots use schema 3 and retirement has the old replay risk. On a
-loss report or fsck retirement the leader checks every voter and learner for
-support. If any is old or unreachable the cluster keeps the old protocol.
-Otherwise one replicated entry starts the counter everywhere. An insert or
-store adoption advances it. A repeat publication keeps the existing stamp.
+Every three minutes the leader checks every voter and learner for support.
+If any is old or unreachable, retirement keeps the old replay risk. Hosts
+can step back to 0.10.3 while the database, snapshots and recovery seeds
+are still schema 3. Once all respond positively, one replicated entry
+migrates the schema to 4 and starts the counter everywhere. Existing
+listings start at zero. An insert or store adoption advances the counter.
+A repeat publication keeps the existing stamp.
 
-Upgrade all hosts, including off-grid learners. A migrated local database
-requires a schema 4 reader. After activation, every joining host must be
-reachable for the capability check. Do not downgrade a member in place.
+Activation is irreversible. A distinct snapshot ID key makes 0.10.3
+refuse schema 4 snapshots before restore. Add-before-start still works
+for an offline host, which must start with a supporting build. A host
+that answers the probe but rejects it cannot be added after activation.
+A recovery seed restores the previous voters even when some are offline.
