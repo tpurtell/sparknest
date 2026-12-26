@@ -713,6 +713,63 @@ async fn second_check_waits_for_the_writer(after_start: bool) {
     assert_eq!(read(&c, 1, a.id).await, b"new");
 }
 
+/// Asked to prepare an object for a file that is long finished (as by a
+/// replay of the log) while the metadata cannot be read: that is no reason to
+/// make an empty copy. For a file being written it is done once it can be.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn unreadable_metadata_leaves_no_empty_copy() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let c = TestCluster::start(3).await;
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let n = c.node(3);
+    let st = n.data.store().clone();
+    // Object work waits for a check that is stopped at something to delete.
+    drop(
+        st.create(ObjectKey::new(FileId(1 << 40), Generation(1)))
+            .unwrap(),
+    );
+    let (reached, go) = pause(&st.before_delete);
+    let d = n.data.clone();
+    let check = tokio::spawn(async move { d.reconcile().await });
+    reached.await.unwrap();
+    let create = Command::Create {
+        parent: FileId::ROOT,
+        name: b"done".to_vec(),
+        perm: 0o644,
+        node: NodeId(3),
+        exclusive: true,
+        now: now(),
+    };
+    let Reply::Created(cr) = n.meta.propose(create).await.unwrap() else {
+        panic!("not created")
+    };
+    let finalize = Command::Finalize {
+        file: cr.attr.id,
+        epoch: cr.attr.epoch,
+        size: 10,
+        mtime: now(),
+        now: now(),
+    };
+    n.meta.propose(finalize).await.unwrap();
+    n.data.failing_reads.store(2, SeqCst);
+    go.send(()).unwrap();
+    check.await.unwrap().unwrap();
+    let key = ObjectKey::new(cr.attr.id, cr.attr.generation);
+    c.eventually("both reads failed", Duration::from_secs(5), |c| {
+        c.node(3).data.failing_reads.load(SeqCst) == 0
+    })
+    .await;
+    // Tried again, now with an answer: there is nothing to prepare.
+    let ready = tokio::time::timeout(Duration::from_secs(1), n.data.wait_ready(key));
+    let ready = ready.await.is_ok();
+    assert!(!st.exists(key), "an empty copy of a finished file");
+    assert!(!ready, "ready without being written");
+
+    n.data.failing_reads.store(1, SeqCst);
+    write_and_remove(&c, 3, "next").await.unwrap();
+}
+
 /// Write and remove a file through node `on`; the object goes too.
 async fn write_and_remove(c: &TestCluster, on: u64, name: &str) -> NestResult<()> {
     let v = &c.node(on).vfs;
