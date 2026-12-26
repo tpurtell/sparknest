@@ -405,6 +405,61 @@ async fn repairs_from_two_hosts_do_not_trip_over_each_other() {
     }
 }
 
+/// Files listed on a host that has lost them hold up none of the others,
+/// neither their copying nor their commit (#1356).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn files_nobody_can_serve_do_not_hold_up_the_others() {
+    const WAIT: Duration = Duration::from_secs(20);
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.copy_wait = WAIT;
+    let c = TestCluster::start_with(3, tuning).await;
+    settled(&c, 3).await;
+    let dir = hub(&c).await;
+    // The older files, so first in the pass, and more than are copied at once.
+    let mut lost = Vec::new();
+    for i in 0..20 {
+        let f = file(&c, 2, dir, &format!("lost{i}"), 100).await;
+        let key = nest_store::ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+        std::fs::remove_file(c.node(2).data.store().path(key)).unwrap();
+        lost.push(f);
+    }
+    import_many(&c, 300).await;
+    c.small_files(None).await;
+    let p = &c.node(1).placer;
+    let t = Instant::now();
+    let id = p.repair_small_files();
+    c.eventually("the others are everywhere", WAIT / 2, |c| {
+        [2, 3].iter().all(|n| {
+            let r = c.node(1).meta.open_reader().unwrap();
+            let store = NodeId(*n).live_store();
+            let here: i64 = r
+                .query_row(
+                    "SELECT count(*) FROM replicas WHERE store = ?1 AND state = 1",
+                    [store.0 as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            here >= 300
+        })
+    })
+    .await;
+    println!("the others after {:?}", t.elapsed());
+    assert!(!p.job(id).unwrap().finished, "it still tries the lost ones");
+    // All of the lost ones together take one wait, not one each.
+    let j = wait_job(&c, id, WAIT * 2).await;
+    println!("the pass took {:?}", t.elapsed());
+    assert!(j.error.is_some(), "{j:?}");
+    // n1 has the others, and n2 is listed with the lost ones.
+    for (host, want) in [("n1", (0, 20)), ("n2", (300, 0)), ("n3", (300, 20))] {
+        let h = &j.hosts[host];
+        assert!(h.failed.iter().all(|(f, _)| lost.contains(f)), "{h:?}");
+        assert_eq!((h.done_files, h.failed.len()), want, "{host}");
+    }
+    for f in lost {
+        assert_eq!(on(&c, f), [2]);
+    }
+}
+
 /// A small file replaced by a large one between the plan and the copy is
 /// not copied: the plan's room and the group's size did not count it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

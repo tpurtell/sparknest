@@ -37,6 +37,7 @@ pub fn fast_tuning() -> Tuning {
             rpc_timeout: Duration::from_secs(3),
             passthrough: nest_data::Passthrough::Always,
             restart_wait: nest_data::vfs::RESTART_WAIT,
+            copy_wait: nest_data::vfs::COPY_RECOVERY_WAIT,
         },
         lease: Duration::from_millis(800),
         mount: false,

@@ -55,6 +55,8 @@ pub struct VfsConfig {
     /// only it holds wait for it until then (ADR-099). Not in node.toml:
     /// tests shorten it.
     pub restart_wait: Duration,
+    /// How long a copy keeps trying when no source can serve it right now.
+    pub copy_wait: Duration,
 }
 
 /// Above what a restart takes (1 to 11 s measured), and the longest a host
@@ -92,6 +94,7 @@ impl Default for VfsConfig {
             rpc_timeout: Duration::from_secs(10),
             passthrough: Passthrough::Always,
             restart_wait: RESTART_WAIT,
+            copy_wait: COPY_RECOVERY_WAIT,
         }
     }
 }
@@ -467,10 +470,10 @@ pub struct Vfs {
     settings: Mutex<(std::time::Instant, HashMap<String, u64>)>,
 }
 
+/// How long a copy keeps trying when no source can serve it right now.
+pub const COPY_RECOVERY_WAIT: Duration = Duration::from_secs(120);
 /// How long a read of the settings stays fresh: a change applies on every
 /// host within this.
-/// How long a copy keeps trying when no source can serve it right now.
-const COPY_RECOVERY_WAIT: Duration = Duration::from_secs(120);
 const SETTINGS_TTL: Duration = Duration::from_secs(1);
 
 fn io(e: std::io::Error) -> NestError {
@@ -3696,7 +3699,7 @@ impl Vfs {
         let a = self.copyable(file, None)?;
         let key = ObjectKey::new(file, a.generation);
         let claim = self.d.claim(target, &dest, key).await;
-        match self.stage_copy(&a, claim, target, copied).await? {
+        match self.stage_copy(&a, claim, target, copied, true).await? {
             Some(staged) => self.publish(vec![staged]).await.pop().expect("one"),
             None => Ok(0),
         }
@@ -3753,7 +3756,9 @@ impl Vfs {
     /// size it was planned with, and refused if it has another by now. A
     /// result per file, in order; `None` for those `stop` came too early
     /// for. A file somebody else is copying there is left to them, then
-    /// looked at again.
+    /// looked at again. Each file is tried once: waiting for a source here
+    /// would hold up the others' commit and the disk's transfers, so the
+    /// caller tries again later (`copy_wait`).
     pub async fn replicate_together(
         &self,
         files: Vec<(FileId, u64, Arc<AtomicU64>)>,
@@ -3819,7 +3824,7 @@ impl Vfs {
                     }
                 };
                 let mut r = tokio::select! {
-                    r = self.stage_copy(&a, claim, target, &copied) => r,
+                    r = self.stage_copy(&a, claim, target, &copied, false) => r,
                     _ = stopped => return None,
                 };
                 if let Ok(Some(s)) = &mut r {
@@ -3848,13 +3853,15 @@ impl Vfs {
     }
 
     /// Copy `a`'s generation into `target`, where its object is claimed,
-    /// without publishing it; `None` if a live copy is there already.
+    /// without publishing it; `None` if a live copy is there already. With
+    /// `wait`, as long as `copy_wait` for a source that can serve it.
     async fn stage_copy(
         &self,
         a: &FileAttr,
         claim: Claim,
         target: nest_types::StoreId,
         copied: &Arc<AtomicU64>,
+        wait: bool,
     ) -> NestResult<Option<Staged>> {
         let object = Arc::new(claim);
         // A held host keeps what nothing lists (ADR-090).
@@ -3895,8 +3902,12 @@ impl Vfs {
             None
         };
         if found == Found::Nothing {
-            self.fetch_counting(a, object.dest(), Some(&object), copied)
-                .await?;
+            let (dest, claim) = (object.dest(), Some(&object));
+            if wait {
+                self.fetch_counting(a, dest, claim, copied).await?;
+            } else {
+                self.fetch_once(a, dest, claim, copied).await?;
+            }
         }
         Ok(Some(Staged {
             object,
@@ -3989,8 +4000,7 @@ impl Vfs {
     /// no source can serve it right now (their leases lapsed while the
     /// cluster could not confirm, a leader changing), it tries again until
     /// the cluster's read recovery wait is spent, as reads do (ADR-056):
-    /// a burst of traffic then delays a copy instead of skipping it. Copies
-    /// wait at least `COPY_RECOVERY_WAIT`.
+    /// a burst of traffic then delays a copy instead of skipping it.
     async fn fetch_counting(
         &self,
         a: &FileAttr,
@@ -4003,16 +4013,12 @@ impl Vfs {
         loop {
             match self.fetch_once(a, dest, claim, copied).await {
                 Err(e @ NestError::Unavailable(_)) => {
-                    // Copies are not waited on by a reader: they ride out
-                    // longer than reads (a flood can hold leases off for
-                    // a minute or two).
-                    let d = *deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now()
-                            + Duration::from_millis(self.setting(Setting::ReadRecoveryWait))
-                                .max(COPY_RECOVERY_WAIT)
-                    });
+                    let d = *deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + self.copy_wait());
                     let now = tokio::time::Instant::now();
                     if now >= d {
+                        tracing::warn!(file = a.id.0, generation = a.generation.0, error = %e,
+                            "copy failed from every source");
                         return Err(e);
                     }
                     tracing::debug!(file = a.id.0, error = %e, "no source could serve a copy; retrying");
@@ -4027,6 +4033,13 @@ impl Vfs {
                 r => return r,
             }
         }
+    }
+
+    /// How long a copy tries again when no source can serve it. Copies are
+    /// not waited on by a reader: they ride out longer than reads (a flood
+    /// can hold leases off for a minute or two).
+    pub fn copy_wait(&self) -> Duration {
+        Duration::from_millis(self.setting(Setting::ReadRecoveryWait)).max(self.cfg.copy_wait)
     }
 
     async fn fetch_once(
@@ -4086,7 +4099,8 @@ impl Vfs {
                 }
             }
         }
-        tracing::warn!(file = a.id.0, generation = a.generation.0, tried = %tried.join("; "),
+        // Whoever gives the file up says so once: this may be tried again.
+        tracing::debug!(file = a.id.0, generation = a.generation.0, tried = %tried.join("; "),
             "copy failed from every source");
         Err(last)
     }

@@ -211,6 +211,8 @@ pub struct Placer {
     pub(crate) small_dirty: Arc<tokio::sync::Notify>,
     /// Held by a pass over the small files.
     pub(crate) small_pass: tokio::sync::Mutex<()>,
+    /// Small files the leader leaves alone for a while.
+    pub(crate) small_failed: Mutex<crate::small::Failures>,
 }
 
 /// The leader has metadata backups written this often (ADR-090).
@@ -362,6 +364,7 @@ impl Placer {
             dirty: Arc::new(tokio::sync::Notify::new()),
             small_dirty: Arc::new(tokio::sync::Notify::new()),
             small_pass: tokio::sync::Mutex::new(()),
+            small_failed: Mutex::default(),
         });
         // Automatic rules: any settled content marks them dirty; the leader
         // reconciles after writes go quiet (debounced per pass, not per file).

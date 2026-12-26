@@ -3864,6 +3864,14 @@ model by size leaves each small file on one host like any other.
    the next plans without it. It is not listed as a job and logs one line
    when it copied something. A pass with nothing to do reads the metadata
    once and commits nothing.
+   **A file no source can serve holds up no other** (2026-12-26, CuteAFD
+   #1356: 21 files listed in an archive that had lost them kept every copy
+   slot for two minutes each, in every pass). A replicate job tries each
+   small file once, then those that failed again after all the others, for
+   two minutes together and with no slot or commit held meanwhile. The
+   leader leaves a file that still failed out of its own passes for 10
+   minutes, then twice as long each time up to 6 hours, unless its content
+   or its holders change. A repair somebody asks for tries them all.
 3. **Room first.** A host that would be left with less than 64 GiB or 5%
    free gets none. The rule only adds copies; it never makes room.
 4. **Nothing sparknest runs removes them.** Plans treat the copies as

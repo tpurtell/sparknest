@@ -13,12 +13,12 @@ use crate::admin::{self, AdminReq, AdminResp};
 use crate::placer::{ClusterJob, NodeStatus, Placer, Target, now_ms, room_kept, semver};
 use crate::selector::{Entry, Manifest};
 use nest_meta::query::{self, HeldFile};
-use nest_types::{FileId, NestError, NestResult, NodeId, Setting, StoreId};
+use nest_types::{FileId, Generation, NestError, NestResult, NodeId, Setting, StoreId};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The tree the rule covers: the Hugging Face hub.
 pub const HUB: &str = "/hf-home/hub";
@@ -34,6 +34,10 @@ const GATHER: Duration = Duration::from_secs(10);
 const SWEEP: Duration = Duration::from_secs(600);
 /// Copies per host at once.
 const PARALLEL: usize = 8;
+/// A file that could not be copied is left out of the leader's own passes
+/// this long, then twice as long each time, up to `LONGEST_PAUSE`.
+const FIRST_PAUSE: Duration = SWEEP;
+const LONGEST_PAUSE: Duration = Duration::from_secs(6 * 3600);
 
 fn sql(e: rusqlite::Error) -> NestError {
     NestError::Io(format!("metadata: {e}"))
@@ -278,15 +282,32 @@ impl Placer {
     }
 
     /// Make every copy that can be made now, as part of `job`. Returns the
-    /// copies that failed, and why.
-    async fn fill_small(self: &Arc<Self>, job: &Mutex<ClusterJob>) -> NestResult<Vec<String>> {
+    /// copies that failed, and why. With `all`, also of files that failed
+    /// a while ago.
+    async fn fill_small(
+        self: &Arc<Self>,
+        job: &Mutex<ClusterJob>,
+        all: bool,
+    ) -> NestResult<Vec<String>> {
         let _one = self.small_pass.lock().await;
         let status = self.status().await?;
         let up: Vec<(NodeId, String)> = answering(&status)
             .map(|s| (s.node, s.name.clone()))
             .collect();
         let me = self.clone();
-        let work = blocking(move || me.small_work(&status, me.small_held()?.iter())).await?;
+        let (held, work) = blocking(move || {
+            let mut held = me.small_held()?;
+            let mut failures = me.small_failed.lock();
+            failures.keep(&held);
+            if !all {
+                let now = Instant::now();
+                held.retain(|f| failures.due(f, now));
+            }
+            drop(failures);
+            let work = me.small_work(&status, held.iter())?;
+            Ok((held, work))
+        })
+        .await?;
         if work.copies.is_empty() {
             return Ok(Vec::new());
         }
@@ -298,7 +319,19 @@ impl Placer {
             }
         }));
         tokio::select! {
-            r = copies => Ok(r.into_iter().flatten().collect()),
+            r = copies => {
+                let failed: HashSet<FileId> = job
+                    .lock()
+                    .copy_parts
+                    .iter()
+                    .flat_map(|(_, p)| p.failed.iter().map(|(f, _)| *f))
+                    .collect();
+                let mut failures = self.small_failed.lock();
+                for f in held.iter().filter(|f| failed.contains(&f.file)) {
+                    failures.note(f, Instant::now());
+                }
+                Ok(r.into_iter().flatten().collect())
+            }
             // A replication waits for its target to come back, and each
             // file two minutes for its source: end the pass instead. The
             // next one plans without that host.
@@ -338,7 +371,7 @@ impl Placer {
         let (id, job) = self.new_job("replicate small files".into());
         let me = self.clone();
         tokio::spawn(async move {
-            let r = me.fill_small(&job).await;
+            let r = me.fill_small(&job, true).await;
             let r = r.and_then(|failed| crate::placer::ended(&failed));
             let mut j = job.lock();
             j.finished = true;
@@ -391,6 +424,59 @@ impl Placer {
     }
 }
 
+/// Files that could not be copied, such as those whose only listed copy is
+/// not there: when the leader tries each again. A file that is rewritten
+/// or gets another holder starts afresh.
+#[derive(Default)]
+pub(crate) struct Failures(HashMap<FileId, Failure>);
+
+struct Failure {
+    generation: Generation,
+    stores: Vec<StoreId>,
+    pause: Duration,
+    until: Instant,
+}
+
+impl Failure {
+    fn is_for(&self, f: &HeldFile) -> bool {
+        self.generation == f.generation && self.stores == f.stores
+    }
+}
+
+impl Failures {
+    fn note(&mut self, f: &HeldFile, now: Instant) {
+        let pause = match self.0.get(&f.file) {
+            Some(x) if x.is_for(f) => (x.pause * 2).min(LONGEST_PAUSE),
+            _ => FIRST_PAUSE,
+        };
+        self.0.insert(
+            f.file,
+            Failure {
+                generation: f.generation,
+                stores: f.stores.clone(),
+                pause,
+                until: now + pause,
+            },
+        );
+    }
+
+    fn due(&self, f: &HeldFile, now: Instant) -> bool {
+        self.0
+            .get(&f.file)
+            .is_none_or(|x| !x.is_for(f) || now >= x.until)
+    }
+
+    /// Forget all but the files `held` as they are now.
+    fn keep(&mut self, held: &[HeldFile]) {
+        if self.0.is_empty() {
+            return;
+        }
+        let held: HashMap<FileId, &HeldFile> = held.iter().map(|f| (f.file, f)).collect();
+        self.0
+            .retain(|f, x| held.get(f).is_some_and(|h| x.is_for(h)));
+    }
+}
+
 #[derive(Default)]
 struct Work {
     copies: Vec<(Target, Manifest)>,
@@ -437,7 +523,7 @@ pub(crate) async fn auto_small_files(p: std::sync::Weak<Placer>) {
             continue;
         }
         let job = Mutex::new(ClusterJob::default());
-        let r = p.fill_small(&job).await;
+        let r = p.fill_small(&job, false).await;
         let (made, hosts) = {
             let j = job.lock();
             let made: u64 = j.copy_parts.iter().map(|(_, p)| p.done_files).sum();
@@ -462,7 +548,41 @@ pub(crate) async fn auto_small_files(p: std::sync::Weak<Placer>) {
 
 #[cfg(test)]
 mod tests {
-    use super::passes_over;
+    use super::*;
+
+    #[test]
+    fn a_file_that_fails_waits_longer_each_time_until_it_changes() {
+        let t = Instant::now();
+        let mut f = HeldFile {
+            file: FileId(7),
+            generation: Generation(1),
+            size: 5,
+            stores: vec![StoreId(2)],
+        };
+        let mut x = Failures::default();
+        assert!(x.due(&f, t));
+        x.note(&f, t);
+        assert!(!x.due(&f, t + FIRST_PAUSE / 2));
+        assert!(x.due(&f, t + FIRST_PAUSE));
+        x.note(&f, t);
+        assert!(!x.due(&f, t + FIRST_PAUSE));
+        assert!(x.due(&f, t + FIRST_PAUSE * 2));
+        for _ in 0..20 {
+            x.note(&f, t);
+        }
+        assert!(x.due(&f, t + LONGEST_PAUSE));
+        // Another holder, or another content: at once, and from the start.
+        f.stores.push(StoreId(3));
+        assert!(x.due(&f, t));
+        x.note(&f, t);
+        assert!(x.due(&f, t + FIRST_PAUSE));
+        x.keep(std::slice::from_ref(&f));
+        assert_eq!(x.0.len(), 1);
+        f.generation = Generation(2);
+        assert!(x.due(&f, t));
+        x.keep(&[f]);
+        assert!(x.0.is_empty());
+    }
 
     #[test]
     fn older_and_nearly_full_hosts_get_no_copies() {

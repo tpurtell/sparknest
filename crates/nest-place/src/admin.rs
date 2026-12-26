@@ -814,22 +814,53 @@ impl Admin {
                 .partition(|(_, size)| *size <= TOGETHER_MAX);
             // Small files share their metadata commits: one each would be
             // tens of thousands of log entries for a hub's worth of them.
-            for group in together(&small) {
+            // One that no source can serve now is tried again after all the
+            // others, so it holds none of them up.
+            let mut todo = small;
+            let mut until = None;
+            let mut pause = Duration::from_secs(1);
+            loop {
+                let mut again = Vec::new();
+                for group in together(&todo) {
+                    if progress.lock().cancelled {
+                        break;
+                    }
+                    let files: Vec<_> = group
+                        .iter()
+                        .map(|(f, size)| (*f, *size, counter()))
+                        .collect();
+                    let r = vfs
+                        .replicate_together(files, target, parallel, || progress.lock().cancelled)
+                        .await;
+                    for ((f, size), r) in group.iter().zip(r) {
+                        match r {
+                            Some(Err(e @ NestError::Unavailable(_))) => again.push((*f, *size, e)),
+                            Some(r) => done(*f, *size, r),
+                            None => {}
+                        }
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                let until = *until.get_or_insert_with(|| now + vfs.copy_wait());
+                // Nor does waiting help while the target itself is away.
+                if again.is_empty() || now >= until || vfs.data().store_for(target).is_none() {
+                    for (f, size, e) in again {
+                        done(f, size, Err(e));
+                    }
+                    break;
+                }
+                let next = (now + pause).min(until);
+                pause = (pause * 2).min(Duration::from_secs(15));
+                while tokio::time::Instant::now() < next && !progress.lock().cancelled {
+                    tokio::time::sleep_until(
+                        next.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+                    )
+                    .await;
+                }
                 if progress.lock().cancelled {
                     break;
                 }
-                let files: Vec<_> = group
-                    .iter()
-                    .map(|(f, size)| (*f, *size, counter()))
-                    .collect();
-                let r = vfs
-                    .replicate_together(files, target, parallel, || progress.lock().cancelled)
-                    .await;
-                for ((f, size), r) in group.iter().zip(r) {
-                    if let Some(r) = r {
-                        done(*f, *size, r);
-                    }
-                }
+                todo = again.into_iter().map(|(f, size, _)| (f, size)).collect();
             }
             futures::stream::iter(large)
                 .map(|(f, size)| {
