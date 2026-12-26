@@ -960,8 +960,10 @@ async fn a_waiting_read_ends_with_its_process_and_with_the_daemon() {
 }
 
 /// Three hosts with a long lease, so that a ping nobody answers hangs for
-/// seconds. The one that will fall silent is not the leader. Returns
-/// (cluster, reader, holder, healthy host).
+/// seconds. The one that will fall silent is not the leader and never stands
+/// for it: only the reader stops hearing it, so the others could elect it,
+/// and then the reader learns of no new copy. Returns (cluster, reader,
+/// holder, healthy host).
 async fn slow_pings(wait: Duration) -> (TestCluster, u64, u64, u64) {
     let mut tuning = nest_testkit::fast_tuning();
     tuning.vfs.restart_wait = wait;
@@ -970,6 +972,7 @@ async fn slow_pings(wait: Duration) -> (TestCluster, u64, u64, u64) {
     let healthy = c.wait_leader().await;
     let reader = healthy % 3 + 1;
     let holder = reader % 3 + 1;
+    c.node(holder).meta.raft().runtime_config().elect(false);
     (c, reader, holder, healthy)
 }
 
