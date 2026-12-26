@@ -155,6 +155,166 @@ async fn a_read_fails_once_the_wait_is_spent() {
     v2.release(fh, None).await;
 }
 
+/// Start a new generation of `f` on `owner`, which has its only copy, as a
+/// write does, and read it on `reader` as soon as that host knows.
+async fn read_as_a_rewrite_starts(
+    c: &TestCluster,
+    f: FileId,
+    owner: u64,
+    reader: u64,
+) -> NestResult<Vec<u8>> {
+    let r = c.node(reader);
+    let (fh, _) = r.vfs.open(f, 0).await.unwrap();
+    let grant = Command::AcquireOwner {
+        file: f,
+        node: NodeId(owner),
+        expect_gen: c.attr(reader, f).unwrap().generation,
+        truncate: false,
+        now: Timestamp::now(),
+    };
+    r.meta.propose(grant).await.unwrap();
+    let got = r.vfs.read(fh, 0, 64).await;
+    r.vfs.release(fh, None).await;
+    got
+}
+
+/// Keep the worker of `owner` that would prepare a rewrite of `f` busy, with
+/// deleting another file, until the sender is dropped.
+async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc::Sender<()> {
+    let v = &c.node(owner).vfs;
+    while file(c, owner, "spare", b"x").await.0 % 8 != f.0 % 8 {
+        v.unlink(FileId::ROOT, b"spare").await.unwrap();
+    }
+    let (busy, is_busy) = tokio::sync::oneshot::channel();
+    let (hold, held) = std::sync::mpsc::channel();
+    let store = c.node(owner).data.store();
+    *store.before_delete.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = busy.send(());
+        let _ = held.recv();
+    }));
+    v.unlink(FileId::ROOT, b"spare").await.unwrap();
+    is_busy.await.unwrap();
+    hold
+}
+
+/// The owner of a file being rewritten moves its copy into place on a worker
+/// of its own, so it may know of the rewrite before the new generation is
+/// there. A read in between, on any host, waits for it, even where reads do
+/// not wait for restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_waits_for_the_owner_to_prepare_a_rewrite() {
+    let c = ready_failing_fast(3).await;
+    let owner = 1;
+    let mut failed = Vec::new();
+    for reader in [2, owner] {
+        let f = file(&c, owner, "weights", b"old bytes").await;
+        let hold = hold_worker(&c, owner, f).await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(hold);
+        });
+        let r = read_as_a_rewrite_starts(&c, f, owner, reader).await;
+        if r.as_deref() != Ok(b"old bytes") {
+            failed.push((reader, r));
+        }
+        let v = &c.node(owner).vfs;
+        v.unlink(FileId::ROOT, b"weights").await.unwrap();
+    }
+    assert!(failed.is_empty(), "(reader, result): {failed:?}");
+}
+
+/// If the owner never gets there, the read fails after one lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_a_rewrite_that_never_settles_fails_after_a_lease() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.lease = Duration::from_secs(2);
+    let c = ready_with(3, tuning).await;
+    let f = file(&c, 1, "weights", b"old bytes").await;
+    let _hold = hold_worker(&c, 1, f).await;
+    let t = Instant::now();
+    let r = read_as_a_rewrite_starts(&c, f, 1, 2).await;
+    let took = t.elapsed();
+    assert_eq!(r, Err(NestError::Stale));
+    assert!(
+        took >= Duration::from_millis(1900),
+        "gave up after {took:?}"
+    );
+    assert!(took < Duration::from_millis(2700), "waited {took:?}");
+}
+
+/// Nor does it get a second lease when the owner goes away and comes back
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_restart_does_not_extend_the_wait_for_a_rewrite() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.lease = Duration::from_secs(4);
+    let c = ready_with(3, tuning).await;
+    let owner = c.wait_leader().await % 3 + 1;
+    let reader = (1..=3)
+        .find(|n| *n != owner && Some(NodeId(*n)) != c.node(owner).meta.leader())
+        .unwrap();
+    let f = file(&c, owner, "weights", b"old bytes").await;
+    let _hold = hold_worker(&c, owner, f).await;
+    let t = Instant::now();
+    let away = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        c.partition(&[reader], &[owner]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        c.heal();
+    };
+    let read = read_as_a_rewrite_starts(&c, f, owner, reader);
+    let (r, ()) = tokio::join!(async { (read.await, t.elapsed()) }, away);
+    assert_eq!(r.0, Err(NestError::Stale));
+    // A lease that began again after the restart would end after 6.5 s.
+    assert!(
+        r.1 >= Duration::from_millis(3900),
+        "gave up after {:?}",
+        r.1
+    );
+    assert!(r.1 < Duration::from_millis(5300), "waited {:?}", r.1);
+}
+
+/// Nor does such a read keep a daemon from ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_waiting_for_a_rewrite_ends_with_the_daemon() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.lease = Duration::from_secs(10);
+    let c = ready_with(3, tuning).await;
+    let f = file(&c, 1, "weights", b"old bytes").await;
+    let _hold = hold_worker(&c, 1, f).await;
+    let ended = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        c.node(2).vfs.end_waits();
+        Instant::now()
+    };
+    let read = async {
+        let r = read_as_a_rewrite_starts(&c, f, 1, 2).await;
+        (r, Instant::now())
+    };
+    let ((r, done), ended) = tokio::join!(read, ended);
+    assert_eq!(r, Err(NestError::Stale));
+    let late = done
+        .checked_duration_since(ended)
+        .expect("the read did not wait");
+    assert!(late < Duration::from_millis(500), "ended {late:?} late");
+}
+
+/// The owner hears of the rewrite after the reader does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_waits_for_an_owner_that_is_behind() {
+    let mut tuning = nest_testkit::fast_tuning();
+    (tuning.election_min_ms, tuning.election_max_ms) = (1000, 2000);
+    let c = ready_with(3, tuning).await;
+    let leader = c.wait_leader().await;
+    let owner = leader % 3 + 1;
+    let f = file(&c, owner, "weights", b"old bytes").await;
+    let by = Duration::from_millis(300);
+    let filter = c.node(owner).rpc.filter();
+    filter.slow(NodeId(leader), nest_rpc::service::RAFT, by);
+    let r = read_as_a_rewrite_starts(&c, f, owner, leader).await;
+    assert_eq!(r.as_deref(), Ok(&b"old bytes"[..]));
+}
+
 /// A copy whose only source cannot serve right now (cut off, its lease
 /// lapsed) keeps trying instead of skipping the file, and completes once
 /// the source is back (ADR-067).

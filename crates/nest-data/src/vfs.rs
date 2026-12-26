@@ -63,6 +63,12 @@ pub const RESTART_WAIT: Duration = Duration::from_secs(15);
 /// How often a waiting read looks whether the host is back.
 const RESTART_CHECK: Duration = Duration::from_millis(100);
 
+/// The first pause of a read that found no copy it may read.
+const READ_PAUSE: Duration = Duration::from_millis(50);
+
+/// Initial pause for reads and mutations that met an ownership change.
+const STALE_PAUSE: Duration = Duration::from_millis(10);
+
 /// When a sealed file with a local copy is served by the kernel directly
 /// (fastest for one reader, but only ever from this host's disk).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2758,7 +2764,8 @@ impl Vfs {
     /// quorum barrier still leaves only offline holders, free the reply
     /// slot: FUSE over io_uring has just two per CPU. Only a holder that
     /// answered a moment ago is waited for, as it may be restarting
-    /// (ADR-099).
+    /// (ADR-099). A read that stays `Stale` met a rewrite its owner has not
+    /// carried out yet, and retries for one lease (ADR-056).
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
         self.read_for(0, fh, offset, size).await
     }
@@ -2766,37 +2773,51 @@ impl Vfs {
     /// `read` for thread `tid` (0: unknown), which nobody waits for once it
     /// is being killed: the kernel would keep it until the reply.
     pub async fn read_for(&self, tid: u32, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
-        let began = Instant::now();
-        let mut deadline = None;
-        let mut pause = Duration::from_millis(50);
-        let mut recovering = false;
+        // A host that comes and goes holds no read for longer than one
+        // restart.
+        let give_up = Instant::now() + self.cfg.restart_wait;
+        // When the read first failed, anew after a restart, and when first
+        // as Stale, which never moves: one read, one limit.
+        let (mut failed, mut stale) = (None, None);
+        let (mut pause, mut stale_pause) = (READ_PAUSE, STALE_PAUSE);
+        let (mut recovering, mut restarted) = (false, false);
         loop {
             let r = self.read_once(fh, offset, size, recovering).await;
             recovering = true;
             match r {
                 Err(ReadFailure::Offline(e, holders)) => {
-                    // A host that comes and goes holds no read for longer
-                    // than one restart.
-                    let give_up = began + self.cfg.restart_wait;
                     if !self.wait_for_restart(tid, fh, &holders, give_up).await {
                         return Err(e);
                     }
                     // Back, it may take a moment until it serves.
-                    (deadline, pause) = (None, Duration::from_millis(50));
+                    restarted = true;
+                    (failed, pause) = (None, READ_PAUSE);
                 }
                 Ok(bytes) => return Ok(bytes),
-                Err(ReadFailure::Fs(e @ NestError::Unavailable(_))) => {
-                    let d = *deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now()
-                            + Duration::from_millis(self.setting(Setting::ReadRecoveryWait))
-                    });
-                    let now = tokio::time::Instant::now();
-                    if now >= d || self.abandoned(tid) {
+                Err(ReadFailure::Fs(e @ (NestError::Unavailable(_) | NestError::Stale))) => {
+                    let now = Instant::now();
+                    let first = *failed.get_or_insert(now);
+                    let wait = Duration::from_millis(self.setting(Setting::ReadRecoveryWait));
+                    let (until, pause, longest) = if e == NestError::Stale {
+                        let lease = self.d.lease();
+                        let mut until =
+                            (*stale.get_or_insert(now) + lease).min(first + wait.max(lease));
+                        if restarted {
+                            until = until.min(give_up);
+                        }
+                        (until, &mut stale_pause, Duration::from_millis(200))
+                    } else {
+                        (first + wait, &mut pause, Duration::from_millis(500))
+                    };
+                    if now >= until || self.abandoned(tid) {
                         return Err(e);
                     }
                     tracing::debug!(fh, error = %e, "read found no servable copy; retrying");
-                    tokio::time::sleep(pause.min(d - now)).await;
-                    pause = (pause * 2).min(Duration::from_millis(500));
+                    tokio::time::sleep((*pause).min(until - now)).await;
+                    if self.abandoned(tid) {
+                        return Err(e);
+                    }
+                    *pause = (*pause * 2).min(longest);
                 }
                 Err(ReadFailure::Fs(e)) => return Err(e),
             }
@@ -2882,14 +2903,14 @@ impl Vfs {
         }
     }
 
-    /// Whether nobody needs the answer to thread `tid`'s read any more: this
+    /// Whether nobody needs the answer to thread `tid`'s request any more: this
     /// daemon is ending, which has to answer every read first, or the thread
     /// is being killed.
     fn abandoned(&self, tid: u32) -> bool {
         self.ending.load(Ordering::SeqCst) || being_killed(tid)
     }
 
-    /// The daemon is ending: reads waiting for another host give up.
+    /// The daemon is ending: requests waiting for another host give up.
     pub fn end_waits(&self) {
         self.ending.store(true, Ordering::SeqCst);
     }
@@ -3359,6 +3380,17 @@ impl Vfs {
     }
 
     pub async fn write(&self, fh: u64, offset: u64, data: Vec<u8>) -> NestResult<u32> {
+        self.write_for(0, fh, offset, data).await
+    }
+
+    /// As for reads, stop waiting on stale ownership if the caller is killed.
+    pub async fn write_for(
+        &self,
+        tid: u32,
+        fh: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> NestResult<u32> {
         let h = self.handle(fh)?;
         if !h.writable {
             return Err(NestError::Invalid("handle not open for writing".into()));
@@ -3368,7 +3400,7 @@ impl Vfs {
             append: h.append,
             data: data.into(),
         };
-        match self.mutate(&h, fh, false, op).await? {
+        match self.mutate(tid, &h, fh, false, op).await? {
             DataResp::Written(n) => Ok(n),
             other => Err(NestError::Io(format!("unexpected response {other:?}"))),
         }
@@ -3381,12 +3413,13 @@ impl Vfs {
         };
         match (h, fh) {
             (Some(h), Some(fh)) => self
-                .mutate(&h, fh, size == 0, OwnerOp::Truncate(size))
+                .mutate(0, &h, fh, size == 0, OwnerOp::Truncate(size))
                 .await
                 .map(|_| ()),
             _ => {
                 // truncate(2) by path: no writer joins the epoch.
-                for _ in 0..8 {
+                let mut retry = MutationRetry::new();
+                loop {
                     let (owner, _, epoch) = self.route_mutation(file, size == 0).await?;
                     let r = if owner == self.me() {
                         self.owner_mutate(file, epoch, None, OwnerOp::Truncate(size))
@@ -3403,12 +3436,11 @@ impl Vfs {
                         )
                         .await
                     };
-                    match r {
-                        Err(NestError::Stale) => continue,
-                        other => return other.map(|_| ()),
+                    if !matches!(r, Err(NestError::Stale)) {
+                        return r.map(|_| ());
                     }
+                    retry.wait(self, 0).await?;
                 }
-                Err(NestError::Busy("ownership kept changing".into()))
             }
         }
     }
@@ -3416,13 +3448,15 @@ impl Vfs {
     /// Route a mutation through a handle to the file's owner.
     async fn mutate(
         &self,
+        tid: u32,
         h: &Handle,
         fh: u64,
         discard: bool,
         op: OwnerOp,
     ) -> NestResult<DataResp> {
         let writer = (self.me(), fh);
-        for _ in 0..8 {
+        let mut retry = MutationRetry::new();
+        loop {
             let (owner, _, epoch) = self.route_mutation(h.file, discard).await?;
             let r = if owner == self.me() {
                 self.owner_mutate(h.file, epoch, Some(writer), op.clone())
@@ -3474,15 +3508,14 @@ impl Vfs {
                 }
                 r
             };
-            match r {
-                Err(NestError::Stale) => {
-                    self.refresh().await;
-                    continue;
-                }
-                other => return other,
+            // Only Stale proves the owner rejected the operation before
+            // touching the file (owner_mutate). A timeout, lost reply or
+            // write error could follow a successful or partial append.
+            if !matches!(r, Err(NestError::Stale)) {
+                return r;
             }
+            retry.wait(self, tid).await?;
         }
-        Err(NestError::Busy("ownership kept changing".into()))
     }
 
     /// Send a write to `owner` (ADR-057): over RDMA when a link to it speaks
@@ -4465,6 +4498,43 @@ impl Vfs {
     fn track_owned(self: Arc<Self>, file: FileId) -> InflightOwned {
         *self.inflight.lock().entry(file).or_default() += 1;
         InflightOwned { vfs: self, file }
+    }
+}
+
+/// A grant may have committed before the owner has applied it. Limit
+/// waiting after explicit Stale rejections, never the mutation itself.
+struct MutationRetry {
+    until: Option<Instant>,
+    pause: Duration,
+}
+
+impl MutationRetry {
+    fn new() -> Self {
+        Self {
+            until: None,
+            pause: STALE_PAUSE,
+        }
+    }
+
+    async fn wait(&mut self, vfs: &Vfs, tid: u32) -> NestResult<()> {
+        let now = Instant::now();
+        let until = *self.until.get_or_insert_with(|| now + vfs.d.lease());
+        if now >= until || vfs.abandoned(tid) {
+            return Err(NestError::Busy("ownership kept changing".into()));
+        }
+        // Try once more even if refresh or acquiring the next epoch takes
+        // us past the limit. A further Stale ends the loop.
+        let _ = tokio::time::timeout_at(until.into(), vfs.refresh()).await;
+        tokio::time::sleep(
+            self.pause
+                .min(until.saturating_duration_since(Instant::now())),
+        )
+        .await;
+        self.pause = (self.pause * 2).min(Duration::from_millis(200));
+        if vfs.abandoned(tid) {
+            return Err(NestError::Busy("ownership kept changing".into()));
+        }
+        Ok(())
     }
 }
 

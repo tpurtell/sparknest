@@ -246,8 +246,9 @@ async fn hf_style_download_is_sealed_at_rename() {
     )
     .await
     .unwrap();
+    // On node 2, which the open below asks: another node may know first.
     c.eventually("sealed after finalize", Duration::from_secs(3), |c| {
-        c.attr(1, a.id)
+        c.attr(2, a.id)
             .is_some_and(|x| x.sealed && x.gen_state == GenState::Stable)
     })
     .await;
