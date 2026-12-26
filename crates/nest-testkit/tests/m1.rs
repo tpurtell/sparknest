@@ -1117,3 +1117,31 @@ async fn fsck_cancel_then_restart_keeps_last_bytes() {
     c.converge().await;
     assert_eq!(saved_bytes(&c), b"0123");
 }
+
+/// Model the restart window before retirement applies. Metadata still
+/// lists the old copy, so a read must reject it without waiting for cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn stable_reads_skip_wrong_size_before_retirement() {
+    let c = TestCluster::start(3).await;
+    let bytes = b"0123456789";
+    for (name, bad) in [
+        ("empty", &b""[..]),
+        ("short", b"01234"),
+        ("long", b"0123456789x"),
+    ] {
+        let a = create_file(&c, 1, name, bytes).await;
+        replicate(&c, &a, 1, 3).await;
+        c.converge().await;
+        let key = ObjectKey::new(a.id, a.generation);
+        let data = &c.node(3).data;
+        let path = data.store().path(key);
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(read(&c, 3, a.id).await, bytes);
+        assert!(data.servable_local(key).is_none());
+        assert_eq!(std::fs::read(path).unwrap(), bad);
+        assert_eq!(listed(&c, a.id), [1, 3]);
+    }
+    let z = create_file(&c, 3, "zero", b"").await;
+    c.converge().await;
+    assert!(c.node(3).data.servable(ObjectKey::new(z.id, z.generation)));
+}

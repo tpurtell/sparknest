@@ -593,7 +593,8 @@ impl DataNode {
             .collect();
         stores.into_iter().find_map(|s| {
             let d = self.disk(s)?;
-            d.store.exists(key).then(|| (s, d.store.clone()))
+            self.matches_replica(s, key, &d.store)
+                .then(|| (s, d.store.clone()))
         })
     }
 
@@ -603,10 +604,17 @@ impl DataNode {
             return None;
         }
         let a = self.archive(store)?;
-        let live = self
-            .with_reader(|c| query::has_live_replica(c, key.file, key.generation, store))
-            .unwrap_or(false);
-        (live && a.store.exists(key)).then_some(a)
+        self.matches_replica(store, key, &a.store).then_some(a)
+    }
+
+    // After a restart, an old empty copy may still be listed until
+    // retirement applies. Treat a size mismatch like a missing object so
+    // readers try another source. Leave any partial data for recovery.
+    fn matches_replica(&self, store: StoreId, key: ObjectKey, objects: &ObjectStore) -> bool {
+        self.with_reader(|c| query::stable_replica_size(c, key.file, key.generation, store))
+            .ok()
+            .flatten()
+            .is_some_and(|size| objects.size(key).is_ok_and(|n| n == size))
     }
 
     /// Run `f` with a pooled read-only metadata connection.
@@ -627,9 +635,6 @@ impl DataNode {
         r
     }
 
-    /// True if `key` may be served from this node's store right now: the
-    /// node holds a read lease, committed metadata lists it as a live
-    /// replica here, it is not fenced for deletion, and it exists.
     /// The in-memory part of `servable`: lease held, not fenced. For
     /// re-checking a copy already found servable (no queries, no I/O).
     pub fn may_serve_now(&self, store: StoreId, key: ObjectKey) -> bool {
@@ -638,20 +643,10 @@ impl DataNode {
             && self.meta.get().is_some()
     }
 
+    /// Whether the primary replica is eligible and has its committed size.
     pub fn servable(&self, key: ObjectKey) -> bool {
         let mine = self.id.live_store();
-        if !self.lease_valid()
-            || self.st.lock().fenced.contains(&(mine, key))
-            || self.meta.get().is_none()
-        {
-            return false;
-        }
-        let live = self
-            .with_reader(|c| {
-                query::has_live_replica(c, key.file, key.generation, self.id.live_store())
-            })
-            .unwrap_or(false);
-        live && self.store.exists(key)
+        self.may_serve_now(mine, key) && self.matches_replica(mine, key, &self.store)
     }
 
     /// Wait (bounded) until the node has caught up with the cluster.
