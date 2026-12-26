@@ -366,6 +366,11 @@ async fn a_host_left_behind_keeps_the_files_on_its_extra_disk() {
     let leads = c.wait_leader().await;
     let cut = leads % 3 + 1;
     let others: Vec<u64> = (1..=3).filter(|i| *i != cut).collect();
+    c.eventually("the names of the hosts", Duration::from_secs(8), |c| {
+        let nodes = c.node(cut).placer.nodes();
+        nodes.is_ok_and(|n| n.len() == 3 && n.iter().all(|h| !h.name.starts_with("node")))
+    })
+    .await;
     let dir = c.state_dir(cut).parent().unwrap().join("extra");
     std::fs::create_dir_all(&dir).unwrap();
     let p = c.node(cut).placer.clone();

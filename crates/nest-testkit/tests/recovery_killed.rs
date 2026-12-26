@@ -1456,6 +1456,11 @@ async fn extra_disk_survives_a_kill_and_reconcile() {
     let all = [1, 2, 3];
     let mut c = TestCluster::start_on_own_ports(3).await;
     serving(&c).await;
+    c.eventually("the names of the hosts", Duration::from_secs(8), |c| {
+        let nodes = c.node(2).placer.nodes();
+        nodes.is_ok_and(|n| n.len() == 3 && n.iter().all(|h| !h.name.starts_with("node")))
+    })
+    .await;
     let dir = c.state_dir(2).parent().unwrap().join("second");
     std::fs::create_dir_all(&dir).unwrap();
     let p = c.node(2).placer.clone();
