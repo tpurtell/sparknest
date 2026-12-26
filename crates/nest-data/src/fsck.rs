@@ -391,6 +391,11 @@ fn archive_claims(
     Ok(())
 }
 
+enum Quarantine<'a> {
+    MoveOrphan(&'a HashMap<ObjectKey, u64>),
+    CopyDamaged,
+}
+
 impl Vfs {
     /// Check (and with `repair`, settle) this host's live object store.
     pub async fn fsck(&self, opts: &FsckOptions) -> NestResult<FsckReport> {
@@ -504,9 +509,9 @@ impl Vfs {
             report.findings.push(Finding { issue, action });
         }
 
-        for (&key, &size) in &disk {
+        for &key in disk.keys() {
             if !expected.contains(&key) && working.get(&key) != Some(&live) {
-                self.check_orphan(live, &store, (key, size), opts, &previous, &mut report)
+                self.check_orphan(live, &store, (key, &disk), opts, &previous, &mut report)
                     .await;
             }
         }
@@ -526,9 +531,9 @@ impl Vfs {
                 })?;
             report.objects += objects.len();
             let sizes: HashMap<_, _> = objects.into_iter().map(|o| (o.key, o.size)).collect();
-            for (&key, &size) in &sizes {
+            for &key in sizes.keys() {
                 if !expected.contains(&key) && working.get(&key) != Some(&id) {
-                    self.check_orphan(id, &disk.store, (key, size), opts, &previous, &mut report)
+                    self.check_orphan(id, &disk.store, (key, &sizes), opts, &previous, &mut report)
                         .await;
                 }
             }
@@ -718,7 +723,7 @@ impl Vfs {
         &self,
         live: nest_types::StoreId,
         store: &std::sync::Arc<nest_store::ObjectStore>,
-        (key, size): (ObjectKey, u64),
+        (key, inventory): (ObjectKey, &HashMap<ObjectKey, u64>),
         opts: &FsckOptions,
         previous: &[std::path::PathBuf],
         report: &mut FsckReport,
@@ -767,6 +772,7 @@ impl Vfs {
                     a.generation.0
                 )
             });
+        let size = inventory[&key];
         let issue = Issue::Orphan {
             file: key.file.0,
             generation: key.generation.0,
@@ -786,7 +792,12 @@ impl Vfs {
                 },
             },
             (Ok(claim), true, Orphans::Quarantine) => match self
-                .quarantine(claim, old_path(previous, key.file), opts, false)
+                .quarantine(
+                    claim,
+                    old_path(previous, key.file),
+                    opts,
+                    Quarantine::MoveOrphan(inventory),
+                )
                 .await
             {
                 Ok(to) => Action::Quarantined { to },
@@ -858,7 +869,7 @@ impl Vfs {
             // Publish salvage first, leaving the listed source intact on error.
             let to = if salvage && damaged.is_some_and(|size| size != 0) {
                 match vfs
-                    .quarantine(&claim, Some(path.clone()), &opts, true)
+                    .quarantine(&claim, Some(path.clone()), &opts, Quarantine::CopyDamaged)
                     .await
                 {
                     Ok(to) => Some(to),
@@ -931,7 +942,7 @@ impl Vfs {
         claim: &Claim,
         path: Option<String>,
         opts: &FsckOptions,
-        keep_source: bool,
+        mode: Quarantine<'_>,
     ) -> NestResult<String> {
         let key = claim.key();
         let tag = format!("{:016x}.{:x}", key.file.0, key.generation.0);
@@ -965,11 +976,33 @@ impl Vfs {
         };
         let store = claim.dest();
         let (size, mtime) = store.stat(key).map_err(io)?;
-        let first = match self.propose(Command::ReserveFileIds { count: 1 }).await? {
-            Reply::FileIds(f) => f,
-            other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+        // After rollback even the source itself can be the next ID. Skip
+        // every occupied key from this disk's scan before taking a claim.
+        // The final no-replace move still protects arrivals after the scan.
+        let keep_source = matches!(mode, Quarantine::CopyDamaged);
+        let mut remaining = match mode {
+            Quarantine::MoveOrphan(objects) => objects.len(),
+            Quarantine::CopyDamaged => 0,
         };
-        let to = ObjectKey::new(first, Generation(1));
+        let to = loop {
+            let first = match self.propose(Command::ReserveFileIds { count: 1 }).await? {
+                Reply::FileIds(f) => f,
+                other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+            };
+            let next = ObjectKey::new(first, Generation(1));
+            if let Quarantine::MoveOrphan(objects) = mode
+                && objects.contains_key(&next)
+            {
+                // Each reservation advances the counter, so at most one
+                // collision per scanned object is possible.
+                remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    NestError::Io("lost+found ID allocation failed to advance".into())
+                })?;
+                continue;
+            }
+            break next;
+        };
+        let first = to.file;
         let live = self.me().live_store();
         // Metadata older than an earlier move here hands its id out again.
         let moved = self
