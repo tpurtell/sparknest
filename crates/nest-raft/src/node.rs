@@ -612,6 +612,27 @@ impl MetaNode {
         }
     }
 
+    /// [`MetaNode::propose`] without giving up: returns once the outcome is
+    /// known and applied here. It is always the same request, so one that
+    /// was only delayed changes nothing when it arrives after the answer.
+    pub async fn propose_settled(&self, cmd: Command) -> Result<Reply, NestError> {
+        let req = MetaReq::Propose(Request {
+            client: self.client,
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            cmd,
+        });
+        let (index, resp) = loop {
+            match self.call_leader(&req).await {
+                Ok((_, MetaResp::Written { index, resp })) => break (index, resp),
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        };
+        while self.wait_applied(index).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        resp.0
+    }
+
     /// Durability barrier (ADR-026): return once a majority of voters have
     /// fsynced their Raft log up to everything this node has applied. Behind
     /// an application's fsync, so metadata it depends on survives a full

@@ -3938,6 +3938,11 @@ allowed (#1342).
    the file is not. Any other wrong size is left to fsck, which keeps the
    bytes when no other copy is listed. A disk that answers with an error
    proves nothing: the copy stays listed.
+4. One comparison at a time, and never next to object work: work under way
+   is finished first, new work waits.
+5. A missing copy is retired under its claim (ADR-103), kept until the
+   outcome is known, without a time limit. So nothing restores the copy
+   while a retirement may still be on its way. The log's format is the same.
 
 **Not covered.** The last-copy check still trusts the list, so a copy on a
 host that is off, or wiped and not back yet, counts.

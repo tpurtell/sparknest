@@ -530,6 +530,150 @@ async fn crashed_node_reports_lost_replicas_after_a_later_snapshot() {
     assert!(c.node(3).meta.metrics().snapshot.is_some(), "by a snapshot");
 }
 
+/// Node 3 misses some entries and gets a snapshot instead, installed when
+/// this returns. What it does about the snapshot has only begun.
+#[cfg(debug_assertions)]
+async fn snapshot_to_3(c: &TestCluster, name: &str) {
+    c.partition(&[3], &[1, 2]);
+    c.eventually("a leader without node 3", Duration::from_secs(8), |c| {
+        c.node(1).meta.leader().is_some_and(|l| l != NodeId(3))
+    })
+    .await;
+    for i in 0..5 {
+        let r = c.node(1).meta.propose(mkdir(&format!("{name}{i}"))).await;
+        r.unwrap();
+    }
+    let leader = c.node(1).meta.leader().unwrap().0;
+    c.node(leader).meta.compact_now().await.unwrap();
+    let at = c.node(leader).meta.metrics().snapshot.unwrap().index();
+    c.heal();
+    c.eventually("the snapshot", Duration::from_secs(8), |c| {
+        let s = c.node(3).meta.metrics().snapshot;
+        s.is_some_and(|s| s.index() >= at)
+    })
+    .await;
+}
+
+/// Stops whoever runs the hook next: tells when that is, and waits to be let
+/// go (or for the test to end).
+#[cfg(debug_assertions)]
+fn pause(
+    hook: &nest_store::Hook,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (there, reached) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    *hook.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = there.send(());
+        let _ = wait.recv();
+    }));
+    (reached, go)
+}
+
+/// Two checks find the same copy missing. One's retirement is slow; by the
+/// time it is made, the copy may be back and must stay.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_retirement_never_hits_a_restored_copy() {
+    let c = TestCluster::start(3).await;
+    let a = create_file(&c, 1, "big.bin", b"0123456789").await;
+    replicate(&c, &a, 1, 3).await;
+    c.converge().await;
+    // The first check after the start is over: it lets object work in.
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let key = ObjectKey::new(a.id, a.generation);
+    std::fs::remove_file(c.node(3).data.store().path(key)).unwrap();
+    let (slow, go) = pause(&c.node(3).data.before_retire);
+    snapshot_to_3(&c, "a").await;
+    tokio::time::timeout(Duration::from_secs(5), slow)
+        .await
+        .unwrap()
+        .unwrap();
+    snapshot_to_3(&c, "b").await;
+    // Without the claim the second check retires it now.
+    for _ in 0..100 {
+        if listed(&c, a.id) == [1] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let v = c.node(3).vfs.clone();
+    let mut back = tokio::spawn(async move { v.replicate_here(a.id).await });
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut back).await;
+    go.send(()).unwrap();
+    let restored = match early {
+        Ok(r) => r.unwrap(),
+        Err(_) => back.await.unwrap(),
+    };
+    assert_eq!(restored, Ok(10));
+    // The slow retirement and what it sets off are over.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.converge().await;
+    assert_eq!(listed(&c, a.id), [1, 3]);
+    let bytes = std::fs::read(c.node(3).data.store().path(key)).unwrap();
+    assert_eq!(bytes, b"0123456789");
+}
+
+/// A second snapshot arrives while the first is still being checked, and a
+/// file here is being replaced. The second check must not run next to the
+/// writer: it would cut off what was just written.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn overlapping_checks_never_truncate_new_bytes() {
+    let c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "edited.bin", b"0123456789").await;
+    c.converge().await;
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let st = c.node(3).data.store().clone();
+    // Something for the first check to delete, where it is stopped.
+    drop(
+        st.create(ObjectKey::new(FileId(1 << 40), Generation(1)))
+            .unwrap(),
+    );
+    let (first, go_first) = pause(&st.before_delete);
+    snapshot_to_3(&c, "a").await;
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let v = c.node(3).vfs.clone();
+    let mut writer = tokio::spawn(async move {
+        let flags = oflags::WRONLY | oflags::TRUNC;
+        let (fh, _) = v.open(a.id, flags).await.unwrap();
+        v.write(fh, 0, b"new".to_vec()).await.unwrap();
+        v.release(fh, None).await;
+    });
+    c.eventually("ownership", Duration::from_secs(5), |c| {
+        c.attr(3, a.id).is_some_and(|a| a.owner == Some(NodeId(3)))
+    })
+    .await;
+    let (second, go_second) = pause(&st.after_rekey);
+    snapshot_to_3(&c, "b").await;
+    // Only without the lock does the second check get anywhere now.
+    let _ = tokio::time::timeout(Duration::from_secs(1), second).await;
+    go_first.send(()).unwrap();
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut writer).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = go_second.send(());
+    match early {
+        Ok(r) => r.unwrap(),
+        Err(_) => writer.await.unwrap(),
+    }
+    c.eventually("settled", Duration::from_secs(5), |c| {
+        c.attr(1, a.id)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    // The second check is over.
+    c.node(3).data.reconcile().await.unwrap();
+    let now = c.attr(3, a.id).unwrap();
+    let key = ObjectKey::new(a.id, now.generation);
+    assert_eq!(std::fs::read(st.path(key)).unwrap(), b"new");
+    assert_eq!(read(&c, 1, a.id).await, b"new");
+}
+
 /// Write and remove a file through node `on`; the object goes too.
 async fn write_and_remove(c: &TestCluster, on: u64, name: &str) -> NestResult<()> {
     let v = &c.node(on).vfs;

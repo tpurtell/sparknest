@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 
 /// Object operations are sharded by file id so that operations on one file
 /// run in apply order while different files proceed in parallel.
@@ -138,8 +138,14 @@ pub struct DataNode {
     pub(crate) store: Arc<ObjectStore>,
     pub(crate) meta: OnceLock<Arc<MetaNode>>,
     shards: Vec<mpsc::UnboundedSender<ObjOp>>,
-    /// Workers hold operations while reconciliation runs.
-    gate: watch::Sender<bool>,
+    /// Object operations share it. A scan of the store has it alone, so one
+    /// scan at a time, and none next to an operation.
+    work: Arc<RwLock<()>>,
+    /// `work`, held from the start until the first check is done.
+    starting: Mutex<Option<OwnedRwLockWriteGuard<()>>>,
+    /// Tests: run before a lost copy is retired.
+    #[cfg(debug_assertions)]
+    pub before_retire: nest_store::Hook,
     pub(crate) st: Mutex<State>,
     /// Who is at which unlisted object.
     pub(crate) claims: Arc<Claims>,
@@ -242,7 +248,8 @@ impl DataNode {
         opts: DataOptions,
     ) -> (Arc<DataNode>, Arc<dyn EffectHandler>) {
         let state_dir = opts.state_dir.unwrap_or_else(|| store.root().to_path_buf());
-        let (gate, _) = watch::channel(false);
+        let work = Arc::new(RwLock::new(()));
+        let starting = work.clone().try_write_owned().expect("a new lock");
         let (stopping, _) = watch::channel(false);
         let mut senders = Vec::with_capacity(SHARDS);
         let mut receivers = Vec::with_capacity(SHARDS);
@@ -257,7 +264,10 @@ impl DataNode {
             store,
             meta: OnceLock::new(),
             shards: senders,
-            gate,
+            work: work.clone(),
+            starting: Mutex::new(Some(starting)),
+            #[cfg(debug_assertions)]
+            before_retire: Default::default(),
             st: Mutex::new(State::default()),
             claims: Arc::default(),
             ready_notify: Notify::new(),
@@ -281,7 +291,7 @@ impl DataNode {
             disk_transfers: opts.disk_transfers.unwrap_or(DISK_TRANSFERS).max(1),
         });
         for rx in receivers {
-            tokio::spawn(worker(Arc::downgrade(&d), rx, d.gate.subscribe()));
+            tokio::spawn(worker(Arc::downgrade(&d), rx, work.clone()));
         }
         let h: Arc<dyn EffectHandler> = Arc::new(Handler(Arc::downgrade(&d)));
         (d, h)
@@ -716,10 +726,7 @@ impl DataNode {
             Err(e) => anyhow::bail!("removing {}: {e}", hold.display()),
         }
         self.held.store(false, Ordering::SeqCst);
-        let _ = self.gate.send(false);
-        let r = self.reconcile().await;
-        let _ = self.gate.send(true);
-        let r = r?;
+        let r = self.reconcile().await?;
         tracing::warn!(
             removed = r.deleted.len(),
             "released: removed what nothing lists here"
@@ -774,18 +781,19 @@ impl DataNode {
     ) -> anyhow::Result<ReconcileReport> {
         meta.wait_startup_replay().await?;
         let _ = self.meta.set(meta);
+        let starting = self.starting.lock().take();
         let report = if trust_local {
-            self.reconcile().await?
+            self.scan().await?
         } else {
             self.admitted.store(false, Ordering::SeqCst);
             ReconcileReport::default()
         };
         self.clone().spawn_catch_up();
         if trust_local {
-            self.clone().spawn_startup_duties(report.clone());
-            self.spawn_first_check();
+            self.clone().spawn_startup_duties();
+            self.spawn_first_check(starting);
         } else {
-            let _ = self.gate.send(true);
+            drop(starting);
         }
         crate::session::spawn(self.clone());
         Ok(report)
@@ -849,7 +857,7 @@ impl DataNode {
     /// then is it known which copies are listed here (a wiped host started
     /// with no metadata at all). Until then the workers wait, so nothing the
     /// log says about this host's past is done again.
-    fn spawn_first_check(&self) {
+    fn spawn_first_check(&self, starting: Option<OwnedRwLockWriteGuard<()>>) {
         let (weak, meta) = (self.weak.clone(), self.meta().clone());
         let mut stop = self.stopping.subscribe();
         tokio::spawn(async move {
@@ -859,25 +867,20 @@ impl DataNode {
             }
             if let Some(d) = weak.upgrade() {
                 d.checked.store(true, Ordering::SeqCst);
-                d.spawn_reconcile();
+                if let Err(e) = d.scan().await {
+                    tracing::error!(error = %e, "reconcile failed");
+                }
             }
+            drop(starting);
         });
     }
 
-    /// Reconcile with the workers held, and report lost copies.
     fn spawn_reconcile(&self) {
         let weak = self.weak.clone();
-        let _ = self.gate.send(false);
         tokio::spawn(async move {
             let Some(d) = weak.upgrade() else { return };
-            let r = d.reconcile().await;
-            let _ = d.gate.send(true);
-            match r {
-                Ok(r) => {
-                    tracing::info!(?r, "reconciled with the cluster's metadata");
-                    d.retire_missing(r.missing).await;
-                }
-                Err(e) => tracing::error!(error = %e, "reconcile failed"),
+            if let Err(e) = d.reconcile().await {
+                tracing::error!(error = %e, "reconcile failed");
             }
         });
     }
@@ -1113,9 +1116,24 @@ impl DataNode {
         }
     }
 
-    /// Make the object directory agree with committed metadata. Runs with
-    /// workers held so no queued operation interleaves with the scan.
+    /// Make the object directory agree with committed metadata, and retire
+    /// lost copies. Waits for a scan or an operation under way; operations
+    /// asked for meanwhile wait for this.
     pub async fn reconcile(&self) -> anyhow::Result<ReconcileReport> {
+        let Some(d) = self.weak.upgrade() else {
+            anyhow::bail!("shutting down");
+        };
+        // A task of its own: should the caller give up, the lock still stays
+        // until the scan is over.
+        tokio::spawn(async move {
+            let _alone = d.work.clone().write_owned().await;
+            d.scan().await
+        })
+        .await?
+    }
+
+    /// [`DataNode::reconcile`] for a caller that has `work` to itself.
+    async fn scan(&self) -> anyhow::Result<ReconcileReport> {
         let Some(d) = self.weak.upgrade() else {
             anyhow::bail!("shutting down");
         };
@@ -1158,7 +1176,8 @@ impl DataNode {
             );
         }
         report.deleted.extend(disk_report.deleted);
-        self.retire_disk_missing(disk_missing);
+        let mine = report.missing.iter().map(|k| (me.live_store(), *k));
+        self.spawn_retire(mine.chain(disk_missing).collect());
         let mut st = self.st.lock();
         let mine = me.live_store();
         st.fenced
@@ -1177,6 +1196,7 @@ impl DataNode {
             }
         }
         self.ready_notify.notify_waiters();
+        tracing::info!(?report, "reconciled with the cluster's metadata");
         Ok(report)
     }
 
@@ -1230,72 +1250,88 @@ impl DataNode {
         });
     }
 
-    /// Whether a copy found missing has been put there since, or its disk
-    /// cannot tell now (a long list takes a while to report).
-    fn back(&self, store: StoreId, k: ObjectKey) -> bool {
+    /// Whether the metadata lists this copy while its object is gone. A disk
+    /// that cannot tell now loses nothing.
+    fn lost(&self, store: StoreId, k: ObjectKey) -> bool {
         let Some(st) = self.store_for(store) else {
-            return true;
+            return false;
         };
         match self.with_reader(|c| query::getattr(c, k.file)) {
-            Ok(a) => !gone(st.size(k), a.map_or(0, |a| a.size)),
-            Err(_) => true,
+            Ok(a) => {
+                self.lists(store, k).unwrap_or(false) && gone(st.size(k), a.map_or(0, |a| a.size))
+            }
+            Err(_) => false,
         }
     }
 
-    /// Metadata says we hold these copies but the disk does not: stop
-    /// advertising them.
-    async fn retire_missing(&self, missing: Vec<ObjectKey>) {
-        for k in missing {
-            if self.back(self.id.live_store(), k) {
-                continue;
-            }
-            tracing::error!(?k, "replica missing from local store; retiring it");
-            let r = self
-                .meta()
-                .propose(nest_meta::Command::RetireReplica {
-                    file: k.file,
-                    generation: k.generation,
-                    store: self.id.live_store(),
-                    allow_last: true,
-                })
-                .await;
-            if let Err(e) = r {
-                tracing::warn!(?k, error = %e, "retiring missing replica failed");
-            }
-        }
-    }
-
-    /// Copies metadata lists on a disk that the disk does not have.
-    fn retire_disk_missing(&self, missing: Vec<(StoreId, ObjectKey)>) {
-        if missing.is_empty() {
+    /// Stop advertising copies whose objects are gone, in the background.
+    fn spawn_retire(&self, lost: Vec<(StoreId, ObjectKey)>) {
+        if lost.is_empty() {
             return;
         }
-        let Some(d) = self.weak.upgrade() else { return };
+        let weak = self.weak.clone();
         tokio::spawn(async move {
-            for (store, k) in missing {
-                if d.back(store, k) {
-                    continue;
+            for (store, k) in lost {
+                let Some(d) = weak.upgrade() else { return };
+                if *d.stopping.borrow() {
+                    return;
                 }
-                tracing::error!(?k, %store, "copy missing from its disk; retiring it");
-                let _ = d
-                    .meta()
-                    .propose(nest_meta::Command::RetireReplica {
-                        file: k.file,
-                        generation: k.generation,
-                        store,
-                        allow_last: true,
-                    })
-                    .await;
+                d.retire_lost(store, k).await;
             }
         });
     }
 
-    /// After startup: report lost replicas and settle ownerships whose
-    /// writers died with the previous process.
-    fn spawn_startup_duties(self: Arc<Self>, report: ReconcileReport) {
+    /// Retire one lost copy, holding its claim until the answer is here,
+    /// however long that takes. Nobody can put the copy back before, and a
+    /// request that was answered changes nothing if it arrives once more: so
+    /// a late retirement never hits a copy that was restored.
+    async fn retire_lost(&self, store: StoreId, k: ObjectKey) {
+        if !self.lost(store, k) {
+            return;
+        }
+        let Some(st) = self.store_for(store) else {
+            return;
+        };
+        let mut stop = self.stopping.subscribe();
+        let claim = tokio::select! {
+            c = self.claim(store, &st, k) => c,
+            _ = stop.wait_for(|s| *s) => return,
+        };
+        // Retired or put back while this waited.
+        if !self.lost(store, k) {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_retire.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        tracing::error!(?k, %store, "copy missing from its store; retiring it");
+        let retire = nest_meta::Command::RetireReplica {
+            file: k.file,
+            generation: k.generation,
+            store,
+            allow_last: true,
+        };
+        tokio::select! {
+            r = self.meta().propose_settled(retire) => {
+                claim.settled();
+                if let Err(e) = r {
+                    tracing::warn!(?k, %store, error = %e, "retiring missing replica failed");
+                }
+            }
+            // Unanswered: this process never touches the key again.
+            _ = stop.wait_for(|s| *s) => std::mem::forget(claim),
+        }
+    }
+
+    /// After startup: settle ownerships whose writers died with the previous
+    /// process.
+    fn spawn_startup_duties(self: Arc<Self>) {
         tokio::spawn(async move {
             let meta = self.meta().clone();
-            self.retire_missing(report.missing).await;
             let owned = match meta
                 .open_reader()
                 .and_then(|c| query::owned_by(&c, self.id))
@@ -1496,21 +1532,16 @@ fn reconcile_disk(
     Ok((report, working))
 }
 
-async fn worker(
-    d: Weak<DataNode>,
-    mut rx: mpsc::UnboundedReceiver<ObjOp>,
-    mut gate: watch::Receiver<bool>,
-) {
+async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work: Arc<RwLock<()>>) {
     while let Some(op) = rx.recv().await {
-        if gate.wait_for(|open| *open).await.is_err() {
-            return;
-        }
+        let turn = work.clone().read_owned().await;
         let Some(node) = d.upgrade() else { return };
         // Unlinking a large file can take a while; keep it off the runtime.
-        if tokio::task::spawn_blocking(move || node.run_op(op))
-            .await
-            .is_err()
-        {
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            node.run_op(op)
+        });
+        if done.await.is_err() {
             return;
         }
     }

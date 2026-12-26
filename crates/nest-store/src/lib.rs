@@ -74,6 +74,9 @@ pub struct ObjectStore {
     /// Tests: run before an object is deleted.
     #[cfg(debug_assertions)]
     pub before_delete: Hook,
+    /// Tests: run after an object got another generation's key.
+    #[cfg(debug_assertions)]
+    pub after_rekey: Hook,
 }
 
 /// Something a test runs at one point in here; not in a release build.
@@ -137,6 +140,8 @@ impl ObjectStore {
             after_rename: Hook::default(),
             #[cfg(debug_assertions)]
             before_delete: Hook::default(),
+            #[cfg(debug_assertions)]
+            after_rekey: Hook::default(),
         })
     }
 
@@ -170,6 +175,8 @@ impl ObjectStore {
             after_rename: Hook::default(),
             #[cfg(debug_assertions)]
             before_delete: Hook::default(),
+            #[cfg(debug_assertions)]
+            after_rekey: Hook::default(),
         })
     }
 
@@ -255,7 +262,15 @@ impl ObjectStore {
     /// the destination exists.
     pub fn rekey(&self, from: ObjectKey, to: ObjectKey) -> io::Result<()> {
         debug_assert_eq!(from.file, to.file);
-        rename_noreplace(&self.path(from), &self.path(to))
+        rename_noreplace(&self.path(from), &self.path(to))?;
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.after_rekey.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        Ok(())
     }
 
     /// Remove an object. Missing objects are not an error: deletion is
