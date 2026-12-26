@@ -91,9 +91,12 @@ stays in `pre-refound-*` or `pre-join-*`.
   them are or 10 s have passed. It need not be the leader. Off-grid hosts
   never plan. By the list in ENVIRONMENT.md: raptor (1), and without it
   ostrich (2), dodo (3), emu (4), kiwi (5), rhea (6), moa (7).
-- **Upgrade in the order of the ids, raptor first.** The planner is then on
-  0.10.3 only when none of the upgraded fabric hosts takes part. Off-grid
-  hosts can come at any time before activation.
+- **Off-grid hosts first, as the trial:** kakapo, cassowary and maxq, for a
+  few hours. They never plan, so this changes nothing in who plans.
+- **Then the fabric hosts in the order of their ids, raptor first.** The
+  planner is then on 0.10.3 only when none of the upgraded fabric hosts takes
+  part. Restart raptor when nothing important is reading there. Any other
+  off-grid host can follow at any time before activation.
 - **Do not start a host that was off while the others recover from a power
   cut.** Wait until `nest status` shows a leader and the running hosts; the
   host then joins that cluster, with either version. This matters also with a
