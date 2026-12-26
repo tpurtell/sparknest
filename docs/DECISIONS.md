@@ -4355,9 +4355,9 @@ failed probe or mismatched answer never confirms it.
 **Discovery and upgrades.** HELLO and transport liveness still work across
 groups. Raft already carries the incarnation. HELLO Leads asks whether the
 named group has a live leader with a quorum, returning no index. A seed
-still founding its group cannot answer yes. Only when Info reports 0.10.3
+still founding its group cannot answer yes. Only when a peer rejects the unknown Leads request
 do we fall back to the earlier META ReadIndex request, discarding the index.
-That release never used ReadIndex for discovery itself. Receivers therefore
+Older releases never used ReadIndex for discovery. Receivers therefore
 check every incoming ReadIndex and proposal, including during an upgrade.
 Two old hosts remain unprotected until one upgrades. No storage change.
 The check covers fabric setup over RPC, not the individual bulk transfers.
@@ -4365,7 +4365,7 @@ The check covers fabric setup over RPC, not the individual bulk transfers.
 **Refusals.** Failure to confirm the peer before sending is definite
 non-delivery. A receiver declining to dispatch returns the service-tagged
 NoService error, which 0.10.3 also understands as definite non-delivery.
-Losing the reply after dispatch still leaves a write's outcome uncertain.
+NoService maps to Unavailable. Losing the reply after dispatch still leaves a write's outcome uncertain.
 
 **Alternative.** A new envelope per request needs negotiation with 0.10.3
 and does not protect an upgraded caller asking an older leader.

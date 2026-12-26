@@ -220,7 +220,7 @@ async fn sync_to(
     }
 }
 
-/// Recovery uses this exact request for leader discovery across incarnations.
+/// Legacy discovery only, when the peer cannot decode HELLO Leads.
 pub fn read_index_probe() -> Bytes {
     nest_rpc::encode(&MetaReq::ReadIndex)
         .expect("unit variant")

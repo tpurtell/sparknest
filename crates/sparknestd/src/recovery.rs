@@ -358,19 +358,23 @@ pub(crate) fn scope_connections(rpc: &Rpc, ours: Option<String>) {
     );
 }
 
-async fn ask(rpc: &Rpc, peer: u64, req: &HelloReq, timeout: Duration) -> Option<HelloResp> {
-    let body = nest_rpc::encode(req).ok()?;
+async fn ask(
+    rpc: &Rpc,
+    peer: u64,
+    req: &HelloReq,
+    timeout: Duration,
+) -> Result<HelloResp, nest_rpc::RpcError> {
+    let body = nest_rpc::encode(req)?;
     let b = rpc
         .call(NodeId(peer), service::HELLO, body.into(), timeout)
-        .await
-        .ok()?;
-    nest_rpc::decode(&b).ok()
+        .await?;
+    nest_rpc::decode(&b)
 }
 
 async fn infos(rpc: &Rpc, peers: &[u64]) -> BTreeMap<u64, Info> {
     let calls = peers.iter().map(|&p| async move {
         match ask(rpc, p, &HelloReq::Info, Duration::from_secs(1)).await {
-            Some(HelloResp::Info(i)) => Some((p, *i)),
+            Ok(HelloResp::Info(i)) => Some((p, *i)),
             _ => None,
         }
     });
@@ -453,14 +457,14 @@ fn leaders(infos: &BTreeMap<u64, Info>) -> impl Iterator<Item = (&u64, &Info)> {
 async fn live<'a>(rpc: &Rpc, infos: &'a BTreeMap<u64, Info>) -> Option<&'a Info> {
     let asked = leaders(infos).map(|(id, i)| async move {
         let timeout = Duration::from_secs(2);
-        let leads = if i.version == "0.10.3" {
-            // Only legacy receivers lack HELLO Leads. Discard the index.
-            nest_raft::node::leads(rpc, NodeId(*id), timeout).await
-        } else {
-            matches!(
-                ask(rpc, *id, &HelloReq::Leads(i.incarnation.clone()), timeout).await,
-                Some(HelloResp::Ok)
-            )
+        let leads = match ask(rpc, *id, &HelloReq::Leads(i.incarnation.clone()), timeout).await {
+            Ok(HelloResp::Ok) => true,
+            // Older HELLO handlers reject the unknown variant at decode.
+            // Never retry a decoded refusal or a transport failure as META.
+            Err(nest_rpc::RpcError::Remote(_)) => {
+                nest_raft::node::leads(rpc, NodeId(*id), timeout).await
+            }
+            _ => false,
         };
         leads.then_some(i)
     });
@@ -816,7 +820,7 @@ async fn propose(rpc: &Rpc, hello: &Hello, plan: &Plan, need: usize) -> Option<P
                 Duration::from_secs(2)
             )
             .await,
-            Some(HelloResp::Ok)
+            Ok(HelloResp::Ok)
         )
     }))
     .await;
@@ -893,7 +897,7 @@ pub async fn execute(cfg: &Config, rpc: &Rpc, hello: &Hello, plan: &Plan) -> any
 async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
     // Wait for the seed host to build it.
     let info = loop {
-        if let Some(HelloResp::Info(i)) =
+        if let Ok(HelloResp::Info(i)) =
             ask(rpc, plan.seed, &HelloReq::Info, Duration::from_secs(2)).await
         {
             match i.seed {
@@ -920,8 +924,8 @@ async fn fetch_seed(rpc: &Rpc, plan: &Plan, to: &Path) -> anyhow::Result<()> {
         )
         .await
         {
-            Some(HelloResp::Chunk(b)) if !b.is_empty() => buf.extend_from_slice(&b),
-            Some(HelloResp::Refused(e)) => {
+            Ok(HelloResp::Chunk(b)) if !b.is_empty() => buf.extend_from_slice(&b),
+            Ok(HelloResp::Refused(e)) => {
                 anyhow::bail!("the seed host does not hand out the seed any more: {e}")
             }
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
@@ -1033,6 +1037,59 @@ mod tests {
         assert_eq!(seed(&hosts), (3, vec![1]));
         let hosts = [new("b", 2, (1, 20)), old("c", (1, 2)), old("c", (1, 9))];
         assert_eq!(seed(&hosts), (1, vec![2, 3]));
+    }
+
+    #[tokio::test]
+    async fn leader_discovery_uses_the_reply_instead_of_the_version() {
+        async fn bind(id: u64) -> Rpc {
+            Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "discovery".into(),
+                secret: b"test".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(2),
+            })
+            .await
+            .unwrap()
+        }
+        let (client, leader) = (bind(1).await, bind(2).await);
+        client.set_peer(NodeId(2), leader.local_addr());
+        let mut i = info(None, None, (1, 5));
+        i.phase = Phase::Running { leader: Some(2) };
+        i.version = "0.10.0".into();
+        let mut peers = BTreeMap::from([(2, i)]);
+        leader.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| async { Err("unknown variant".into()) }.boxed()),
+        );
+        leader.register(
+            service::META,
+            Arc::new(|_: NodeId, body: Bytes| {
+                async move {
+                    assert_eq!(body, nest_raft::node::read_index_probe());
+                    // Legacy postcard MetaResp::ReadIndex(5).
+                    Ok(nest_rpc::encode(&(1u8, 5u64)).unwrap().into())
+                }
+                .boxed()
+            }),
+        );
+        assert!(live(&client, &peers).await.is_some());
+        // A real refusal wins even when the advertised version looks old.
+        peers.get_mut(&2).unwrap().version = "0.10.3".into();
+        leader.register(
+            service::HELLO,
+            Arc::new(|_: NodeId, _: Bytes| {
+                async {
+                    Ok(nest_rpc::encode(&HelloResp::Refused("not leader".into()))
+                        .unwrap()
+                        .into())
+                }
+                .boxed()
+            }),
+        );
+        assert!(live(&client, &peers).await.is_none());
+        client.shutdown();
+        leader.shutdown();
     }
 
     #[test]
