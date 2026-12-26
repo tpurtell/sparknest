@@ -2338,6 +2338,9 @@ paths:
                     type: [integer, "null"]
                   term:
                     type: integer
+                  listing_ids_active:
+                    type: boolean
+                    description: Whether `POST /v1/cluster/activate-listings` has run (ADR-107); absent before that version.
                   nodes:
                     type: array
                     items:
@@ -2592,6 +2595,36 @@ paths:
                     items:
                       type: string
                     description: Hosts whose version could not be checked (they did not answer).
+        default:
+          $ref: "#/components/responses/Error"
+
+  /v1/cluster/activate-listings:
+    post:
+      tags: [cluster]
+      summary: Give every listed copy an identity, for good (ADR-107)
+      description: >-
+        Moves the metadata of every member to schema 4 through the leader.
+        There is no way back to 0.10.3 afterwards. Refused while a member does
+        not answer or does not support it, or a membership change is pending.
+        Does nothing when it is active already.
+      operationId: clusterActivateListings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Active, and applied on the node that answered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [listing_ids_active]
+                properties:
+                  listing_ids_active:
+                    type: boolean
         default:
           $ref: "#/components/responses/Error"
 
@@ -2878,6 +2911,9 @@ components:
         applied:
           type: integer
           description: Applied metadata log index.
+        listing_ids_active:
+          type: boolean
+          description: Whether `POST /v1/cluster/activate-listings` has run (ADR-107); absent before that version.
         mountpoint:
           type: [string, "null"]
         entries:
