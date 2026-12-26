@@ -66,7 +66,7 @@ const RESTART_CHECK: Duration = Duration::from_millis(100);
 /// The first pause of a read that found no copy it may read.
 const READ_PAUSE: Duration = Duration::from_millis(50);
 
-/// The same for one that met a rewrite: most owners are ready 20 ms later.
+/// Initial pause for reads and mutations that met an ownership change.
 const STALE_PAUSE: Duration = Duration::from_millis(10);
 
 /// When a sealed file with a local copy is served by the kernel directly
@@ -2901,14 +2901,14 @@ impl Vfs {
         }
     }
 
-    /// Whether nobody needs the answer to thread `tid`'s read any more: this
+    /// Whether nobody needs the answer to thread `tid`'s request any more: this
     /// daemon is ending, which has to answer every read first, or the thread
     /// is being killed.
     fn abandoned(&self, tid: u32) -> bool {
         self.ending.load(Ordering::SeqCst) || being_killed(tid)
     }
 
-    /// The daemon is ending: reads waiting for another host give up.
+    /// The daemon is ending: requests waiting for another host give up.
     pub fn end_waits(&self) {
         self.ending.store(true, Ordering::SeqCst);
     }
@@ -3378,6 +3378,17 @@ impl Vfs {
     }
 
     pub async fn write(&self, fh: u64, offset: u64, data: Vec<u8>) -> NestResult<u32> {
+        self.write_for(0, fh, offset, data).await
+    }
+
+    /// As for reads, stop waiting on stale ownership if the caller is killed.
+    pub async fn write_for(
+        &self,
+        tid: u32,
+        fh: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> NestResult<u32> {
         let h = self.handle(fh)?;
         if !h.writable {
             return Err(NestError::Invalid("handle not open for writing".into()));
@@ -3387,7 +3398,7 @@ impl Vfs {
             append: h.append,
             data: data.into(),
         };
-        match self.mutate(&h, fh, false, op).await? {
+        match self.mutate(tid, &h, fh, false, op).await? {
             DataResp::Written(n) => Ok(n),
             other => Err(NestError::Io(format!("unexpected response {other:?}"))),
         }
@@ -3400,12 +3411,13 @@ impl Vfs {
         };
         match (h, fh) {
             (Some(h), Some(fh)) => self
-                .mutate(&h, fh, size == 0, OwnerOp::Truncate(size))
+                .mutate(0, &h, fh, size == 0, OwnerOp::Truncate(size))
                 .await
                 .map(|_| ()),
             _ => {
                 // truncate(2) by path: no writer joins the epoch.
-                for _ in 0..8 {
+                let mut retry = MutationRetry::new();
+                loop {
                     let (owner, _, epoch) = self.route_mutation(file, size == 0).await?;
                     let r = if owner == self.me() {
                         self.owner_mutate(file, epoch, None, OwnerOp::Truncate(size))
@@ -3422,12 +3434,11 @@ impl Vfs {
                         )
                         .await
                     };
-                    match r {
-                        Err(NestError::Stale) => continue,
-                        other => return other.map(|_| ()),
+                    if !matches!(r, Err(NestError::Stale)) {
+                        return r.map(|_| ());
                     }
+                    retry.wait(self, 0).await?;
                 }
-                Err(NestError::Busy("ownership kept changing".into()))
             }
         }
     }
@@ -3435,13 +3446,15 @@ impl Vfs {
     /// Route a mutation through a handle to the file's owner.
     async fn mutate(
         &self,
+        tid: u32,
         h: &Handle,
         fh: u64,
         discard: bool,
         op: OwnerOp,
     ) -> NestResult<DataResp> {
         let writer = (self.me(), fh);
-        for _ in 0..8 {
+        let mut retry = MutationRetry::new();
+        loop {
             let (owner, _, epoch) = self.route_mutation(h.file, discard).await?;
             let r = if owner == self.me() {
                 self.owner_mutate(h.file, epoch, Some(writer), op.clone())
@@ -3493,15 +3506,14 @@ impl Vfs {
                 }
                 r
             };
-            match r {
-                Err(NestError::Stale) => {
-                    self.refresh().await;
-                    continue;
-                }
-                other => return other,
+            // Only Stale proves the owner rejected the operation before
+            // touching the file (owner_mutate). A timeout, lost reply or
+            // write error could follow a successful or partial append.
+            if !matches!(r, Err(NestError::Stale)) {
+                return r;
             }
+            retry.wait(self, tid).await?;
         }
-        Err(NestError::Busy("ownership kept changing".into()))
     }
 
     /// Send a write to `owner` (ADR-057): over RDMA when a link to it speaks
@@ -4484,6 +4496,43 @@ impl Vfs {
     fn track_owned(self: Arc<Self>, file: FileId) -> InflightOwned {
         *self.inflight.lock().entry(file).or_default() += 1;
         InflightOwned { vfs: self, file }
+    }
+}
+
+/// A grant may have committed before the owner has applied it. Limit
+/// waiting after explicit Stale rejections, never the mutation itself.
+struct MutationRetry {
+    until: Option<Instant>,
+    pause: Duration,
+}
+
+impl MutationRetry {
+    fn new() -> Self {
+        Self {
+            until: None,
+            pause: STALE_PAUSE,
+        }
+    }
+
+    async fn wait(&mut self, vfs: &Vfs, tid: u32) -> NestResult<()> {
+        let now = Instant::now();
+        let until = *self.until.get_or_insert_with(|| now + vfs.d.lease());
+        if now >= until || vfs.abandoned(tid) {
+            return Err(NestError::Busy("ownership kept changing".into()));
+        }
+        // Try once more even if refresh or acquiring the next epoch takes
+        // us past the limit. A further Stale ends the loop.
+        let _ = tokio::time::timeout_at(until.into(), vfs.refresh()).await;
+        tokio::time::sleep(
+            self.pause
+                .min(until.saturating_duration_since(Instant::now())),
+        )
+        .await;
+        self.pause = (self.pause * 2).min(Duration::from_millis(200));
+        if vfs.abandoned(tid) {
+            return Err(NestError::Busy("ownership kept changing".into()));
+        }
+        Ok(())
     }
 }
 

@@ -760,7 +760,7 @@ impl Filesystem for Fs {
 
     fn write(
         &self,
-        _req: &Request,
+        req: &Request,
         _i: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -776,8 +776,8 @@ impl Filesystem for Fs {
             self.vfs.try_write_now(fh.0, offset, data)
         }))
         .unwrap_or_else(|_| {
-            tracing::error!("fast write path panicked; using the async path");
-            None
+            // A panic may follow a partial write. Never replay it.
+            Some(Err(NestError::Io("fast write path panicked".into())))
         });
         match fast {
             Some(Ok(n)) => return reply.written(n),
@@ -786,8 +786,9 @@ impl Filesystem for Fs {
         }
         let vfs = self.vfs.clone();
         let data = data.to_vec();
+        let tid = req.pid();
         self.spawn(async move {
-            match vfs.write(fh.0, offset, data).await {
+            match vfs.write_for(tid, fh.0, offset, data).await {
                 Ok(n) => reply.written(n),
                 Err(e) => reply.error(errno_for("write", eino, &e)),
             }

@@ -13,7 +13,11 @@ const RW: i32 = oflags::RDWR;
 const RO: i32 = 0;
 
 async fn ready(n: u64) -> TestCluster {
-    let c = TestCluster::start(n).await;
+    ready_with(n, nest_testkit::fast_tuning()).await
+}
+
+async fn ready_with(n: u64, tuning: sparknestd::Tuning) -> TestCluster {
+    let c = TestCluster::start_with(n, tuning).await;
     c.eventually(
         "all nodes serving with sessions",
         Duration::from_secs(8),
@@ -326,6 +330,124 @@ async fn served_objects_are_not_held_open() {
         c.node(1).vfs.serving_open() == 0
     })
     .await;
+}
+
+/// The leader can commit the grant with the third node while the sole
+/// holder is still behind. The data connection stays fast throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn remote_append_waits_for_owner_to_apply_grant() {
+    append_during_lag(Lag::Brief).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn remote_append_gets_a_final_attempt_after_the_deadline() {
+    append_during_lag(Lag::CallerPaused).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn remote_append_stops_after_one_lease() {
+    append_during_lag(Lag::Persistent).await;
+}
+
+enum Lag {
+    Brief,
+    CallerPaused,
+    Persistent,
+}
+
+async fn append_during_lag(lag: Lag) {
+    let persistent = matches!(lag, Lag::Persistent);
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.election_min_ms = 2500;
+    tuning.election_max_ms = 3000;
+    let c = ready_with(3, tuning).await;
+    let leader = c.wait_leader().await;
+    let owner = leader % 3 + 1;
+    let f = file(&c, owner, "log", b"start").await;
+    let v = &c.node(leader).vfs;
+    let (fh, _) = v.open(f, oflags::WRONLY | oflags::APPEND).await.unwrap();
+    let filter = c.node(owner).rpc.filter();
+    filter.slow(
+        NodeId(leader),
+        nest_rpc::service::RAFT,
+        Duration::from_secs(4),
+    );
+    let lease = c.tuning.lease;
+    let started = std::time::Instant::now();
+    let write = v.write(fh, 0, b"!".to_vec());
+    tokio::pin!(write);
+    tokio::select! {
+        result = &mut write => panic!("write finished before grant observed: {result:?}"),
+        () = c.eventually("grant committed", lease, |c| {
+            c.attr(leader, f).unwrap().owner == Some(NodeId(owner))
+        }) => {}
+    }
+    assert_eq!(c.attr(owner, f).unwrap().gen_state, GenState::Stable);
+    if persistent {
+        let result = tokio::time::timeout(lease * 2, write)
+            .await
+            .expect("unbounded retries");
+        assert!(matches!(result, Err(NestError::Busy(_))), "{result:?}");
+        assert!(started.elapsed() >= lease);
+        assert_eq!(c.attr(owner, f).unwrap().gen_state, GenState::Stable);
+        filter.unblock_all();
+    } else {
+        // Leave Raft behind long enough to exhaust eight immediate attempts.
+        tokio::select! {
+            result = &mut write => panic!("write finished during lag: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        filter.unblock_all();
+        if matches!(lag, Lag::CallerPaused) {
+            // Do not poll the append while the owner catches up. Resume
+            // after a full lease, as if a slow refresh spent the budget.
+            c.converge().await;
+            assert_eq!(c.attr(owner, f).unwrap().owner, Some(NodeId(owner)));
+            tokio::time::sleep(lease).await;
+        }
+        assert_eq!(write.await.unwrap(), 1);
+    }
+    v.release(fh, None).await;
+    c.converge().await;
+    let expected: &[u8] = if persistent { b"start" } else { b"start!" };
+    assert_eq!(read_all(&c, owner, f).await, expected);
+}
+
+/// A timeout is ambiguous. The owner here still executes the request
+/// after the caller has given up, so retrying would duplicate the suffix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn remote_append_timeout_is_final() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.vfs.rpc_timeout = Duration::from_secs(1);
+    let c = ready_with(3, tuning).await;
+    let f = file(&c, 1, "log", b"start").await;
+    let v = &c.node(2).vfs;
+    let (fh, _) = v.open(f, oflags::WRONLY | oflags::APPEND).await.unwrap();
+    v.write(fh, 0, b".".to_vec()).await.unwrap();
+    let filter = c.node(1).rpc.filter();
+    filter.slow(
+        NodeId(2),
+        nest_rpc::service::DATA,
+        Duration::from_millis(1400),
+    );
+    assert!(matches!(
+        v.write(fh, 0, b"!".to_vec()).await,
+        Err(NestError::Unavailable(_))
+    ));
+    filter.unblock_all();
+    // Keep the epoch open for the delayed handler.
+    let key = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    c.eventually("delayed append landed", Duration::from_secs(3), |c| {
+        c.node(1)
+            .data
+            .store()
+            .stat(key)
+            .is_ok_and(|(len, _)| len == 7)
+    })
+    .await;
+    v.release(fh, None).await;
+    wait_stable(&c, f).await;
+    assert_eq!(read_all(&c, 1, f).await, b"start.!");
 }
 
 /// Remote writes without RDMA (this cluster has no fabric and fabric hosts
