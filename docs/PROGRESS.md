@@ -3,7 +3,7 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
-## 2026-12-26 — Next version, unreleased: release notes
+## 2026-12-27 — Version 0.11.0, unreleased: release notes
 
 Loading a model from one host is faster when several hosts do it, and
 removing a copy first makes sure that another one can be read. Hosts can be
