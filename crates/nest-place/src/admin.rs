@@ -594,6 +594,38 @@ impl Admin {
         }
     }
 
+    async fn init_disk(&self, store: StoreId, name: &str, path: &str) -> AdminResp {
+        let d = self.vfs.data();
+        let registered = || {
+            d.disk_rows()
+                .iter()
+                .any(|(id, n, p)| *id == store && n == name && p == path)
+        };
+        // RegisterStore has committed on the caller, but InitDisk can
+        // overtake replication here. Catch up before touching the path,
+        // leaving half the caller's 30 s deadline for disk I/O.
+        if !registered() {
+            match tokio::time::timeout(Duration::from_secs(15), d.meta().barrier()).await {
+                Err(_) => {
+                    return AdminResp::Err(format!("timed out waiting for {path} registration"));
+                }
+                Ok(Err(e)) => return AdminResp::Err(e.to_string()),
+                Ok(Ok(())) => {}
+            }
+            if !registered() {
+                return AdminResp::Err(format!("{path} is not registered as {name} here"));
+            }
+        }
+        let identity = d.store_identity(store, name);
+        match nest_store::init_marker(std::path::Path::new(path), &identity) {
+            Ok(()) => match d.disk(store) {
+                Some(_) => AdminResp::Started,
+                None => AdminResp::Err(format!("{path} is not usable as a disk here")),
+            },
+            Err(e) => AdminResp::Err(e.to_string()),
+        }
+    }
+
     /// This host's stores as they are now: the live store first, then
     /// each disk metadata records here (an unusable one marked so).
     /// Blocking: statvfs on each.
@@ -963,17 +995,7 @@ impl Handler for AdminService {
                         Err(e) => AdminResp::Err(e.to_string()),
                     }
                 }
-                AdminReq::InitDisk { store, name, path } => {
-                    let d = a.vfs.data();
-                    let identity = d.store_identity(store, &name);
-                    match nest_store::init_marker(std::path::Path::new(&path), &identity) {
-                        Ok(()) => match d.disk(store) {
-                            Some(_) => AdminResp::Started,
-                            None => AdminResp::Err(format!("{path} is not usable as a disk here")),
-                        },
-                        Err(e) => AdminResp::Err(e.to_string()),
-                    }
-                }
+                AdminReq::InitDisk { store, name, path } => a.init_disk(store, &name, &path).await,
                 AdminReq::MoveLocal {
                     job,
                     files,
