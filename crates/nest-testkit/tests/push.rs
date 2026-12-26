@@ -1853,23 +1853,21 @@ async fn an_offgrid_host_sources_what_only_it_holds() {
         let (slots, slot_bytes) = (4u32, 64u32 << 10);
         let joiner = std::thread::spawn(move || {
             let ring = memfd(slots as usize * slot_bytes as usize);
-            let rank = loop {
-                if let Ok(k) = Rank::join(
-                    &sock,
-                    JoinArgs {
-                        group,
-                        token,
-                        rank: 0,
-                        ring_fd: ring.as_raw_fd(),
-                        slots,
-                        slot_bytes,
-                    },
-                    Some(Duration::from_secs(20)),
-                ) {
-                    break k;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
+            // Create already waited for Expect. Retrying a failed handshake
+            // can hide the original error and strand an already joined rank.
+            let rank = Rank::join(
+                &sock,
+                JoinArgs {
+                    group,
+                    token,
+                    rank: 0,
+                    ring_fd: ring.as_raw_fd(),
+                    slots,
+                    slot_bytes,
+                },
+                Some(Duration::from_secs(20)),
+            )
+            .map_err(|e| format!("join: {e}"))?;
             run_rank(rank, ring, slots, slot_bytes, arena as usize)
         });
         let forecast = g.start().map_err(|e| format!("start: {e}"))?;

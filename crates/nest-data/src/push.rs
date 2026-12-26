@@ -583,6 +583,34 @@ impl Ring {
 }
 
 impl State {
+    /// Start can deliver slots before the hub's Joined RPC returns. Queue
+    /// the handshake first, then drain and switch senders under the same
+    /// lock used by every rank event producer (including End).
+    fn finish_join(
+        &mut self,
+        key: (u64, u32),
+        token: u64,
+        mut pending: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        engine: EngineTx,
+        reply: NestResult<()>,
+    ) -> NestResult<()> {
+        let rank = self.ranks.get_mut(&key).filter(|r| r.token == token);
+        if let Err(e) = reply {
+            if rank.is_some() {
+                self.remove_rank(key.0, key.1);
+            }
+            return Err(e);
+        }
+        let _ = engine.send(Event::Joined);
+        while let Ok(event) = pending.try_recv() {
+            let _ = engine.send(event);
+        }
+        if let Some(r) = rank {
+            r.engine = Some(engine);
+        }
+        Ok(())
+    }
+
     /// Return a departing rank's outstanding grants to the budget.
     fn release_grants(&mut self, r: &RankSlot) {
         let b = r.ring.as_ref().map_or(0, |x| x.slot_bytes as u64);
@@ -2111,6 +2139,7 @@ impl Push {
         ring: Ring,
         engine: EngineTx,
     ) -> NestResult<()> {
+        let (staging, pending) = tokio::sync::mpsc::unbounded_channel();
         let (budget, floor_n) = (self.budget(), self.floor());
         let (hub, slot_bytes) = {
             let mut st = self.state.lock();
@@ -2142,19 +2171,23 @@ impl Push {
                 }
             }
             r.ring = Some(Arc::new(ring));
-            r.engine = Some(engine);
+            r.engine = Some(staging);
             r.joined_at = Some(tokio::time::Instant::now());
             (r.hub, b)
         };
-        self.send(
-            hub,
-            PushMsg::Joined {
-                group,
-                rank,
-                slot_bytes,
-            },
-        )
-        .await
+        let reply = self
+            .send(
+                hub,
+                PushMsg::Joined {
+                    group,
+                    rank,
+                    slot_bytes,
+                },
+            )
+            .await;
+        self.state
+            .lock()
+            .finish_join((group, rank), token, pending, engine, reply)
     }
 
     /// The sources owing this rank, at Start and again whenever one
@@ -2555,9 +2588,8 @@ impl Push {
     fn end_rank(&self, group: u64, rank: u32, reason: String) {
         let mut st = self.state.lock();
         let removed = st.remove_rank(group, rank);
-        drop(st);
-        if let Some(r) = removed
-            && let Some(e) = r.engine
+        if let Some(r) = &removed
+            && let Some(e) = &r.engine
             && !r.done_sent
         {
             let _ = e.send(Event::Failed {
@@ -2565,6 +2597,7 @@ impl Push {
                 missing: Vec::new(),
             });
         }
+        drop(st); // Unregister the ring outside the lock.
     }
 
     /// `End` for `group`: drop this host's part of it.
@@ -2885,7 +2918,7 @@ impl Push {
                     match joined {
                         Ok(()) => {
                             owns_rank = Some((group, rank));
-                            Some(Event::Joined)
+                            None
                         }
                         Err(e) => Some(Event::Refused(e.to_string())),
                     }
@@ -3694,6 +3727,46 @@ mod tests {
                 host: NodeId(3)
             }]
         );
+    }
+
+    #[test]
+    fn join_reply_precedes_immediate_slots_and_refusal_discards_them() {
+        for accepted in [true, false] {
+            let mut st = State::default();
+            let (engine, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, pending) = tokio::sync::mpsc::unbounded_channel();
+            let mut rank = rank_slot();
+            rank.engine = Some(tx);
+            st.ranks.insert((1, 0), rank);
+            // Start won the race against the Joined RPC reply.
+            let filled = Event::Filled { slot: 0, len: 4096 };
+            st.ranks[&(1, 0)]
+                .engine
+                .as_ref()
+                .unwrap()
+                .send(filled.clone())
+                .unwrap();
+            let reply = accepted
+                .then_some(())
+                .ok_or_else(|| invalid("no such group"));
+            let result = st.finish_join((1, 0), 0, pending, engine, reply);
+            if accepted {
+                result.unwrap();
+                st.ranks[&(1, 0)]
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .send(Event::Done)
+                    .unwrap();
+                assert_eq!(events.try_recv().unwrap(), Event::Joined);
+                assert_eq!(events.try_recv().unwrap(), filled);
+                assert_eq!(events.try_recv().unwrap(), Event::Done);
+            } else {
+                assert!(result.is_err());
+                assert!(!st.ranks.contains_key(&(1, 0)));
+                assert!(events.try_recv().is_err());
+            }
+        }
     }
 
     #[test]
