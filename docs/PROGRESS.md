@@ -7,8 +7,10 @@ what is next. Keep entries short; link to benchmarks and ADRs.
 
 After all replicas went silent on open connections, the first read after
 healing failed in 0.82 ms during an eight-second backoff. A short shared
-ping restored that read in 4.65 ms on three local test hosts. A genuinely
-silent socket can now cost a fast failure up to 200 ms from read start.
+ping restored that read in 2.35 ms on three local test hosts. Behind 256
+reads of a silent peer, a healthy read took 2.82 s under a simulated
+18-slot admission budget. Remembering a failed ping briefly cut that to
+231 ms. With 257 slots the healthy read took 9.59 ms.
 
 ## 2026-12-27 — Check the cluster before asking another host (#1417, ADR-116)
 

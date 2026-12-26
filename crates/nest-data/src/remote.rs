@@ -160,6 +160,7 @@ struct ReadPeer {
     disconnected: bool,
     probe: Arc<tokio::sync::Mutex<Option<bool>>>,
     fresh: Weak<tokio::sync::OnceCell<bool>>,
+    fresh_after: Option<Instant>,
 }
 
 impl ReadPeers {
@@ -204,7 +205,8 @@ impl ReadPeers {
 
     /// A still-open connection may have healed since a lost ping. Readers
     /// about to fail share a short check, independent of that earlier ping.
-    /// A failure neither extends backoff nor survives the waiting readers.
+    /// Charge one round per burst even if the initiating reader times
+    /// out before the RPC returns. Success removes the entire entry.
     async fn fresh(&self, rpc: &nest_rpc::Rpc, peer: NodeId, limit: Duration) -> bool {
         if !rpc.connected(peer) {
             return false;
@@ -214,11 +216,20 @@ impl ReadPeers {
             let Some(p) = peers.get_mut(&peer) else {
                 return true;
             };
-            p.fresh.upgrade().unwrap_or_else(|| {
+            if let Some(gate) = p.fresh.upgrade() {
+                gate
+            } else {
+                let now = Instant::now();
+                if p.fresh_after.is_some_and(|at| now < at) {
+                    return false;
+                }
+                // ADR-117: let a burst drain through the per-CPU slots
+                // instead of paying another ping for each batch of 18.
+                p.fresh_after = Some(now + limit + Duration::from_millis(500));
                 let gate = Arc::new(tokio::sync::OnceCell::new());
                 p.fresh = Arc::downgrade(&gate);
                 gate
-            })
+            }
         };
         *gate
             .get_or_init(|| async {
@@ -367,9 +378,12 @@ impl ReadPeers {
             } else {
                 Duration::ZERO
             };
+            // A failed ordinary probe does not end the burst.
+            let fresh_after = peers[&peer].fresh_after;
             peers.insert(
                 peer,
                 ReadPeer {
+                    fresh_after,
                     retry: Some(Instant::now() + backoff),
                     backoff,
                     disconnected: !rpc.connected(peer),

@@ -463,8 +463,35 @@ async fn a_silent_holder_gets_only_one_slow_recheck() {
     })
     .await
     .expect("other reads queued behind the probe");
-    // The original ping's reply was lost. A fresh read can discover
-    // recovery even before that ping expires.
+    // The second wave in the same burst must skip the failed short
+    // ping. The ordinary recheck is still pending.
+    // Count DATA requests at the silent host: its incoming path still works.
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let prior = Arc::new(OnceLock::<Arc<dyn nest_rpc::Handler>>::new());
+    let inner = prior.clone();
+    let wrapped = Arc::new(move |peer, body| {
+        if peer == NodeId(reader) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.get().unwrap().call(peer, body)
+    });
+    let old = c
+        .node(quiet)
+        .rpc
+        .register(nest_rpc::service::DATA, wrapped)
+        .unwrap();
+    assert!(prior.set(old).is_ok());
+    let burst = v.read(second, 0, 64).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 0, "duplicate DATA probe");
+    assert!(matches!(burst, Err(NestError::Unavailable(_))));
+    tokio::time::sleep(Duration::from_millis(510)).await;
+    // A fresh read can now discover recovery without waiting for the
+    // older probe to complete.
     c.heal();
     let first = tokio::time::timeout(lease / 2, v.read(second, 0, 64))
         .await
@@ -1184,6 +1211,10 @@ async fn healthy_read_behind_256_silent_reads() {
         Err(NestError::Unavailable(_))
     ));
     for depth in [257, 18] {
+        // Distinct bursts: the first must not pay for the second.
+        if depth == 18 {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
         let slots = tokio::sync::Semaphore::new(depth);
         let blocked = futures::future::join_all((0..256).map(|_| async {
             let _slot = slots.acquire().await.unwrap();
@@ -1200,10 +1231,9 @@ async fn healthy_read_behind_256_silent_reads() {
             let _slot = slots.acquire().await.unwrap();
             let queued = start.elapsed();
             assert_eq!(v.read(good, 0, 64).await.unwrap(), b"healthy");
-            println!(
-                "depth {depth} healthy read: {:?}, queued {queued:?}",
-                start.elapsed()
-            );
+            let took = start.elapsed();
+            println!("depth {depth} healthy read: {took:?}, queued {queued:?}");
+            assert!(took < Duration::from_millis(300));
         };
         tokio::join!(unrelated, blocked);
         assert!(rpc.connected(NodeId(holder)));

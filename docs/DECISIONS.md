@@ -4388,3 +4388,10 @@ tradeoff for noticing recovery without waiting a whole lease.
 Failure leaves normal backoff alone. Success retires the older probe and
 returns to the normal quorum and generation checks. The ping itself
 never authorizes a read. A lost or late reply can still require a retry.
+
+**Burst limit (2026-12-27).** Reserve the short ping's budget plus 500 ms
+when it starts, even if its caller times out. Overlapping readers still
+share the ping. Later readers in the burst skip it after failure. A
+successful check or reconnection clears that limit. Ordinary checks still
+run on their own schedule. This can hide healing until the short deadline
+plus 500 ms, but avoids repeatedly charging a burst queued on one CPU.
