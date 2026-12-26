@@ -25,6 +25,10 @@ Raft formats are those of 0.10.0: hosts can be upgraded one at a time from
 - `nest replicate` to several hosts finishes every host's part and reports
   the ones that failed. One host failing to start no longer ends the job
   while the others copy on unwatched.
+- `nest replicate` right after an eviction copies what was evicted (#1333).
+  It could still see the old copy and end with nothing copied.
+- `nest disk add` waits until the host knows of the new disk (#1337). It
+  could report the path as not usable as a disk.
 - A file whose only copy is on another host's extra disk can be written:
   that host first moves the copy to its primary disk. It needs the new
   version.
@@ -35,7 +39,7 @@ Raft formats are those of 0.10.0: hosts can be upgraded one at a time from
 - A push ends at once and names the source when a posted RDMA write fails
   (ADR-102). Every source needs the new version.
 
-### Reads while a host restarts (ADR-099)
+### Reads while a host restarts (#1336, ADR-099)
 
 - Reads of files only one host holds wait for that host until 15 s after it
   last answered, instead of failing at once as in 0.10.1. A host that stays
@@ -66,8 +70,6 @@ Known limits:
 
 - A host that goes off can hold up reads and listings on the others for up
   to 15 s, once, if many reads want files only it holds.
-- `nest disk add` can report that the path is not usable as a disk if the
-  host has not yet applied the registration. Run it again.
 
 ## 2026-12-26 — Archive claim diagnostics (ADR-104)
 
