@@ -377,18 +377,10 @@ async fn free_space_plan_evicts_redundant_then_offloads_and_respects_rules() {
     .unwrap();
     c.converge().await;
 
-    let free_now = p
-        .status()
-        .await
-        .unwrap()
-        .iter()
-        .find(|s| s.name == "n1")
-        .unwrap()
-        .info
-        .as_ref()
-        .unwrap()
-        .free_bytes;
-    let target = [("n1".into(), free_now + 2 * size - (1 << 20))];
+    // Keep every plan's starting point independent of concurrent disk writes.
+    let free_now = 64u64 << 30;
+    c.node(1).data.store().set_free(Some(free_now));
+    let target = [("n1".into(), free_now + 2 * size)];
     // With no archive chosen, only the redundant copy goes; the sole copy
     // is reported, not offloaded.
     let plan = p.plan(free_goal(&target, &[])).await.unwrap();
@@ -486,17 +478,6 @@ async fn free_space_plan_evicts_redundant_then_offloads_and_respects_rules() {
         .unwrap();
     assert!(wait_job(&c, j).await.error.is_none());
     c.converge().await;
-    let free_now = p
-        .status()
-        .await
-        .unwrap()
-        .iter()
-        .find(|s| s.name == "n1")
-        .unwrap()
-        .info
-        .as_ref()
-        .unwrap()
-        .free_bytes;
     let plan = p
         .plan(free_goal(&[("n1".into(), free_now + size / 2)], &[]))
         .await
