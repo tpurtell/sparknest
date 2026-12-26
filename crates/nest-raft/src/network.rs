@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Snapshot bytes per RPC.
@@ -229,6 +229,7 @@ pub fn register(
 }
 
 pub struct NetworkFactory {
+    pub purged_next: Arc<AtomicU64>,
     pub rpc: Rpc,
     pub incarnation: Option<String>,
     pub stats: Arc<RaftStats>,
@@ -246,12 +247,14 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             target,
             incarnation: self.incarnation.clone(),
             stats: self.stats.clone(),
+            purged_next: self.purged_next.clone(),
             empty_start: None,
         }
     }
 }
 
 pub struct Network {
+    purged_next: Arc<AtomicU64>,
     empty_start: Option<u64>,
     rpc: Rpc,
     target: u64,
@@ -392,14 +395,14 @@ impl RaftNetworkV2<TypeConfig> for Network {
         let start = rpc.prev_log_id.map_or(0, |id| id.index.saturating_add(1));
         crate::check_sequence(start, &rpc.entries)
             .map_err(|e| net_err(&std::io::Error::other(e)))?;
-        // A completely purged read becomes an empty request in alpha.35.
-        // If a stream repeats it while committed data is still missing,
-        // force a fresh probe. A normal commit update at the tip can repeat.
-        let behind =
-            rpc.entries.is_empty() && rpc.leader_commit.is_some_and(|id| id.index >= start);
+        // A new leader can lack a commit notification until its first
+        // quorum. A purged range must restart even during that interval.
+        let behind = rpc.entries.is_empty()
+            && (start < self.purged_next.load(Ordering::Acquire)
+                || rpc.leader_commit.is_some_and(|id| id.index >= start));
         if behind && self.empty_start == Some(start) {
             return Err(net_err(&std::io::Error::other(format!(
-                "stalled Raft replication at {start}: repeated empty append behind commit"
+                "stalled Raft replication at {start}: repeated empty append behind purge or commit"
             ))));
         }
         self.empty_start = behind.then_some(start);

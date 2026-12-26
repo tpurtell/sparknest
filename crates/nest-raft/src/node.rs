@@ -246,6 +246,7 @@ impl MetaNode {
             cfg.node.0,
             Arc::new(config),
             NetworkFactory {
+                purged_next: log.purged_next.clone(),
                 rpc: rpc.clone(),
                 incarnation: incarnation.clone(),
                 stats: lead.stats.clone(),

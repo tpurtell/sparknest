@@ -274,7 +274,7 @@ fn apply_entries(
     // Validate against durable state under the same lock as the write,
     // including on restart when replaying an older node's log.
     let mut last = last_applied(&tx)?;
-    crate::check_sequence(last.map_or(0, |id| id.index + 1), &entries)
+    crate::check_sequence(last.map_or(0, |id| id.index.saturating_add(1)), &entries)
         .map_err(|msg| crate::local_gap(node, msg))?;
     for e in entries {
         let idx = e.log_id.index as i64;

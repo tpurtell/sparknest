@@ -11,7 +11,7 @@ use openraft::{
     BasicNode, EntryPayload,
     network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2},
     raft::AppendEntriesRequest,
-    storage::{RaftLogStorage, RaftStateMachine},
+    storage::{RaftLogReader, RaftLogStorage, RaftStateMachine},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -50,6 +50,7 @@ async fn follower_rejects_gap_and_accepts_retry() {
     let receiver = rpc(1).await;
     let sender = rpc(2).await;
     let mut factory = NetworkFactory {
+        purged_next: Default::default(),
         rpc: sender.clone(),
         incarnation: None,
         stats: Default::default(),
@@ -131,8 +132,14 @@ async fn startup_distinguishes_purge_from_missing_entries() {
         .unwrap();
     }
     LogStore::probe(&path, node).unwrap();
+    assert!(log.limited_get_log_entries(3, 8).await.unwrap().is_empty());
+    assert_eq!(log.limited_get_log_entries(5, 8).await.unwrap().len(), 3);
+    drop(log);
+    let mut log = LogStore::open(&path, node).unwrap();
+    assert!(log.limited_get_log_entries(3, 8).await.unwrap().is_empty());
     for i in [6, 5] {
         db.execute("DELETE FROM log WHERE idx=?1", [i]).unwrap();
+        assert!(log.limited_get_log_entries(5, 8).await.is_err());
         let err = LogStore::probe(&path, node).unwrap_err().to_string();
         assert!(
             err.contains(&format!("node 9: Raft log gap: expected {i}, got 7")),
@@ -163,6 +170,7 @@ async fn replay_stops_before_a_gap() {
 #[tokio::test]
 async fn sender_rejects_discontinuous_entries_without_contacting_receiver() {
     let mut factory = NetworkFactory {
+        purged_next: Default::default(),
         rpc: rpc(2).await,
         incarnation: None,
         stats: Default::default(),
@@ -196,7 +204,6 @@ async fn sender_rejects_discontinuous_entries_without_contacting_receiver() {
 #[tokio::test]
 async fn empty_purged_window_ends_only_the_stalled_stream() {
     use futures::StreamExt;
-    use openraft::storage::RaftLogReader;
     let dir = tempfile::tempdir().unwrap();
     let mut store = LogStore::open(&dir.path().join("sender.sqlite"), NodeId(2)).unwrap();
     store.purge(id(1000)).await.unwrap();
@@ -204,6 +211,7 @@ async fn empty_purged_window_ends_only_the_stalled_stream() {
     assert!(window.is_empty());
     let receiver = rpc(1).await;
     let mut factory = NetworkFactory {
+        purged_next: store.purged_next.clone(),
         rpc: rpc(2).await,
         incarnation: None,
         stats: Default::default(),
@@ -228,8 +236,8 @@ async fn empty_purged_window_ends_only_the_stalled_stream() {
         leader_commit: commit,
     };
     let opt = || RPCOption::new(Duration::from_secs(2));
-    {
-        let input = futures::stream::iter([empty(Some(id(1000))), empty(Some(id(1001)))]);
+    for commit in [None, Some(id(1000))] {
+        let input = futures::stream::iter([empty(commit), empty(commit)]);
         let mut output = client.stream_append(input, opt()).await.unwrap();
         assert!(output.next().await.unwrap().unwrap().is_ok());
         let err = output.next().await.unwrap().unwrap_err();
@@ -240,11 +248,11 @@ async fn empty_purged_window_ends_only_the_stalled_stream() {
         assert!(output.next().await.is_none());
     }
     // Independent heartbeat streams can legitimately report the same
-    // matching point, as can multiple commit updates at the tip.
+    // matching point, even before the first commit.
     for batch in [
         vec![empty(Some(id(1001)))],
         vec![empty(Some(id(1001)))],
-        vec![empty(None), empty(None)],
+        vec![empty(None)],
     ] {
         let count = batch.len();
         let mut output = client

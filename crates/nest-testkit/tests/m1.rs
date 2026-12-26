@@ -393,7 +393,7 @@ async fn wiped_host_catches_up_after_purge_beyond_one_replication_window() {
             .unwrap();
     }
     let last = c.node(leader).meta.applied_index();
-    let raft = c.node(leader).meta.raft();
+    let raft = c.node(leader).meta.raft().clone();
     raft.trigger().snapshot().await.unwrap();
     raft.wait(Some(Duration::from_secs(10)))
         .metrics(
@@ -409,6 +409,7 @@ async fn wiped_host_catches_up_after_purge_beyond_one_replication_window() {
         .purge_log(last)
         .await
         .unwrap();
+    c.restart(3).await;
     raft.wait(Some(Duration::from_secs(10)))
         .metrics(
             |m| m.purged.is_some_and(|s| s.index >= last),
@@ -416,7 +417,6 @@ async fn wiped_host_catches_up_after_purge_beyond_one_replication_window() {
         )
         .await
         .unwrap();
-    c.restart(3).await;
     // Entries go on while it catches up.
     for i in 1000..1020 {
         let l = c.wait_leader().await;
