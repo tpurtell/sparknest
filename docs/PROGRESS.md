@@ -46,10 +46,16 @@ Known limits:
 
 - While hosts still run 0.10.3, a new host cannot ask them: it refuses to
   evict a copy whose other holders are all on 0.10.3. Upgrade those first,
-  or evict afterwards. Hosts on 0.10.3 evict as before, without asking.
-- After activation, a 0.10.3 host added while it was off may report running
-  with its Raft stopped until it is upgraded. After a power cut such hosts
-  can move their metadata to `pre-refound-*` before they stop.
+  or evict afterwards. Hosts on 0.10.3 evict as before, without asking. An
+  offload started on one reports success although a new host kept its copies.
+- After activation, 0.10.3 does not start on a host that was activated. One
+  added while it was off may report running with its Raft stopped until it is
+  upgraded.
+- If the power fails everywhere after activation and the hosts then start
+  with 0.10.3, one of them moves its metadata to `pre-refound-*` and stops.
+  On the new version it can stay out of the cluster. No data is lost: stop
+  it, move its `meta.sqlite*`, `raft.sqlite*`, `snapshots` and `refound`
+  away, put the files from `pre-refound-*` back and start it.
 
 ## 2026-12-26 — Version 0.10.3: release notes
 

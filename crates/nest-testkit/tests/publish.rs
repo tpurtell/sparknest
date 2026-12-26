@@ -114,6 +114,12 @@ async fn a_lost_answer_keeps_the_copies_the_commit_listed() {
     }
     c.heal();
     c.converge().await;
+    // An eviction asks n4's other copy, and a group is tried only once:
+    // both not before n4 may serve again.
+    c.eventually("n4 back", Duration::from_secs(10), |c| {
+        c.node(4).data.lease_valid()
+    })
+    .await;
     // And from now on it is a copy like any other.
     for f in f {
         let v = &c.node(4).vfs;
@@ -123,11 +129,6 @@ async fn a_lost_answer_keeps_the_copies_the_commit_listed() {
         })
         .await;
     }
-    // A group is tried only once, so not before its source may serve.
-    c.eventually("n4 back", Duration::from_secs(10), |c| {
-        c.node(4).data.lease_valid()
-    })
-    .await;
     let r = copy_both(&c, 4, f, 4096, disk).await;
     assert_eq!(r, [Ok(4096), Ok(4096)]);
     for f in f {
