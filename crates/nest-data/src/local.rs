@@ -1020,8 +1020,15 @@ impl DataNode {
                     Ok(())
                 } else if let Some(from) = from.filter(|f| st.exists(*f)) {
                     st.rekey(from, key)
+                } else if !self.writing(key) {
+                    Ok(()) // replayed from the log: an empty object is no copy
                 } else {
-                    st.create(key).map(|_| ())
+                    // Asked again now that it exists: only a file still
+                    // being written may have an empty object.
+                    st.create(key).and_then(|_| match self.writing(key) {
+                        true => Ok(()),
+                        false => st.delete(key).map(|_| ()),
+                    })
                 };
                 match r {
                     Ok(()) => {
@@ -1123,14 +1130,18 @@ impl DataNode {
         st.fenced
             .retain(|(s, k)| *s != mine || !report.deleted.contains(k));
         st.working_on.extend(on_disks);
+        drop(st);
         let owned = {
             let c = self.meta().open_reader()?;
             query::owned_by(&c, me)?
         };
         for a in owned {
-            st.ready.insert(ObjectKey::new(a.id, a.generation));
+            let key = ObjectKey::new(a.id, a.generation);
+            // One granted since the scan is still to be prepared.
+            if self.working_store(key).exists(key) {
+                self.st.lock().ready.insert(key);
+            }
         }
-        drop(st);
         self.ready_notify.notify_waiters();
         Ok(report)
     }
@@ -1298,7 +1309,9 @@ fn reconcile_blocking(
     held: bool,
 ) -> anyhow::Result<ReconcileReport> {
     let (store, me) = (&d.store, d.id);
-    let c = d.meta().open_reader()?;
+    // One view of both: a copy turned into a working object is in either.
+    let mut c = d.meta().open_reader()?;
+    let c = c.transaction()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, me.live_store())?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
@@ -1368,7 +1381,8 @@ fn reconcile_disk(
     id: StoreId,
     held: bool,
 ) -> anyhow::Result<(ReconcileReport, Vec<ObjectKey>)> {
-    let c = d.meta().open_reader()?;
+    let mut c = d.meta().open_reader()?;
+    let c = c.transaction()?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, id)?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))

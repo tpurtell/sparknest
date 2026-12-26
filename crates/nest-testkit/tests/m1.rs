@@ -1,6 +1,7 @@
 //! Milestone 1 acceptance: replicated metadata and local replica lifecycle
 //! on a seven-node in-process cluster.
 
+use nest_data::vfs::oflags;
 use nest_meta::{Command, Reply, query};
 use nest_store::ObjectKey;
 use nest_testkit::TestCluster;
@@ -312,4 +313,68 @@ async fn wiped_node_rejoins_from_snapshot_and_reports_lost_replicas() {
         stores == vec![1]
     })
     .await;
+}
+
+/// `file` read as a program on `on` would.
+async fn read(c: &TestCluster, on: u64, file: FileId) -> Vec<u8> {
+    let v = &c.node(on).vfs;
+    let (fh, _) = v.open(file, 0).await.unwrap();
+    let b = v.read(fh, 0, 1 << 20).await.unwrap();
+    v.release(fh, None).await;
+    b.to_vec()
+}
+
+/// Nothing that is only on its way is reported as lost: a file being
+/// written (new, or a copy turned into the working object, whose sizes the
+/// metadata does not know yet) and a copy still being made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn reconcile_leaves_unfinished_objects_alone() {
+    let mut c = TestCluster::start(3).await;
+    let old = create_file(&c, 3, "edited.bin", b"0123456789").await;
+    let coming = create_file(&c, 1, "coming.bin", b"0123456789").await;
+    c.converge().await;
+    // Written from the first moment on, while node 3 is catching up.
+    c.stop(3).await;
+    c.restart(3).await;
+    c.eventually("session", Duration::from_secs(8), |c| {
+        c.node(3).data.session().is_some()
+    })
+    .await;
+    let v = &c.node(3).vfs;
+    let (new, fh, _) = v
+        .create(
+            FileId::ROOT,
+            b"new.bin",
+            0o644,
+            oflags::WRONLY | oflags::EXCL,
+        )
+        .await
+        .unwrap();
+    v.write(fh, 0, b"abc".to_vec()).await.unwrap();
+    let (eh, _) = v.open(old.id, oflags::RDWR).await.unwrap();
+    v.write(eh, 0, b"X".to_vec()).await.unwrap();
+    v.setattr(old.id, None, Some(4), None, None, Some(eh))
+        .await
+        .unwrap();
+    let kc = ObjectKey::new(coming.id, coming.generation);
+    let st = c.node(3).data.store().begin_staging(kc).unwrap();
+    for _ in 0..5 {
+        let r = c.node(3).data.reconcile().await.unwrap();
+        assert_eq!((r.missing, r.deleted), (vec![], vec![]));
+        assert_eq!((r.recreated, r.rekeyed), (vec![], vec![]));
+    }
+    std::os::unix::fs::FileExt::write_all_at(st.file(), b"0123456789", 0).unwrap();
+    c.node(3).data.store().commit_staging(st).unwrap();
+    v.write(fh, 3, b"def".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    v.release(eh, None).await;
+    c.eventually("both files settled", Duration::from_secs(5), |c| {
+        [new.id, old.id].iter().all(|f| {
+            c.attr(1, *f)
+                .is_some_and(|a| a.gen_state == GenState::Stable)
+        })
+    })
+    .await;
+    assert_eq!(read(&c, 1, new.id).await, b"abcdef");
+    assert_eq!(read(&c, 1, old.id).await, b"X123");
 }
