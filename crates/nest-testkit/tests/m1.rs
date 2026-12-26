@@ -352,8 +352,14 @@ async fn real_copy_survives(c: &TestCluster, a: &FileAttr, name: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let before = listed(c, a.id);
+    c.converge().await; // node 3 knows it, too
     let got = read(c, 3, a.id).await;
     let sel = nest_place::Selector::parse(&format!("/{name}"), "/hub").unwrap();
+    c.eventually("n1 is known by name", Duration::from_secs(5), |c| {
+        let hosts = c.node(1).placer.places();
+        hosts.is_ok_and(|h| h.iter().any(|h| h.name == "n1"))
+    })
+    .await;
     let evicted = c.node(1).placer.evict(&sel, &["n1".into()]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let real: Vec<u64> = (1..=3)
