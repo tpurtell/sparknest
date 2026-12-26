@@ -199,10 +199,11 @@ async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc:
 
 /// The owner of a file being rewritten moves its copy into place on a worker
 /// of its own, so it may know of the rewrite before the new generation is
-/// there. A read in between, on any host, waits for it.
+/// there. A read in between, on any host, waits for it, even where reads do
+/// not wait for restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_waits_for_the_owner_to_prepare_a_rewrite() {
-    let c = ready(3).await;
+    let c = ready_failing_fast(3).await;
     let owner = 1;
     let mut failed = Vec::new();
     for reader in [2, owner] {

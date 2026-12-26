@@ -2780,7 +2780,7 @@ impl Vfs {
         // while the two errors alternate: one read, one limit.
         let (mut failed, mut stale) = (None, None);
         let (mut pause, mut stale_pause) = (READ_PAUSE, STALE_PAUSE);
-        let mut recovering = false;
+        let (mut recovering, mut restarted) = (false, false);
         loop {
             let r = self.read_once(fh, offset, size, recovering).await;
             recovering = true;
@@ -2790,6 +2790,7 @@ impl Vfs {
                         return Err(e);
                     }
                     // Back, it may take a moment until it serves.
+                    restarted = true;
                     (failed, stale) = (None, None);
                     (pause, stale_pause) = (READ_PAUSE, STALE_PAUSE);
                 }
@@ -2800,9 +2801,11 @@ impl Vfs {
                     let wait = Duration::from_millis(self.setting(Setting::ReadRecoveryWait));
                     let (until, pause, longest) = if e == NestError::Stale {
                         let lease = self.d.lease();
-                        let until = (*stale.get_or_insert(now) + lease)
-                            .min(first + wait.max(lease))
-                            .min(give_up);
+                        let mut until =
+                            (*stale.get_or_insert(now) + lease).min(first + wait.max(lease));
+                        if restarted {
+                            until = until.min(give_up);
+                        }
                         (until, &mut stale_pause, Duration::from_millis(200))
                     } else {
                         (first + wait, &mut pause, Duration::from_millis(500))
