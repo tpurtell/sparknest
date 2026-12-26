@@ -69,11 +69,20 @@ one row, both addresses listed.
       "device": "mlx5_0", "port": 1, "netdev": "enp1s0np0",
       "addrs": ["10.55.0.22", "10.55.1.22"], "path_mtu": 4096,
       "bytes_sent": 123, "bytes_received": 456, "ops_sent": 7,
-      "ops_received": 8, "packets_sent": 9, "packets_received": 10
+      "ops_received": 8, "packets_sent": 9, "packets_received": 10,
+      "serving": { "busy_ns": 11, "requests": 12, "wait_ns": 13 }
     }
   ]
 }
 ```
+
+`serving` is the load of the port's one completion thread, which takes and
+answers every read other hosts make here (#1367). `busy_ns` is the time it
+spent on rounds that found work: its rise over that of `mono_ns` is the
+share of time it is busy, and near 1 it limits all readers together.
+`wait_ns / requests` is how long a request had been there when the thread
+took it, at most. Neither `nest io` nor `fabric_timing` counts that wait.
+The stream does not carry them.
 
 `mono_ns` is `CLOCK_MONOTONIC`: comparable only on the same host and boot
 (`boot_id`). `generation` changes when the port table does (0 while the

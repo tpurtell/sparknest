@@ -5,7 +5,7 @@
 
 use axum::{Json, Router, extract::State, routing::get};
 use nest_fabric::Fabric;
-use nest_fabric::counters::{CounterValues, PortInfo};
+use nest_fabric::counters::{CounterValues, PortInfo, ServingValues};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,6 +54,9 @@ pub struct PortSnapshot {
     pub info: PortInfo,
     #[serde(flatten)]
     pub counters: CounterValues,
+    /// The load of the port's completion thread. Only here: the stream's
+    /// layout is fixed by its schema number.
+    pub serving: ServingValues,
 }
 
 fn mono_ns() -> u64 {
@@ -129,7 +132,12 @@ impl Counters {
             ports: ports
                 .into_iter()
                 .zip(values)
-                .map(|(info, counters)| PortSnapshot { info, counters })
+                .zip(f.as_ref().map(|f| f.serving()).unwrap_or_default())
+                .map(|((info, counters), serving)| PortSnapshot {
+                    info,
+                    counters,
+                    serving,
+                })
                 .collect(),
         }
     }

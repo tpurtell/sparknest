@@ -472,6 +472,7 @@ pub(crate) struct Device {
     /// The port as /sys/class/infiniband names it (ADR-051).
     info: crate::counters::PortInfo,
     counters: crate::counters::PortCounters,
+    serving: crate::counters::ServingCounters,
     cq: Arc<Cq>,
     landing: Tiers,
     staging: Tiers,
@@ -912,6 +913,7 @@ impl Fabric {
                 id: devices.len() as u32,
                 info,
                 counters: Default::default(),
+                serving: Default::default(),
                 ctx,
                 cq,
                 landing,
@@ -1092,6 +1094,11 @@ impl Fabric {
     pub fn port_counters(&self, out: &mut Vec<crate::counters::CounterValues>) {
         out.clear();
         out.extend(self.devices.iter().map(|d| d.counters.load()));
+    }
+
+    /// The load of each port's completion thread, in the order of `ports`.
+    pub fn serving(&self) -> Vec<crate::counters::ServingValues> {
+        self.devices.iter().map(|d| d.serving.load()).collect()
     }
 
     /// Chunk-sized landing slots per device.
@@ -1900,7 +1907,9 @@ impl Fabric {
 
     // ------------------------------------------------------------ completions
 
-    fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc) {
+    /// `emptied`: when the queue was last known to be empty, so this
+    /// completion arrived after it.
+    fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc, emptied: std::time::Instant) {
         let (kind, lane_id, idx) = wr_parts(wc.wr_id);
         let lane = self.lanes.lock().get(&lane_id).cloned();
         let fail_lane = || {
@@ -1960,7 +1969,10 @@ impl Fabric {
                     .to_vec();
                 let _ = self.post_ring(&l, idx);
                 match msg.first().copied() {
-                    Some(KIND_READ) if msg.len() >= 48 => self.serve(l, ReadReq::decode(&msg)),
+                    Some(KIND_READ) if msg.len() >= 48 => {
+                        dev.serving.request(emptied.elapsed());
+                        self.serve(l, ReadReq::decode(&msg))
+                    }
                     Some(KIND_ERR) if msg.len() >= 8 => {
                         let slot = u32::from_le_bytes(msg[4..8].try_into().unwrap());
                         let w = self.pending.lock().remove(&(dev.id, slot));
@@ -2448,12 +2460,16 @@ impl Reservation {
 /// completion channel and the serving ring's eventfd.
 fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
     use std::os::fd::AsRawFd;
-    let mut wcs = [nf_wc::default(); 32];
+    // Room for more than readers usually have waiting, so that one poll
+    // empties the queue (the serving counters' wait counts from there).
+    let mut wcs = [nf_wc::default(); 256];
     let fd = dev.cq.fd();
     let mut idle_spins = 0u32;
     let mut armed = false;
     let mut last_work = std::time::Instant::now();
+    let mut emptied = last_work;
     while !stop.load(Ordering::Relaxed) {
+        let start = std::time::Instant::now();
         let n = match dev.cq.poll(&mut wcs) {
             Ok(n) => n,
             Err(e) => {
@@ -2463,13 +2479,17 @@ fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
         };
         let Some(f) = weak.upgrade() else { return };
         for wc in &wcs[..n] {
-            f.on_completion(&dev, wc);
+            f.on_completion(&dev, wc, emptied);
+        }
+        if n < wcs.len() {
+            emptied = start;
         }
         let served = f.serve_work(&dev);
         drop(f);
         if n > 0 || served {
             idle_spins = 0;
             last_work = std::time::Instant::now();
+            dev.serving.busy(last_work.duration_since(start));
             continue;
         }
         idle_spins += 1;
@@ -2510,6 +2530,8 @@ fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
         ];
         // SAFETY: valid pollfds for the duration of the call.
         let r = unsafe { libc::poll(pfd.as_mut_ptr(), 2, 50) };
+        // What woke us arrived just now, not when we went to sleep.
+        emptied = std::time::Instant::now();
         if r > 0 {
             if pfd[0].revents != 0 {
                 let _ = dev.cq.take_event();
