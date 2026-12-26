@@ -3672,6 +3672,18 @@ takes 1 to 11 s.
 - Reads of a process being killed stop waiting, and so do all reads when the
   daemon ends: unmounting has to wait for their replies.
 
+**Addition (2026-12-26): closing a sealed file asks the daemon nothing.** A
+descriptor's close sends a FLUSH, which the kernel waits for even in a
+process being killed. On a CPU whose two entries are held by waiting reads,
+servers that had only files of this host open hung for two minutes and kept
+their GPUs. Sealed files opened for reading are now opened with
+`FOPEN_NOFLUSH`; everything else keeps its FLUSH. Nothing is left to write
+back on such an open, and the daemon's FLUSH only drops `fcntl` locks of the
+closing process. RELEASE does that once the last descriptor (`dup`, `fork`)
+is closed, so such a read lock can last longer than POSIX says. It keeps out
+only writers with locks, and a sealed file cannot be opened for writing.
+Other requests on such a CPU still wait.
+
 ## ADR-100 — A filled push slot counts only for the grant it was sent for (2026-12-25; amends ADR-063)
 
 **Context.** One grant can be filled twice: a source whose RDMA write
