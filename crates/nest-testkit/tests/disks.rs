@@ -710,3 +710,33 @@ async fn disk_init_waits_for_registration_on_the_host() {
     assert_eq!(id, NodeId(host).disk_store(1));
     assert!(c.node(host).data.disk(id).is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn empty_extra_disk_copy_falls_back_to_remote_primary() {
+    let c = ready(3).await;
+    let p = &c.node(1).placer;
+    let disk = p
+        .add_disk("n2", &disk_dir(&c, 2, "nvme1"), None)
+        .await
+        .unwrap();
+    let file = write_file(&c, 1, "extra", 42, 4096).await;
+    let job = p
+        .replicate(
+            Selector::parse("/extra", "/hub").unwrap(),
+            vec!["n2 (D2)".into()],
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(wait_job(&c, job).await.error.is_none());
+    c.converge().await;
+
+    let node = c.node(2);
+    let key = nest_store::ObjectKey::new(file, c.attr(2, file).unwrap().generation);
+    let (source, store) = node.data.servable_local(key).unwrap();
+    assert_eq!(source, disk);
+    std::fs::write(store.path(key), b"").unwrap();
+    assert_eq!(read_all(&node.vfs, file).await, vec![42; 4096]);
+    assert_eq!(store.size(key).unwrap(), 0);
+    assert_eq!(stores_of(&c, file), [StoreId(1), disk]);
+}
