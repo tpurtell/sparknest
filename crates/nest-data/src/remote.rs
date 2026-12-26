@@ -73,6 +73,13 @@ pub(crate) enum DataReq {
         file: FileId,
         generation: Generation,
     },
+    /// Read from this exact store, without gateway or disk fallback.
+    ProbeReplica {
+        file: FileId,
+        generation: Generation,
+        store: nest_types::StoreId,
+        size: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

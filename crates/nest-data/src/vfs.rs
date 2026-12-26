@@ -1624,12 +1624,15 @@ impl Vfs {
     /// file is never moved just to edit it.
     async fn choose_owner(&self, a: &FileAttr, discard: bool) -> NestResult<NodeId> {
         let me = self.me();
-        if discard || a.size == 0 || self.d.servable(ObjectKey::new(a.id, a.generation)) {
+        if discard || a.size == 0 {
             return Ok(me);
         }
         // Held only on one of this host's disks: that copy becomes the
         // working object once it is in the live store (ADR-073).
-        if self.holds_live(a) && self.pull_to_live(a).await.is_ok() {
+        if self.holds_live(a)
+            && self.pull_to_live(a).await.is_ok()
+            && self.confirm_store(a, me.live_store(), me).await
+        {
             return Ok(me);
         }
         // A holder can be an archive gateway or serve only an extra
@@ -1639,7 +1642,7 @@ impl Vfs {
         for h in self.remote_hosts(a, &stores) {
             if !stores.contains(&h.live_store()) {
                 disks.push(h);
-            } else if self.call(h, &DataReq::Ping).await.is_ok() {
+            } else if self.confirm_store(a, h.live_store(), h).await {
                 return Ok(h);
             }
         }
@@ -1652,7 +1655,9 @@ impl Vfs {
         let mut last_error = NestError::Unavailable("no reachable node holds this file".into());
         for h in disks {
             match remote::call(self.rpc(), h, &req, COPY_RECOVERY_WAIT).await {
-                Ok(DataResp::Done) => return Ok(h),
+                Ok(DataResp::Done) if self.confirm_store(a, h.live_store(), h).await => {
+                    return Ok(h);
+                }
                 Ok(_) => last_error = NestError::Io(format!("unexpected reply from node {h}")),
                 Err(e) => last_error = e,
             }
@@ -2286,6 +2291,15 @@ impl Vfs {
                 }
             }
             DataReq::Ping => Ok(DataResp::Done),
+            DataReq::ProbeReplica {
+                file,
+                generation,
+                store,
+                size,
+            } => self
+                .probe_replica(ObjectKey::new(file, generation), store, size)
+                .await
+                .map(DataResp::Data),
             DataReq::PrepareOwner { file, generation } => match self.raw_attr(file) {
                 Ok(a)
                     if a.generation == generation
@@ -4262,6 +4276,100 @@ impl Vfs {
         }
     }
 
+    // A normal Read may silently use another disk or even the archive
+    // being evicted. Open the named object afresh, including for empty files.
+    async fn probe_replica(
+        &self,
+        key: ObjectKey,
+        store: nest_types::StoreId,
+        size: u64,
+    ) -> NestResult<Vec<u8>> {
+        let d = self.d.clone();
+        tokio::task::spawn_blocking(move || {
+            if store.host().is_some_and(|h| h != d.id())
+                || !d.may_serve_now(store, key)
+                || !d.lists(store, key)?
+            {
+                return Err(NestError::Stale);
+            }
+            let st = d.store_for(store).ok_or(NestError::NotFound)?;
+            let f = st.open_read(key).map_err(io)?;
+            if f.metadata().map_err(io)?.len() != size {
+                return Err(NestError::Stale);
+            }
+            pread(&f, size.saturating_sub(1), 1)
+        })
+        .await
+        .expect("blocking task")
+    }
+
+    async fn confirm_store(&self, a: &FileAttr, store: nest_types::StoreId, host: NodeId) -> bool {
+        let (file, generation, size) = (a.id, a.generation, a.size);
+        let result = if host == self.me() {
+            self.probe_replica(ObjectKey::new(file, generation), store, size)
+                .await
+                .map(DataResp::Data)
+        } else {
+            self.call(
+                host,
+                &DataReq::ProbeReplica {
+                    file,
+                    generation,
+                    store,
+                    size,
+                },
+            )
+            .await
+        };
+        matches!(result, Ok(DataResp::Data(bytes)) if bytes.len() == usize::from(size != 0))
+    }
+
+    pub(crate) async fn confirm_other(
+        &self,
+        a: &FileAttr,
+        retiring: nest_types::StoreId,
+    ) -> NestResult<()> {
+        let mut failed = Vec::new();
+        for store in self.live_stores(a)? {
+            if store == retiring {
+                continue;
+            }
+            let hosts = match store.host() {
+                Some(h) => vec![h],
+                None => self
+                    .d
+                    .archive_row(store)
+                    .map(|(_, cfg)| cfg.gateways)
+                    .unwrap_or_default(),
+            };
+            for host in &hosts {
+                if self.confirm_store(a, store, *host).await {
+                    return Ok(());
+                }
+            }
+            failed.push((store, hosts));
+        }
+        if failed.is_empty() {
+            return Err(NestError::Busy("last live copy".into()));
+        }
+        let stores = self.q(query::stores)?;
+        let names = failed
+            .into_iter()
+            .map(|(s, hosts)| {
+                let name = stores
+                    .iter()
+                    .find(|r| r.id == s)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("unknown store");
+                format!("{name} ({hosts:?})")
+            })
+            .collect::<Vec<_>>();
+        Err(NestError::Unavailable(format!(
+            "no readable copy confirmed on {}",
+            names.join(", ")
+        )))
+    }
+
     /// Remove this node's copy of `file` (refused for the last live copy).
     pub async fn evict_here(&self, file: FileId) -> NestResult<bool> {
         self.evict_from(file, self.me().live_store()).await
@@ -4275,6 +4383,11 @@ impl Vfs {
         generation: Generation,
         store: nest_types::StoreId,
     ) -> NestResult<()> {
+        let a = self.raw_attr(file)?;
+        if a.generation != generation || a.gen_state != GenState::Stable {
+            return Err(NestError::NotFound);
+        }
+        self.confirm_other(&a, store).await?;
         self.propose(Command::RetireReplica {
             file,
             generation,
@@ -4296,17 +4409,10 @@ impl Vfs {
                 m.remove(&key);
             }
         }
-        let me_store = store;
-        if !self.q(|c| query::has_live_replica(c, file, a.generation, me_store))? {
+        if !self.q(|c| query::has_live_replica(c, file, a.generation, store))? {
             return Ok(false);
         }
-        self.propose(Command::RetireReplica {
-            file,
-            generation: a.generation,
-            store: me_store,
-            allow_last: false,
-        })
-        .await?;
+        self.evict_generation(file, a.generation, store).await?;
         Ok(true)
     }
 

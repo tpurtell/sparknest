@@ -427,3 +427,39 @@ async fn concurrent_first_writes_from_several_hosts() {
         assert_eq!(read_all(&c, 1, f).await.len(), 1 + 8 * 64, "round {round}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_eviction_requires_readable_survivor() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "keep", b"complete").await;
+    let key = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    replicate(&c, f, 1, 2).await;
+    let v = &c.node(1).vfs;
+    let source = NodeId(1).live_store();
+    let path = c.node(2).data.store().path(key);
+    std::fs::write(&path, b"short").unwrap();
+    assert!(v.evict_here(f).await.is_err());
+    std::fs::remove_file(path).unwrap();
+    assert!(v.evict_generation(f, key.generation, source).await.is_err());
+    assert_eq!(read_all(&c, 1, f).await, b"complete");
+    replicate(&c, f, 1, 3).await;
+    v.evict_generation(f, key.generation, source).await.unwrap();
+    c.converge().await;
+    assert_eq!(read_all(&c, 3, f).await, b"complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn holder_check_skips_missing_owner() {
+    let c = ready(3).await;
+    let f = file(&c, 1, "edit", b"complete").await;
+    replicate(&c, f, 1, 2).await;
+    let v = &c.node(3).vfs;
+    let first = v.read_order(f).unwrap()[0];
+    let key = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    std::fs::remove_file(c.node(first.0).data.store().path(key)).unwrap();
+    let (fh, _) = v.open(f, RW).await.unwrap();
+    v.write(fh, 0, b"C".to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    wait_stable(&c, f).await;
+    assert_eq!(read_all(&c, 3, f).await, b"Complete");
+}
