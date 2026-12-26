@@ -4006,7 +4006,7 @@ components:
           type: array
           items:
             type: object
-            required: [device, port, netdev, addrs, path_mtu, bytes_sent, bytes_received, ops_sent, ops_received, packets_sent, packets_received]
+            required: [device, port, netdev, addrs, path_mtu, bytes_sent, bytes_received, ops_sent, ops_received, packets_sent, packets_received, serving]
             properties:
               device:
                 type: string
@@ -4033,6 +4033,20 @@ components:
                 description: Estimated, ceil(bytes / path_mtu) per operation.
               packets_received:
                 type: integer
+              serving:
+                type: object
+                description: The load of the port's completion thread (docs/RDMA-COUNTERS.md).
+                required: [busy_ns, requests, wait_ns]
+                properties:
+                  busy_ns:
+                    type: integer
+                    description: Time spent on rounds that found work.
+                  requests:
+                    type: integer
+                    description: Read requests taken.
+                  wait_ns:
+                    type: integer
+                    description: How long those had been there, summed; an estimate (docs/RDMA-COUNTERS.md).
 
     WsPageMessage:
       description: Page-to-server WebSocket frames (`/v1/ws`).

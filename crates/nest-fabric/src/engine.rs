@@ -68,6 +68,13 @@ pub struct FabricConfig {
     /// Smaller slot tiers for small reads (page faults, lookup rows, kernel
     /// requests), below `chunk`.
     pub small_tiers: Vec<Tier>,
+    /// Served reads of at least this many bytes are done by the kernel's
+    /// io_uring worker threads instead of the completion thread, unless
+    /// the thread has no other read to look after (ADR-108).
+    pub serve_workers_from: usize,
+    /// At most this many such threads per device; and as many again for
+    /// smaller reads that would block, which the kernel counts apart.
+    pub serve_workers: u32,
     /// Outstanding requests per lane (per direction).
     pub window: u32,
     /// Bytes of remote reads this host has outstanding at once, over all
@@ -136,6 +143,8 @@ impl Default for FabricConfig {
                     staging: 256,
                 },
             ],
+            serve_workers_from: 256 << 10,
+            serve_workers: 8,
             window: 128,
             inflight_bytes: 0,
             devices: Vec::new(),
@@ -472,6 +481,7 @@ pub(crate) struct Device {
     /// The port as /sys/class/infiniband names it (ADR-051).
     info: crate::counters::PortInfo,
     counters: crate::counters::PortCounters,
+    serving: crate::counters::ServingCounters,
     cq: Arc<Cq>,
     landing: Tiers,
     staging: Tiers,
@@ -527,6 +537,8 @@ struct ServeOp {
     file: ServeFile,
     done: usize,
     want: usize,
+    /// Done by the kernel's worker threads.
+    workers: bool,
     at: std::time::Instant,
     submitted: std::time::Instant,
 }
@@ -536,27 +548,58 @@ struct ServeRing {
     ops: Vec<Option<ServeOp>>,
     free: Vec<usize>,
     waiting: std::collections::VecDeque<Waiting>,
+    /// The kernel has refused reads once (logged the first time).
+    refused: bool,
 }
 
 impl ServeRing {
-    fn new(wake: &std::fs::File) -> std::io::Result<ServeRing> {
+    fn new(wake: &std::fs::File, cfg: &FabricConfig) -> std::io::Result<ServeRing> {
         use std::os::fd::AsRawFd;
         let ring = io_uring::IoUring::new(SERVE_DEPTH as u32)?;
+        // Both kinds of worker: a read sent straight to the workers has no
+        // file looked up yet, so the kernel counts it as unbounded work,
+        // even on a regular file, and that kind is unlimited unless set.
+        // The bounded kind does the other reads, when they would block. So
+        // there can be n of each. The limits are kept with the ring and
+        // apply to the thread that submits.
+        let n = cfg.serve_workers.max(1);
+        ring.submitter().register_iowq_max_workers(&mut [n, n])?;
         ring.submitter().register_eventfd(wake.as_raw_fd())?;
         Ok(ServeRing {
             ring,
             ops: (0..SERVE_DEPTH).map(|_| None).collect(),
             free: (0..SERVE_DEPTH).rev().collect(),
             waiting: Default::default(),
+            refused: false,
         })
     }
 
-    /// Queue the (rest of the) read of op `idx`. Returns false if the
-    /// submission queue is full (it is sized for every op, so never).
-    fn push(&mut self, idx: usize) -> bool {
+    /// Hand the queued reads to the kernel. Those it does not take (it may
+    /// be short of memory) stay queued for the next round: the poller
+    /// calls this every round, and does not sleep while a read is out.
+    fn submit(&mut self) {
+        if self.ring.submission().is_empty() {
+            return;
+        }
+        if let Err(error) = self.ring.submit()
+            && !self.refused
+        {
+            self.refused = true;
+            tracing::warn!(%error, "the kernel refused reads for other hosts; trying again (logged once)");
+        }
+    }
+
+    /// Queue the (rest of the) read of op `idx`, for `submit`. The queue
+    /// has room for every op.
+    fn push(&mut self, idx: usize) {
         use std::os::fd::AsRawFd;
         let Some(op) = self.ops[idx].as_ref() else {
-            return false;
+            return;
+        };
+        let flags = if op.workers {
+            io_uring::squeue::Flags::ASYNC
+        } else {
+            io_uring::squeue::Flags::empty()
         };
         let e = io_uring::opcode::Read::new(
             io_uring::types::Fd(op.file.file.as_raw_fd()),
@@ -565,11 +608,13 @@ impl ServeRing {
         )
         .offset(op.req.offset + op.done as u64)
         .build()
+        .flags(flags)
         .user_data(idx as u64);
         // SAFETY: the buffer is op's staging slot and the fd its open
         // object, both owned by `ops[idx]` until this read's completion is
         // reaped (and leaked with the ring if it never is, see Drop).
-        unsafe { self.ring.submission().push(&e) }.is_ok()
+        let queued = unsafe { self.ring.submission().push(&e) };
+        debug_assert!(queued.is_ok());
     }
 }
 
@@ -816,6 +861,8 @@ pub struct Stats {
     pub serve_read_ns: AtomicU64,
     /// Reads served through the io_uring path (all of them now).
     pub served_fast: AtomicU64,
+    /// Of those, handed to the kernel's worker threads (ADR-108).
+    pub served_by_workers: AtomicU64,
     /// Reads made through a `Reservation` (answered by callback).
     pub read_now: AtomicU64,
     /// Remote writes this host made (answered, applied), and their bytes.
@@ -896,7 +943,7 @@ impl Fabric {
             let wake = std::fs::File::from(unsafe {
                 <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(efd)
             });
-            let serve = Mutex::new(ServeRing::new(&wake)?);
+            let serve = Mutex::new(ServeRing::new(&wake, &cfg)?);
             let info = crate::counters::PortInfo {
                 device: r.ibdev.clone(),
                 port: r.port,
@@ -912,6 +959,7 @@ impl Fabric {
                 id: devices.len() as u32,
                 info,
                 counters: Default::default(),
+                serving: Default::default(),
                 ctx,
                 cq,
                 landing,
@@ -1092,6 +1140,11 @@ impl Fabric {
     pub fn port_counters(&self, out: &mut Vec<crate::counters::CounterValues>) {
         out.clear();
         out.extend(self.devices.iter().map(|d| d.counters.load()));
+    }
+
+    /// The load of each port's completion thread, in the order of `ports`.
+    pub fn serving(&self) -> Vec<crate::counters::ServingValues> {
+        self.devices.iter().map(|d| d.serving.load()).collect()
     }
 
     /// Chunk-sized landing slots per device.
@@ -1900,7 +1953,8 @@ impl Fabric {
 
     // ------------------------------------------------------------ completions
 
-    fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc) {
+    /// `emptied`: when the thread last found the queue empty, or woke up.
+    fn on_completion(self: &Arc<Self>, dev: &Arc<Device>, wc: &nf_wc, emptied: std::time::Instant) {
         let (kind, lane_id, idx) = wr_parts(wc.wr_id);
         let lane = self.lanes.lock().get(&lane_id).cloned();
         let fail_lane = || {
@@ -1960,7 +2014,10 @@ impl Fabric {
                     .to_vec();
                 let _ = self.post_ring(&l, idx);
                 match msg.first().copied() {
-                    Some(KIND_READ) if msg.len() >= 48 => self.serve(l, ReadReq::decode(&msg)),
+                    Some(KIND_READ) if msg.len() >= 48 => {
+                        dev.serving.request(emptied.elapsed());
+                        self.serve(l, ReadReq::decode(&msg))
+                    }
                     Some(KIND_ERR) if msg.len() >= 8 => {
                         let slot = u32::from_le_bytes(msg[4..8].try_into().unwrap());
                         let w = self.pending.lock().remove(&(dev.id, slot));
@@ -2148,14 +2205,17 @@ impl Fabric {
         };
         let (file, generation) = (FileId(req.file), Generation(req.generation));
         match src.open_now(file, generation) {
+            // Started by `serve_work`, once this round's requests are all
+            // here and finished reads are off the ring: only then is it
+            // known whether a read is alone.
             Some(Ok(f)) => {
-                lane.dev.serve.lock().waiting.push_back(Waiting {
-                    lane: lane.clone(),
+                let dev = lane.dev.clone();
+                dev.serve.lock().waiting.push_back(Waiting {
+                    lane,
                     req,
                     file: f,
                     at,
                 });
-                self.pump(&lane.dev);
             }
             Some(Err(e)) => self.answer(&lane, &req, Err(e)),
             None => {
@@ -2213,11 +2273,11 @@ impl Fabric {
             || self.pulls.lock().values().any(|p| p.lane.dev.id == dev.id)
     }
 
-    /// Start waiting reads that have a staging slot and ring room.
+    /// Start waiting reads that have a staging slot and ring room, and
+    /// whatever `reap` queued again.
     fn pump(&self, dev: &Device) {
         let mut g = dev.serve.lock();
         let s = &mut *g;
-        let mut started = false;
         let mut i = 0;
         while i < s.waiting.len() && !s.free.is_empty() {
             let len = (s.waiting[i].req.len as usize).min(self.cfg.chunk);
@@ -2225,6 +2285,15 @@ impl Fabric {
                 i += 1;
                 continue;
             };
+            // Submitted plainly, a buffered read is done right here: page
+            // allocation, read-ahead and copy, on the thread every reader
+            // depends on. Large ones go to the kernel's workers, except a
+            // lone one: it holds nobody up, and is quicker without them.
+            let workers = len >= self.cfg.serve_workers_from
+                && (s.free.len() < SERVE_DEPTH || s.waiting.len() > 1);
+            if workers {
+                self.stats.served_by_workers.fetch_add(1, Ordering::Relaxed);
+            }
             let w = s.waiting.remove(i).expect("in range");
             let idx = s.free.pop().expect("checked");
             s.ops[idx] = Some(ServeOp {
@@ -2234,14 +2303,13 @@ impl Fabric {
                 file: w.file,
                 done: 0,
                 want: len,
+                workers,
                 at: w.at,
                 submitted: std::time::Instant::now(),
             });
-            started |= s.push(idx);
+            s.push(idx);
         }
-        if started {
-            let _ = s.ring.submit();
-        }
+        s.submit();
     }
 
     /// Finished io_uring reads: continue short ones, answer the rest.
@@ -2258,14 +2326,13 @@ impl Fabric {
             if cqes.is_empty() {
                 return false;
             }
-            let mut again = false;
             for (ud, res) in cqes {
                 let idx = ud as usize;
                 let Some(op) = s.ops.get_mut(idx).and_then(|o| o.as_mut()) else {
                     continue;
                 };
                 if res == -libc::EINTR || res == -libc::EAGAIN {
-                    again |= s.push(idx);
+                    s.push(idx);
                     continue;
                 }
                 if res > 0 {
@@ -2273,7 +2340,7 @@ impl Fabric {
                     // A short read mid-file is not the end: read the rest
                     // (taking it for EOF once truncated a reader's file).
                     if op.done < op.want {
-                        again |= s.push(idx);
+                        s.push(idx);
                         continue;
                     }
                 }
@@ -2287,9 +2354,6 @@ impl Fabric {
                     Ok(op.done)
                 };
                 finished.push((op, r));
-            }
-            if again {
-                let _ = s.ring.submit();
             }
         }
         for (op, r) in finished {
@@ -2448,12 +2512,16 @@ impl Reservation {
 /// completion channel and the serving ring's eventfd.
 fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
     use std::os::fd::AsRawFd;
-    let mut wcs = [nf_wc::default(); 32];
+    // More than readers usually have waiting, so that one poll empties the
+    // queue: the wait counted for a request starts from there.
+    let mut wcs = [nf_wc::default(); crate::verbs::Cq::POLL_MAX];
     let fd = dev.cq.fd();
     let mut idle_spins = 0u32;
     let mut armed = false;
     let mut last_work = std::time::Instant::now();
+    let mut emptied = last_work;
     while !stop.load(Ordering::Relaxed) {
+        let start = std::time::Instant::now();
         let n = match dev.cq.poll(&mut wcs) {
             Ok(n) => n,
             Err(e) => {
@@ -2463,13 +2531,17 @@ fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
         };
         let Some(f) = weak.upgrade() else { return };
         for wc in &wcs[..n] {
-            f.on_completion(&dev, wc);
+            f.on_completion(&dev, wc, emptied);
+        }
+        if n < wcs.len() {
+            emptied = start;
         }
         let served = f.serve_work(&dev);
         drop(f);
         if n > 0 || served {
             idle_spins = 0;
             last_work = std::time::Instant::now();
+            dev.serving.busy(last_work.duration_since(start));
             continue;
         }
         idle_spins += 1;
@@ -2510,6 +2582,9 @@ fn poller(weak: Weak<Fabric>, dev: Arc<Device>, stop: Arc<AtomicBool>) {
         ];
         // SAFETY: valid pollfds for the duration of the call.
         let r = unsafe { libc::poll(pfd.as_mut_ptr(), 2, 50) };
+        // What woke us arrived before this, but not when we went to sleep:
+        // the wait counted leaves out how long waking took.
+        emptied = std::time::Instant::now();
         if r > 0 {
             if pfd[0].revents != 0 {
                 let _ = dev.cq.take_event();
@@ -2552,6 +2627,129 @@ mod tests {
         );
         assert_eq!(reported, Some(libc::EIO));
         request_flush(|| Ok(()), |_| panic!("successful transition"));
+    }
+
+    /// Serves the read end of a pipe: reads of it end only when it is fed.
+    struct Held(Arc<std::fs::File>);
+
+    impl ReadSource for Held {
+        fn open_now(&self, _: FileId, _: Generation) -> Option<Result<ServeFile, NestError>> {
+            Some(Ok(ServeFile {
+                file: self.0.clone(),
+                guard: Box::new(()),
+            }))
+        }
+        fn open(
+            &self,
+            _: FileId,
+            _: Generation,
+        ) -> BoxFuture<'static, Result<ServeFile, NestError>> {
+            unreachable!("always open")
+        }
+    }
+
+    /// When serving stops with reads still running, the kernel may yet
+    /// write into their staging slots: these do not go back to the pool.
+    /// They stay with their device, which such reads keep in memory for as
+    /// long as the process runs, with its ring and their open files. The
+    /// daemon stops serving only to end; this test does not show that
+    /// anything is freed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slots_of_running_reads_stay_out_of_the_pool() {
+        let mut hosts = Vec::new();
+        for id in 1..=2 {
+            let rpc = nest_rpc::Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "slots-test".into(),
+                secret: b"s".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(2),
+            })
+            .await
+            .unwrap();
+            let cfg = FabricConfig {
+                server_slots: 8,
+                ..FabricConfig::default()
+            };
+            let Some(f) = Fabric::start(NodeId(id), cfg, rpc.clone()).unwrap() else {
+                return; // no RoCE here
+            };
+            hosts.push((rpc, f));
+        }
+        hosts[1].0.set_peer(NodeId(1), hosts[0].0.local_addr());
+        let (r, feed) = nix::unistd::pipe().unwrap();
+        let src: Arc<dyn ReadSource> = Arc::new(Held(Arc::new(r.into())));
+        let (reader_rpc, reader) = hosts.pop().unwrap();
+        let (rpc, server) = hosts.pop().unwrap();
+        server.set_source(Arc::downgrade(&src));
+        let reads: Vec<_> = (0..3)
+            .map(|_| {
+                let f = reader.clone();
+                tokio::spawn(async move {
+                    let r = f.read(NodeId(1), FileId(1), Generation(1), 0, 1 << 20);
+                    r.await.map(|b| b.len())
+                })
+            })
+            .collect();
+        let until = async |what: &str, done: &dyn Fn() -> bool| {
+            for _ in 0..2000 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never: {what}");
+        };
+        let pools: Vec<_> = server
+            .devices
+            .iter()
+            .map(|d| d.staging.big().clone())
+            .collect();
+        let free = || pools.iter().map(|p| p.available()).sum::<usize>();
+        let all = 8 * pools.len();
+        until("three reads running", &|| free() == all - 3).await;
+        let gone = Arc::downgrade(&server);
+        server.shutdown();
+        reader.shutdown();
+        drop((server, rpc));
+        reads.iter().for_each(|r| r.abort());
+        // Its thread, which submitted the reads, holds it while it works.
+        until("serving has stopped", &|| gone.strong_count() == 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(free(), all - 3, "a slot went back while being read into");
+        drop((feed, reader, reader_rpc));
+    }
+
+    /// Reads the kernel refuses are not lost: they are offered again.
+    #[test]
+    fn refused_reads_stay_queued() {
+        // A disabled ring refuses every submission until it is enabled.
+        let mut s = ServeRing {
+            ring: io_uring::IoUring::builder()
+                .setup_r_disabled()
+                .build(4)
+                .unwrap(),
+            ops: Vec::new(),
+            free: Vec::new(),
+            waiting: Default::default(),
+            refused: false,
+        };
+        // SAFETY: a no-op uses no memory of ours.
+        unsafe {
+            s.ring
+                .submission()
+                .push(&io_uring::opcode::Nop::new().build())
+        }
+        .unwrap();
+        s.submit();
+        s.submit();
+        assert!(s.refused);
+        assert_eq!(s.ring.submission().len(), 1);
+        assert_eq!(s.ring.completion().len(), 0);
+        s.ring.submitter().register_enable_rings().unwrap();
+        s.submit();
+        assert_eq!(s.ring.submission().len(), 0);
+        assert_eq!(s.ring.completion().len(), 1);
     }
 
     #[test]

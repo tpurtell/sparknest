@@ -60,6 +60,50 @@ impl PortCounters {
     }
 }
 
+/// What a port's completion thread spends on its work. One thread per RDMA
+/// device takes every request, starts every served read and answers it, so
+/// near 100% busy it limits all of this host's readers together (#1367).
+#[derive(Default)]
+pub(crate) struct ServingCounters {
+    busy_ns: AtomicU64,
+    requests: AtomicU64,
+    wait_ns: AtomicU64,
+}
+
+/// `ServingCounters` at a moment; cumulative since the daemon started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ServingValues {
+    /// Time the thread spent on rounds that found work.
+    pub busy_ns: u64,
+    /// Read requests taken from the completion queue.
+    pub requests: u64,
+    /// How long they had been there, summed, as far as the thread can tell:
+    /// since it last emptied the queue, or since it woke up. Leaves out the
+    /// time waking took.
+    pub wait_ns: u64,
+}
+
+impl ServingCounters {
+    pub(crate) fn busy(&self, d: std::time::Duration) {
+        self.busy_ns
+            .fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn request(&self, waited: std::time::Duration) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.wait_ns
+            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn load(&self) -> ServingValues {
+        ServingValues {
+            busy_ns: self.busy_ns.load(Ordering::Relaxed),
+            requests: self.requests.load(Ordering::Relaxed),
+            wait_ns: self.wait_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[inline]
 fn packets(bytes: u64, mtu: u32) -> u64 {
     bytes.div_ceil(mtu.max(256) as u64).max(1)

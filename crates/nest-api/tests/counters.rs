@@ -159,6 +159,11 @@ async fn stream_and_snapshot_show_the_bytes_moved() {
     assert!(seqs.windows(2).all(|w| w[1] > w[0]));
     assert_eq!(rx - rx0, 8 << 20, "stream: received bytes");
 
+    // The side that served them says what its completion thread did.
+    let served = server.serving();
+    assert_eq!(served.iter().map(|s| s.requests).sum::<u64>(), 8);
+    assert!(served.iter().map(|s| s.busy_ns).sum::<u64>() > 0);
+
     let j = http_get(addr, "/v1/rdma/counters").await;
     assert_eq!(j["schema"], 1);
     assert_eq!(j["start_id"].as_u64(), Some(counters.start_id()));
@@ -171,5 +176,8 @@ async fn stream_and_snapshot_show_the_bytes_moved() {
     assert_eq!(http_rx, rx, "snapshot and stream disagree");
     assert!(ports.iter().all(|p| p["device"].is_string()
         && p["netdev"].is_string()
+        && p["serving"]["busy_ns"].is_u64()
+        && p["serving"]["requests"] == 0
+        && p["serving"]["wait_ns"].is_u64()
         && p["path_mtu"].as_u64() >= Some(256)));
 }
