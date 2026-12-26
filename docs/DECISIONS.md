@@ -4220,7 +4220,8 @@ waiting until their daemons are restarted. A host stopped between setting
 its state aside and joining needs a majority without it. Which metadata
 seeds a plan is still decided by the applied position alone. The recovery
 fsck looks at the host's own store only: unknown objects on its extra disks
-(ADR-073) are not saved, and a later start deletes them.
+(ADR-073) are not saved, and a later start deletes them. **Update:** ADR-115
+removes this extra-disk limitation.
 
 `tests/recovery_killed.rs` kills real processes at every step: the seed
 host, another one, or all of them; with three hosts and with a bare
@@ -4274,3 +4275,25 @@ when the end of the metadata is lost.
 **Not covered.** Two re-founds from the same metadata, the first one given up
 on the way, have the same count: the applied position decides, with the
 warning.
+
+## ADR-115 — Recovery checks each local disk (2026-12-27, amends ADR-111)
+
+A trusted start reconciles the primary and every extra disk, so recovery
+must check for unknown objects on all of them before it clears the marker.
+A registered disk that cannot be opened or scanned keeps recovery pending.
+The same rule applies if the daemon cannot tell which disk holds an
+unfinished write. Only a missing file on every checked disk permits an
+empty replacement. Remote archives stay outside this check.
+
+Mount or repair the named disk before retrying. If the disk is permanently
+lost and every listed file has another readable copy, run
+`nest disk rm NAME --forget-copies` from another host with quorum. It
+refuses to retire a last copy.
+
+Each disk has its own inventory and claims. The same file and generation
+can occur on several disks. Recovery renames an unknown object on its disk
+and syncs the destination directory, then the source directory if it
+differs. Only then does it record the object in the cluster's `/.lost+found`
+using the same batch as a disk import (ADR-073). A power cut before those
+syncs leaves recovery pending so it scans again for either key. No file
+crosses disks in this process.

@@ -1380,3 +1380,47 @@ async fn killed_while_joining_a_running_cluster() {
     }
     run_cases(cases).await;
 }
+
+/// A crash after the rename must leave the new id recoverable on that same disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn extra_disk_survives_a_kill_and_reconcile() {
+    let all = [1, 2, 3];
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    let dir = c.state_dir(2).parent().unwrap().join("second");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = c.node(2).placer.clone();
+    let disk = p.add_disk("n2", dir.to_str().unwrap(), None).await.unwrap();
+    drop(p);
+    c.converge().await;
+    for i in all {
+        c.power_loss(i, None).await;
+    }
+    let store = nest_store::ObjectStore::open(&dir).unwrap();
+    let key = nest_store::ObjectKey::new(FileId(7_000_002), Generation(1));
+    std::fs::create_dir_all(store.path(key).parent().unwrap()).unwrap();
+    std::fs::write(store.path(key), b"stray 2").unwrap();
+    let mut hosts: Vec<_> = all
+        .iter()
+        .map(|&i| Host::start(&c, i, (i == 2).then_some("object moved")))
+        .collect();
+    let _logs = Logs::of("extra disk", &hosts);
+    hosts[1].says("step: object moved").await;
+    killed(&mut hosts[1], "object moved").await;
+    hosts[1].again();
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    serving(&c).await;
+    c.node(2).data.reconcile().await.unwrap();
+    let objects = store.scan().unwrap();
+    assert_eq!(objects.len(), 1);
+    let saved = objects[0].key;
+    assert_ne!(saved, key);
+    let reader = c.node(2).meta.open_reader().unwrap();
+    let copies = nest_meta::query::replicas(&reader, saved.file).unwrap();
+    assert_eq!(copies.iter().map(|r| r.store).collect::<Vec<_>>(), [disk]);
+    check(&c, &[], &[2]).await;
+}

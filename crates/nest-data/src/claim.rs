@@ -108,6 +108,10 @@ impl Claim {
         .expect("blocking task")
     }
 
+    pub(crate) fn store_id(&self) -> StoreId {
+        self.store
+    }
+
     pub fn key(&self) -> ObjectKey {
         self.key
     }

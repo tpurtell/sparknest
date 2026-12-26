@@ -454,18 +454,6 @@ impl DataNode {
         (self.id.live_store(), self.store.clone())
     }
 
-    /// Look for working object `key` on this host's disks (after a crash
-    /// nothing in memory says where it was) and remember where it is.
-    pub fn find_working(&self, key: ObjectKey) -> bool {
-        match self.disks().into_iter().find(|d| d.store.exists(key)) {
-            Some(d) => {
-                self.st.lock().working_on.insert(key, d.id);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Forget where working object `key` was (its ownership ended).
     pub fn working_done(&self, key: ObjectKey) {
         self.st.lock().working_on.remove(&key);
