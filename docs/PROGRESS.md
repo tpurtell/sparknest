@@ -3,6 +3,13 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — Check the cluster before asking another host (#1417, ADR-116)
+
+A returning voter or off-grid host checks the running cluster on each
+connection before taking a read lease or forwarding a write. Upgraded
+receivers also check 0.10.3 callers. Recovery discovers live groups with
+HELLO Leads and keeps the restart and join check from #1406.
+
 ## 2026-12-27 — Version 0.11.0, unreleased: release notes
 
 Loading a model from one host is faster when several hosts do it, and

@@ -280,7 +280,17 @@ impl Node {
             _ => None,
         };
         mc.founding = refound.is_some_and(|p| p.seed == id.0);
+        let incarnation = match &outcome {
+            crate::recovery::Outcome::Normal => local.incarnation.clone(),
+            crate::recovery::Outcome::Join(id) => id.clone(),
+            crate::recovery::Outcome::Refound(plan) => Some(plan.id.clone()),
+        };
+        crate::recovery::scope_connections(&rpc, incarnation.clone());
         let meta = MetaNode::start(mc, rpc.clone(), handler).await?;
+        anyhow::ensure!(
+            meta.incarnation() == incarnation,
+            "incarnation changed during startup"
+        );
         step::at("raft started");
         // A host whose control requests have fallen back to the LAN is not
         // handed leadership (ADR-057): its fabric link is degraded.

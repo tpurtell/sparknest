@@ -4310,12 +4310,9 @@ errors, as at any restart, but at a time nobody chose.
 stopped cleanly would never start. Changing the incarnation in place: metadata,
 Raft state and every service on top would have to be replaced while in use.
 
-**Not covered.** Requests to a leader do not name an incarnation. After the
-wrong catch-up of point 4 a host serves from its old metadata for a few
-seconds, and its requests can reach the new cluster. An off-grid host holds no
-elections, so its saved vote goes on naming that leader: cut off during a
-re-found, it can get a lease from the new cluster and stay outside until it is
-restarted.
+**Follow-up.** ADR-116 checks the incarnation before a returning host
+can take a lease or send a request, including on off-grid hosts which never
+hold elections. This restart and join procedure is still needed to recover.
 
 ## ADR-115 — Recovery checks each local disk (2026-12-27, amends ADR-111)
 
@@ -4338,3 +4335,37 @@ differs. Only then does it record the object in the cluster's `/.lost+found`
 using the same batch as a disk import (ADR-073). A power cut before those
 syncs leaves recovery pending so it scans again for either key. No file
 crosses disks in this process.
+
+## ADR-116 — Check the incarnation on each connection (2026-12-27, extends ADR-114)
+
+**Context.** A returning voter, and in particular an off-grid learner which
+never holds an election, can still name the current leader when its metadata
+belongs to the previous group. An answer from that leader could give it a
+lease to serve its old namespace, or execute a forwarded write in the new one.
+
+**Decision.** Bind ordinary control requests to the incarnation through
+their authenticated TCP connection. Before sending a request or dispatching
+one, ask for HELLO Info on that very socket, including a standby or a
+connection opened in the other direction. Only a Running peer of the same
+incarnation confirms the socket. Recovering may still change groups. A
+Running daemon never changes groups in place. A new socket starts unconfirmed.
+Both directions can share the same successful check. A missing handler,
+failed probe or mismatched answer never confirms it.
+
+**Discovery and upgrades.** HELLO and transport liveness still work across
+groups. Raft already carries the incarnation. HELLO Leads asks whether the
+named group has a live leader with a quorum, returning no index. A seed
+still founding its group cannot answer yes. Only when Info reports 0.10.3
+do we fall back to the earlier META ReadIndex request, discarding the index.
+That release never used ReadIndex for discovery itself. Receivers therefore
+check every incoming ReadIndex and proposal, including during an upgrade.
+Two old hosts remain unprotected until one upgrades. No storage change.
+The check covers fabric setup over RPC, not the individual bulk transfers.
+
+**Refusals.** Failure to confirm the peer before sending is definite
+non-delivery. A receiver declining to dispatch returns the service-tagged
+NoService error, which 0.10.3 also understands as definite non-delivery.
+Losing the reply after dispatch still leaves a write's outcome uncertain.
+
+**Alternative.** A new envelope per request needs negotiation with 0.10.3
+and does not protect an upgraded caller asking an older leader.

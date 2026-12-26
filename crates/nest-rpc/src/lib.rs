@@ -46,6 +46,8 @@ pub mod service {
 pub enum RpcError {
     #[error("peer {0} unreachable: {1}")]
     Unreachable(NodeId, String),
+    #[error("request to {0} refused before dispatch: {1}")]
+    Refused(NodeId, String),
     /// The connection closed with the request in flight (the peer went
     /// away, or its requests moved to another path, ADR-057). It may or may
     /// not have run there; nothing resends it here.
@@ -71,7 +73,10 @@ pub(crate) const CLOSED: &str = "connection closed";
 impl RpcError {
     /// True when the request certainly did not execute on the peer.
     pub fn not_delivered(&self) -> bool {
-        matches!(self, RpcError::Unreachable(..) | RpcError::NoService(_))
+        matches!(
+            self,
+            RpcError::Unreachable(..) | RpcError::Refused(..) | RpcError::NoService(_)
+        )
     }
 
     /// False when nothing is at the peer's address: no route, refused, or

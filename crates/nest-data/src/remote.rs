@@ -124,6 +124,7 @@ pub(crate) fn rpc_err(e: RpcError) -> NestError {
         }
         RpcError::Timeout(n) => NestError::Unavailable(format!("node {n} timed out")),
         RpcError::Lost(n, why) => NestError::Unavailable(format!("node {n}: {why}")),
+        RpcError::NoService(_) | RpcError::Refused(..) => NestError::Unavailable(e.to_string()),
         other => NestError::Io(other.to_string()),
     }
 }

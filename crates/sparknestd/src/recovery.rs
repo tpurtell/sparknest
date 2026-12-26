@@ -138,6 +138,7 @@ enum HelloReq {
     Propose(Plan),
     Commit(String),
     SeedChunk { plan: String, offset: u64 },
+    Leads(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,6 +246,17 @@ impl Handler for Hello {
             let req: HelloReq = nest_rpc::decode(&body).map_err(|e| e.to_string())?;
             let resp = match req {
                 HelloReq::Info => HelloResp::Info(Box::new(me.info())),
+                HelloReq::Leads(expected) => {
+                    let meta = me.st.lock().meta.clone();
+                    if let Some(m) = meta
+                        && m.incarnation() == expected
+                        && m.leads_now().await
+                    {
+                        HelloResp::Ok
+                    } else {
+                        HelloResp::Refused("no live leader of that incarnation".into())
+                    }
+                }
                 HelloReq::Propose(plan) => {
                     let mut st = me.st.lock();
                     let stale = st.accepted.as_ref().is_some_and(|(_, at)| {
@@ -311,6 +323,39 @@ async fn read_chunk(f: Arc<std::fs::File>, offset: u64) -> std::io::Result<Vec<u
     })
     .await
     .map_err(std::io::Error::other)?
+}
+
+/// Bind ordinary requests on both directions of each socket to the
+/// incarnation that Raft starts with. Recovering is transient: its greeting
+/// can still name the previous group, even when that is the one we expect.
+pub(crate) fn scope_connections(rpc: &Rpc, ours: Option<String>) {
+    let last_warning = Mutex::new(None::<Instant>);
+    rpc.scope_connections(
+        nest_rpc::encode(&HelloReq::Info)
+            .expect("unit variant")
+            .into(),
+        nest_raft::node::read_index_probe(),
+        move |bytes| {
+            let HelloResp::Info(i) = nest_rpc::decode(bytes)? else {
+                return Err(nest_rpc::RpcError::Protocol("expected HELLO Info".into()));
+            };
+            if !matches!(i.phase, Phase::Running { .. }) {
+                return Err(nest_rpc::RpcError::Protocol("peer still recovering".into()));
+            }
+            if i.incarnation != ours {
+                let mut last = last_warning.lock();
+                if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    tracing::warn!(here = ?ours, there = ?i.incarnation, "refusing RPC across cluster incarnations");
+                    *last = Some(Instant::now());
+                }
+                return Err(nest_rpc::RpcError::Protocol(format!(
+                    "different cluster incarnation ({:?}, here {:?})",
+                    i.incarnation, ours
+                )));
+            }
+            Ok(())
+        },
+    );
 }
 
 async fn ask(rpc: &Rpc, peer: u64, req: &HelloReq, timeout: Duration) -> Option<HelloResp> {
@@ -407,9 +452,17 @@ fn leaders(infos: &BTreeMap<u64, Info>) -> impl Iterator<Item = (&u64, &Info)> {
 /// none, so the majority is there without it.
 async fn live<'a>(rpc: &Rpc, infos: &'a BTreeMap<u64, Info>) -> Option<&'a Info> {
     let asked = leaders(infos).map(|(id, i)| async move {
-        nest_raft::node::leads(rpc, NodeId(*id), Duration::from_secs(2))
-            .await
-            .then_some(i)
+        let timeout = Duration::from_secs(2);
+        let leads = if i.version == "0.10.3" {
+            // Only legacy receivers lack HELLO Leads. Discard the index.
+            nest_raft::node::leads(rpc, NodeId(*id), timeout).await
+        } else {
+            matches!(
+                ask(rpc, *id, &HelloReq::Leads(i.incarnation.clone()), timeout).await,
+                Some(HelloResp::Ok)
+            )
+        };
+        leads.then_some(i)
     });
     futures::future::join_all(asked)
         .await
