@@ -242,6 +242,38 @@ async fn a_read_of_a_rewrite_that_never_settles_fails_after_a_lease() {
     assert!(took < Duration::from_millis(2700), "waited {took:?}");
 }
 
+/// Nor does it get a second lease when the owner goes away and comes back
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_restart_does_not_extend_the_wait_for_a_rewrite() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.lease = Duration::from_secs(4);
+    let c = ready_with(3, tuning).await;
+    let owner = c.wait_leader().await % 3 + 1;
+    let reader = (1..=3)
+        .find(|n| *n != owner && Some(NodeId(*n)) != c.node(owner).meta.leader())
+        .unwrap();
+    let f = file(&c, owner, "weights", b"old bytes").await;
+    let _hold = hold_worker(&c, owner, f).await;
+    let t = Instant::now();
+    let away = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        c.partition(&[reader], &[owner]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        c.heal();
+    };
+    let read = read_as_a_rewrite_starts(&c, f, owner, reader);
+    let (r, ()) = tokio::join!(async { (read.await, t.elapsed()) }, away);
+    assert_eq!(r.0, Err(NestError::Stale));
+    // A lease that began again after the restart would end after 6.5 s.
+    assert!(
+        r.1 >= Duration::from_millis(3900),
+        "gave up after {:?}",
+        r.1
+    );
+    assert!(r.1 < Duration::from_millis(5300), "waited {:?}", r.1);
+}
+
 /// Nor does such a read keep a daemon from ending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_waiting_for_a_rewrite_ends_with_the_daemon() {

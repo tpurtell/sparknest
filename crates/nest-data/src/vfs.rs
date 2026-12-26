@@ -2776,8 +2776,8 @@ impl Vfs {
         // A host that comes and goes holds no read for longer than one
         // restart.
         let give_up = Instant::now() + self.cfg.restart_wait;
-        // When the read first failed, and when first as Stale. Neither moves
-        // while the two errors alternate: one read, one limit.
+        // When the read first failed, anew after a restart, and when first
+        // as Stale, which never moves: one read, one limit.
         let (mut failed, mut stale) = (None, None);
         let (mut pause, mut stale_pause) = (READ_PAUSE, STALE_PAUSE);
         let (mut recovering, mut restarted) = (false, false);
@@ -2791,8 +2791,7 @@ impl Vfs {
                     }
                     // Back, it may take a moment until it serves.
                     restarted = true;
-                    (failed, stale) = (None, None);
-                    (pause, stale_pause) = (READ_PAUSE, STALE_PAUSE);
+                    (failed, pause) = (None, READ_PAUSE);
                 }
                 Ok(bytes) => return Ok(bytes),
                 Err(ReadFailure::Fs(e @ (NestError::Unavailable(_) | NestError::Stale))) => {
