@@ -701,3 +701,175 @@ async fn a_source_with_a_broken_copy_reads_another() {
     assert_eq!(stores(&forecast), vec![format!("n{}", h.source)]);
     assert!(out[0] == a);
 }
+
+/// What a source holds when every reused buffer is out, and no more: eight
+/// reads of 16 MiB (each aligned outward) and its slots.
+const READS: u64 = 8 * ((16 << 20) + (8 << 10));
+const PACKED: u64 = (32 + 32 + 3) * SLOT_BYTES as u64;
+
+/// The source's buffers go round many times, for ranks on its own host and
+/// on another, over files whose last read is a short one: every byte is the
+/// right one, the memory keeps to its bound and is free at the end
+/// (ADR-119).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_sources_buffers_go_round_within_their_bound() {
+    let (c, h) = ready().await;
+    let lens = [(100 << 20) + 5 * RUN, 3 * RUN, (17 << 20) + 777, 40 << 20];
+    let data: Vec<Vec<u8>> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, l)| pattern(*l, i + 30))
+        .collect();
+    let names = ["a.bin", "b.bin", "c.bin", "d.bin"];
+    for (n, d) in names.iter().zip(&data) {
+        sealed(&c, h.source, &[], n, d).await;
+    }
+    let files: Vec<(&str, usize)> = names.iter().copied().zip(lens).collect();
+    let ranks = [h.source, h.source, h.rank];
+    let source = &c.node(h.source).push;
+    let load = push(
+        &c,
+        h.hub,
+        &ranks,
+        &files,
+        Duration::ZERO,
+        &Default::default(),
+    );
+    let mut most = 0;
+    while !load.is_finished() {
+        most = most.max(source.buffer_bytes());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (_, out) = load.await.unwrap().unwrap();
+    let all: Vec<&[u8]> = data.iter().map(|d| &d[..]).collect();
+    for (r, got) in out.iter().enumerate() {
+        assert!(*got == share(&all, ranks.len(), r), "rank {r}");
+    }
+    assert!(most > 0 && most <= READS + PACKED, "{most} bytes at once");
+    c.eventually("the buffers are free", Duration::from_secs(5), |c| {
+        c.node(h.source).push.buffer_bytes() == 0
+    })
+    .await;
+}
+
+/// The engine goes away in the middle of a load: the source gives its
+/// buffers back, and the next load of the same files is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cancelled_push_frees_the_sources_buffers() {
+    let (c, h) = ready().await;
+    let a = pattern(200 << 20, 41);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let (hub, at) = (c.push_socket(h.hub), c.push_socket(h.source));
+    let (host, arena) = (format!("n{}", h.source), a.len() as u64);
+    tokio::task::spawn_blocking(move || {
+        let wait = Some(Duration::from_secs(20));
+        let spec = RankSpec {
+            rank: 0,
+            host,
+            arena_bytes: arena,
+        };
+        let g = Coordinator::create(&hub, vec![spec], vec!["/a.bin".into()], wait).unwrap();
+        g.patterns(vec![Pattern {
+            run: RUN as u32,
+            dims: vec![Dim {
+                steps: Steps::Count((arena as usize / RUN) as u32),
+                src_stride: RUN as u64,
+                dst_stride: RUN as u64,
+            }],
+        }])
+        .unwrap();
+        g.entries(vec![Entry {
+            file: 0,
+            pattern: 0,
+            src_base: 0,
+            dst_base: 0,
+            rank: 0,
+        }])
+        .unwrap();
+        let (group, token) = (g.group, g.token);
+        let rank = std::thread::spawn(move || {
+            let ring = memfd((SLOTS * SLOT_BYTES) as usize);
+            let args = JoinArgs {
+                group,
+                token,
+                rank: 0,
+                ring_fd: ring.as_raw_fd(),
+                slots: SLOTS,
+                slot_bytes: SLOT_BYTES,
+            };
+            let k = Rank::join(&at, args, wait).unwrap();
+            // Takes some slots and never releases one: the source is
+            // stopped with its reads and slots full.
+            let mut filled = 0;
+            while filled < SLOTS {
+                if let Some(Event::Filled { .. }) = k.next().unwrap() {
+                    filled += 1;
+                }
+            }
+            (k, ring)
+        });
+        g.start().unwrap();
+        let stopped = rank.join().unwrap();
+        drop(g);
+        drop(stopped);
+    })
+    .await
+    .unwrap();
+    c.eventually("the buffers are free", Duration::from_secs(10), |c| {
+        c.node(h.source).push.buffer_bytes() == 0
+    })
+    .await;
+    let (_, out) = push(
+        &c,
+        h.hub,
+        &[h.source],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out[0] == a);
+}
+
+/// The source's only copy breaks off inside a read while the load runs,
+/// after reads that filled the buffers: the load fails, the rank gets no
+/// old bytes in their place, and the buffers are given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_that_breaks_off_fails_the_load_and_frees_the_buffers() {
+    let (c, h) = ready().await;
+    let a = pattern(160 << 20, 43);
+    let id = sealed(&c, h.source, &[], "a.bin", &a).await;
+    let generation = c.attr(h.source, id).unwrap().generation;
+    let object = c
+        .data_dir(h.source)
+        .join("objects")
+        .join(format!("{:02x}", id.0 & 0xff))
+        .join(format!("{:016x}.{:x}", id.0, generation.0));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let cut = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&object)
+        .unwrap();
+    let seen: Arc<AtomicU64> = Default::default();
+    let files = [("a.bin", a.len())];
+    // Slow enough that the tenth read, the last, starts after the cut.
+    let pause = Duration::from_millis(2);
+    let load = push(&c, h.hub, &[h.source], &files, pause, &seen);
+    c.eventually("slots landed", Duration::from_secs(10), |_| {
+        seen.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+    assert!(c.node(h.source).push.buffer_bytes() > 0);
+    cut.set_len((150 << 20) + 123).unwrap();
+    let e = load.await.unwrap().unwrap_err();
+    // It broke off in a read, not at the open; the rest of the text depends
+    // on whether the filesystem reads directly.
+    assert!(e.contains("reading: "), "{e}");
+    c.eventually("the buffers are free", Duration::from_secs(10), |c| {
+        c.node(h.source).push.buffer_bytes() == 0
+    })
+    .await;
+}

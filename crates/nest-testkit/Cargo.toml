@@ -26,6 +26,7 @@ tracing-subscriber.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+tikv-jemallocator.workspace = true
 toml.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

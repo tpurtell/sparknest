@@ -25,7 +25,8 @@ const WAKE: u64 = u64::MAX;
 pub const ALIGN: usize = 4096;
 
 /// A heap buffer aligned for direct I/O; `len` bytes of it are meant, its
-/// capacity is `len` rounded up to `ALIGN` (the rest zero).
+/// capacity is `len` rounded up to `ALIGN` (the rest zero, unless `set_len`
+/// made it shorter).
 pub struct AlignedBuf {
     ptr: std::ptr::NonNull<u8>,
     cap: usize,
@@ -45,6 +46,31 @@ impl AlignedBuf {
         let ptr =
             std::ptr::NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         AlignedBuf { ptr, cap, len }
+    }
+
+    /// As `new`, with every page resident. A direct read into pages nothing
+    /// has touched yet may go through the page cache instead (btrfs on
+    /// Linux 7.0 does that: benchmarks/M17-PUSH-LOCAL.md).
+    pub fn resident(len: usize) -> AlignedBuf {
+        let b = AlignedBuf::new(len);
+        for at in (0..b.cap).step_by(ALIGN) {
+            // SAFETY: at < cap. Volatile, for the compiler may leave out a
+            // plain store of the zero that is there already.
+            unsafe { std::ptr::write_volatile(b.ptr.as_ptr().add(at), 0) };
+        }
+        b
+    }
+
+    /// Bytes allocated: what `set_len` allows.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Use the buffer again for `len` bytes, at most `capacity`. They keep
+    /// what they held.
+    pub fn set_len(&mut self, len: usize) {
+        assert!(len <= self.cap, "past the buffer's capacity");
+        self.len = len;
     }
 
     /// A buffer holding a copy of `data`.

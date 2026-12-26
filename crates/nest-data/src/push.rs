@@ -20,6 +20,7 @@
 //! direct call on the same host). RDMA writes straight into the ring
 //! replace that where both ends have a fabric link.
 
+use crate::push_buffers::{Buffers, SlotMem};
 use crate::vfs::{PushRead, Vfs};
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -38,8 +39,9 @@ use std::time::Duration;
 
 /// Bytes read from a file at once.
 const READ_CHUNK: u64 = 16 << 20;
-/// Reads a source keeps in flight ahead of packing (`READ_CHUNK` each).
-const READ_AHEAD: usize = 4;
+/// Reads a source keeps in flight ahead of packing (`READ_CHUNK` each), so
+/// also the read buffers it holds, at most (ADR-119).
+const READ_AHEAD: usize = 8;
 /// Gaps between a file's runs shorter than this are read through.
 const GAP: u64 = 1 << 20;
 /// A group, or a source waiting for a credit, with no progress this long
@@ -80,7 +82,7 @@ const PARK: usize = 32;
 /// How far ahead of its packing (bytes of reads) a source tells rank
 /// hosts whether it has data for their ranks: their grants are there by
 /// the time its slots fill, and go to no source that has nothing to fill.
-const WANT_AHEAD: u64 = READ_AHEAD as u64 * READ_CHUNK;
+const WANT_AHEAD: u64 = 4 * READ_CHUNK;
 /// Grants of a rank a source keeps while it has no data for it soon: its
 /// next slot for that rank goes at once.
 const KEEP: usize = 1;
@@ -712,6 +714,8 @@ pub struct Push {
     /// Tests: how long resolving and ordering a plan take longer, and what
     /// `PLAN_WAIT` is instead.
     slow_plans: Mutex<Option<SlowPlans>>,
+    /// Bytes this host's sources hold in reused buffers now (ADR-119).
+    buffered: Arc<AtomicU64>,
 }
 
 /// See `Push::slow_plans`.
@@ -886,6 +890,7 @@ impl Push {
             reject_posts: AtomicBool::new(false),
             landing_delay_ms: AtomicU64::new(0),
             slow_plans: Default::default(),
+            buffered: Default::default(),
         });
         vfs.rpc().register(
             nest_rpc::service::PUSH,
@@ -959,6 +964,11 @@ impl Push {
     pub fn delay_landings(&self, d: Duration) {
         self.landing_delay_ms
             .store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Bytes this host's push sources hold in reused buffers now.
+    pub fn buffer_bytes(&self) -> u64 {
+        self.buffered.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> PushStats {
@@ -2693,6 +2703,7 @@ impl Push {
                 .and_then(|f| f.push_pool(staged as u32, slot_max).ok())
                 .map(Arc::new);
             let counters = Arc::new(Counters::new(ranks.len()));
+            let bufs = Buffers::new(READ_AHEAD, staged, me.buffered.clone());
             let mut s = Stream {
                 hub,
                 push: me.clone(),
@@ -2708,6 +2719,7 @@ impl Push {
                 sent: Vec::new(),
                 sends: tokio::task::JoinSet::new(),
                 pool,
+                bufs,
                 counters: counters.clone(),
             };
             // What it has sent, to the hub every tick (the load's record).
@@ -2725,6 +2737,11 @@ impl Push {
             ticker.abort();
             let _ = me.send(hub, counters.msg(group, src)).await;
             let slots = std::mem::take(&mut s.sent);
+            // After a whole load its buffers are free before the hub hears
+            // that it is done. After a cancelled one, reads still running in
+            // blocking tasks each hold the `Buffers`, and with it all that
+            // are kept, past `SourceDone`, until the last of them returns.
+            drop(s);
             me.state.lock().sources.remove(&(group, src.store));
             let _ = me
                 .send(
@@ -3054,6 +3071,8 @@ struct Stream {
     sends: tokio::task::JoinSet<Result<(), String>>,
     /// Registered staging for RDMA sends, when this host has a fabric.
     pool: Option<Arc<nest_fabric::push::PushPool>>,
+    /// What it reads into, and packs slots for its own host's ranks in.
+    bufs: Arc<Buffers>,
     counters: Arc<Counters>,
 }
 
@@ -3101,9 +3120,10 @@ fn reads_of(index: &FileEntries) -> Vec<(u64, u64)> {
 
 /// A slot's memory while it is packed: registered staging when it is
 /// bound for another host (packed in place, and the NIC sends it from
-/// there), else plain.
+/// there), one of the load's own when it stays on this host, else plain.
 enum SlotBuf {
     Staged(nest_fabric::push::PushSlot),
+    Local(SlotMem),
     Plain(Vec<u8>),
 }
 
@@ -3111,6 +3131,7 @@ impl AsRef<[u8]> for SlotBuf {
     fn as_ref(&self) -> &[u8] {
         match self {
             SlotBuf::Staged(s) => s.as_ref(),
+            SlotBuf::Local(m) => m.as_ref(),
             SlotBuf::Plain(v) => v,
         }
     }
@@ -3120,6 +3141,7 @@ impl AsMut<[u8]> for SlotBuf {
     fn as_mut(&mut self) -> &mut [u8] {
         match self {
             SlotBuf::Staged(s) => s.as_mut(),
+            SlotBuf::Local(m) => m.as_mut(),
             SlotBuf::Plain(v) => v,
         }
     }
@@ -3192,6 +3214,7 @@ impl Stream {
                 let (fi, a, b) = reads[next];
                 let (v, obj, f) = (vfs.clone(), objs[fi].clone(), &files[fi]);
                 let (file, generation, store) = (f.file, f.generation, self.me.store);
+                let bufs = self.bufs.clone();
                 ahead.push_back(tokio::task::spawn_blocking(move || {
                     let o = obj
                         .get_or_init(|| {
@@ -3200,7 +3223,7 @@ impl Stream {
                         })
                         .as_ref()
                         .map_err(|e| e.clone())?;
-                    o.read(a, (b - a) as usize)
+                    o.read(a, (b - a) as usize, &bufs)
                         .map_err(|e| format!("reading: {e}"))
                 }));
                 next += 1;
@@ -3297,9 +3320,8 @@ impl Stream {
             if self.open[ri].is_none() {
                 let (host, len) = (self.ranks[ri].0, self.ranks[ri].1 as usize);
                 let buf = match &self.pool {
-                    Some(p) if host != self.me.host && len <= p.slot_bytes() => {
-                        SlotBuf::Staged(p.acquire(len).await)
-                    }
+                    _ if host == self.me.host => SlotBuf::Local(self.bufs.slot(len)),
+                    Some(p) if len <= p.slot_bytes() => SlotBuf::Staged(p.acquire(len).await),
                     _ => SlotBuf::Plain(vec![0u8; len]),
                 };
                 self.open[ri] = Some(slot::Packer::new(buf));
@@ -3397,6 +3419,19 @@ impl Stream {
         let hub = self.hub;
         self.sends.spawn(async move {
             let result = match buf {
+                // This host's own rank: handed over in memory.
+                SlotBuf::Local(mem) => {
+                    c.local.fetch_add(1, Ordering::Relaxed);
+                    let id = GrantId {
+                        group,
+                        rank: r,
+                        slot: grant.slot,
+                        seq: grant.seq,
+                    };
+                    return push
+                        .arrive(Arrival::Rpc(id, me, mem.as_ref()))
+                        .map_err(|e| format!("sending a slot: {e}"));
+                }
                 SlotBuf::Plain(_) if push.fail_lane.load(Ordering::Relaxed) => {
                     Err(PushWriteError::Posted(NestError::Unavailable(
                         "failed completion".into(),
@@ -3462,13 +3497,8 @@ impl Stream {
                     return Err(reason);
                 }
             };
-            if to == me.host {
-                // This host's own rank: handed over in memory.
-                c.local.fetch_add(1, Ordering::Relaxed);
-            } else {
-                push.rpc_slots.fetch_add(1, Ordering::Relaxed);
-                c.rpc.fetch_add(1, Ordering::Relaxed);
-            }
+            push.rpc_slots.fetch_add(1, Ordering::Relaxed);
+            c.rpc.fetch_add(1, Ordering::Relaxed);
             push.send_bulk(
                 to,
                 PushMsg::Slot {

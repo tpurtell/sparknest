@@ -4467,3 +4467,46 @@ unknown `sm_state` keys and replicate learners added by an upgraded seed;
 Only a re-found seeded by 0.10.3 or 0.11.0 itself still requires
 `nest cluster add --offgrid` for off-grid hosts, matching ADR-113's upgrade
 order (off-grid first, then fabric hosts by id).
+
+## ADR-119 — A push source reuses its buffers (2026-12-27, amends ADR-063)
+
+**Context.** A source allocated a fresh 16 MiB buffer for every read, and
+for a rank on its own host a fresh zeroed 1 MiB one for every slot. Under
+jemalloc a large fresh buffer has pages nothing has touched, and btrfs on
+Linux 7.0 answers a direct read into such pages through the page cache. So
+the loads that were meant to leave the page cache alone (ADR-063) went
+through it: 12.9 GB pushed left 12.9 GB in the cache, and every byte was
+copied once more. Loads onto cards in the source's own host got 3 GB/s from
+a disk that reads 7 (benchmarks/M17-PUSH-LOCAL.md).
+
+**Decision.** One stream (a source's part in one load) owns its buffers and
+reuses them (`push_buffers.rs`):
+1. Read buffers: at most `READ_AHEAD`, now 8 instead of 4, with every page
+   touched when they are allocated. 128 MiB for a stream at most, where the
+   fresh ones came to 64.
+2. Slot buffers for ranks on the source's own host: at most as many as
+   before (32 being sent, 32 set aside, one per rank), 64 MiB and a little
+   at the default slot size.
+They are allocated when first needed. After a whole load they are freed
+with the stream, before the hub hears that it is done (`SourceDone`). A
+cancelled load can hold them longer: the reads still running are blocking
+tasks that nobody can stop, each keeps the whole set alive, the free ones
+included, and all of it is freed only when the last of them returns, which
+may be after `SourceDone`. How far ahead ranks are told about demand
+(`WANT_AHEAD`, 64 MiB) stays what it was.
+
+**Old bytes.** A reused buffer holds an earlier read's bytes. A read is cut
+to what it filled, and one that comes up short is an error, as before, so
+none of them can be packed. In a slot the bytes between payload and table
+were never read by anyone (ADR-063's amendment of 2026-10-22 already reuses
+registered staging this way).
+
+**Where direct I/O is not possible** (the filesystem refuses the open or the
+read), the source reads through the page cache as before and logs why, once
+per stream. It does not drop those pages afterwards: they may be there for
+other readers.
+
+**Consequence.** A file that happens to be in the page cache is now read
+from the disk all the same. On raptor that costs nothing: loads of cached
+files got 4.1 to 6.4 GB/s with the old code, less than either disk gives
+now. A host with a slow disk and the file in memory loses by it.

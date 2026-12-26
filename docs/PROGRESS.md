@@ -3,6 +3,16 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — A push source reuses its buffers (after 0.11.0; #1432, ADR-119)
+
+A push source's direct reads went through the page cache, because they read
+into pages nothing had touched. It now keeps up to eight 16 MiB read buffers
+and its slot buffers for the whole load. Without an engine, cold, onto two
+ranks of the source's own host: 7.0 GB/s from raptor's D3 (3.5 to 4.7
+before), 7.5 to 7.8 from its main disk (4.3 to 4.4 before), and no byte left
+in the page cache (benchmarks/M17-PUSH-LOCAL.md). Not measured yet: a real
+engine, and ranks on Sparks.
+
 ## 2026-12-27 — Carry off-grid hosts across a re-found (after 0.11.0; #1422, ADR-118)
 
 A re-found seed now preserves the cluster's committed non-voting learners

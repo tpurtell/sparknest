@@ -115,16 +115,19 @@ pub enum OpenMode {
 /// memory is the GPU's), else buffered.
 pub struct PushObject {
     buffered: Arc<std::fs::File>,
-    direct: Option<std::fs::File>,
+    /// Or why the store's filesystem did not open it for direct I/O.
+    direct: Result<std::fs::File, String>,
     size: u64,
 }
 
 /// Bytes a push source read: the aligned buffer a direct read filled
 /// (the wanted bytes start `lo` into it), or a plain one. Packing reads
-/// them in place, so a direct read costs no copy out.
+/// them in place, so a direct read costs no copy out. The buffer is a
+/// reused one, cut to what this read put into it: older bytes behind that
+/// are out of reach.
 pub enum PushRead {
     Direct {
-        buf: nest_store::uring::AlignedBuf,
+        buf: crate::push_buffers::ReadBuf,
         lo: usize,
         len: usize,
     },
@@ -143,38 +146,55 @@ impl std::ops::Deref for PushRead {
 }
 
 impl PushObject {
-    /// Read `[off, off+len)` (blocking). Direct reads are aligned outward;
-    /// the result covers exactly the bytes asked for.
-    pub fn read(&self, off: u64, len: usize) -> std::io::Result<PushRead> {
+    /// Read `[off, off+len)` (blocking) into one of `bufs`. Direct reads
+    /// are aligned outward; the result covers exactly the bytes asked for.
+    pub(crate) fn read(
+        &self,
+        off: u64,
+        len: usize,
+        bufs: &Arc<crate::push_buffers::Buffers>,
+    ) -> std::io::Result<PushRead> {
         use std::os::unix::fs::FileExt;
-        if let Some(f) = &self.direct {
-            let a = nest_store::uring::ALIGN as u64;
-            let start = off / a * a;
-            let end = (off + len as u64).div_ceil(a) * a;
-            let mut buf = nest_store::uring::AlignedBuf::new((end - start) as usize);
-            let mut got = 0usize;
-            let want = (self.size.min(end) - start) as usize;
-            while got < want {
-                match f.read_at(&mut buf.as_mut_slice()[got..], start + got as u64) {
-                    Ok(0) => break,
-                    Ok(n) => got += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    // A filesystem that took the open but not the read.
-                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                        return self.read_buffered(off, len);
+        let why = match &self.direct {
+            Ok(f) => {
+                let a = nest_store::uring::ALIGN as u64;
+                let start = off / a * a;
+                let end = (off + len as u64).div_ceil(a) * a;
+                let mut buf = bufs.read((end - start) as usize);
+                let mut got = 0usize;
+                let want = (self.size.min(end) - start) as usize;
+                let refused = loop {
+                    if got >= want {
+                        break None;
                     }
-                    Err(e) => return Err(e),
+                    match f.read_at(&mut buf.as_mut_slice()[got..], start + got as u64) {
+                        Ok(0) => break None,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        // A filesystem that took the open but not the read.
+                        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => break Some(e),
+                        Err(e) => return Err(e),
+                    }
+                };
+                match refused {
+                    None => {
+                        let lo = (off - start) as usize;
+                        if got < lo + len {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "object shorter than its size",
+                            ));
+                        }
+                        // Only what this read filled stays visible.
+                        buf.truncate(got);
+                        return Ok(PushRead::Direct { buf, lo, len });
+                    }
+                    Some(e) => format!("the direct read was refused: {e}"),
                 }
             }
-            let lo = (off - start) as usize;
-            if got < lo + len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "object shorter than its size",
-                ));
-            }
-            return Ok(PushRead::Direct { buf, lo, len });
-        }
+            Err(e) => format!("no direct I/O: {e}"),
+        };
+        bufs.note_cached(&why);
         self.read_buffered(off, len)
     }
 
@@ -186,13 +206,14 @@ impl PushObject {
     }
 
     pub fn is_direct(&self) -> bool {
-        self.direct.is_some()
+        self.direct.is_ok()
     }
 }
 
 #[cfg(test)]
 mod push_object_tests {
     use super::*;
+    use crate::push_buffers::Buffers;
     use std::os::unix::fs::OpenOptionsExt;
 
     /// Direct reads at unaligned offsets and lengths give the same bytes
@@ -210,13 +231,15 @@ mod push_object_tests {
             .read(true)
             .custom_flags(libc::O_DIRECT)
             .open(&p)
-            .ok();
+            .map_err(|e| e.to_string());
         let o = PushObject {
             buffered: Arc::new(std::fs::File::open(&p).unwrap()),
             direct,
             size: size as u64,
         };
         eprintln!("direct: {}", o.is_direct());
+        // One buffer for every read: each finds the one before's bytes.
+        let bufs = Buffers::new(1, 0, Default::default());
         for (off, len) in [
             (0, 4096),
             (1, 100),
@@ -226,12 +249,69 @@ mod push_object_tests {
             (12345, 2 << 20),
         ] {
             assert_eq!(
-                &*o.read(off, len).unwrap(),
+                &*o.read(off, len, &bufs).unwrap(),
                 &data[off as usize..off as usize + len],
                 "{off}+{len}"
             );
         }
-        assert!(o.read(size as u64 - 1, 2).is_err());
+        assert!(o.read(size as u64 - 1, 2, &bufs).is_err());
+    }
+
+    fn object(dir: &tempfile::TempDir, name: &str, data: &[u8], size: u64) -> PushObject {
+        let p = dir.path().join(name);
+        std::fs::write(&p, data).unwrap();
+        PushObject {
+            buffered: Arc::new(std::fs::File::open(&p).unwrap()),
+            direct: std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(&p)
+                .map_err(|e| e.to_string()),
+            size,
+        }
+    }
+
+    fn disk_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::var("NEST_DISK_DIR").unwrap_or_else(|_| ".".into())).unwrap()
+    }
+
+    /// A reused buffer full of another file's bytes: a short last block
+    /// shows none of them, and a file that breaks off inside a block is an
+    /// error, not the old bytes in place of the missing ones.
+    #[test]
+    fn a_reused_buffer_shows_no_bytes_of_an_earlier_read() {
+        let dir = disk_dir();
+        let old = object(&dir, "old", &[0xAA; 1 << 20], 1 << 20);
+        let short = object(&dir, "short", &[0x55; 5000], 5000);
+        // Meant to be 1 MiB, but its last bytes are gone.
+        let broken = object(&dir, "broken", &[0x55; 300_000], 1 << 20);
+        let held = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bufs = Buffers::new(1, 0, held.clone());
+        let dirty = || {
+            assert!(
+                old.read(0, 1 << 20, &bufs)
+                    .unwrap()
+                    .iter()
+                    .all(|b| *b == 0xAA)
+            )
+        };
+        dirty();
+        let last = short.read(4096, 904, &bufs).unwrap();
+        assert!(last.len() == 904 && last.iter().all(|b| *b == 0x55));
+        if let PushRead::Direct { buf, .. } = &last {
+            assert_eq!(buf.as_slice().len(), 904, "cut to what was read");
+            assert!(buf.capacity() >= 1 << 20, "the reused buffer");
+        }
+        drop(last);
+        dirty();
+        let e = broken.read(0, 1 << 20, &bufs).err().expect("too short");
+        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+        // The failed read gave its buffer back.
+        dirty();
+        let before = held.load(Ordering::Relaxed);
+        assert!(before <= 1 << 20, "{before} bytes for one buffer");
+        drop(bufs);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -1762,10 +1842,15 @@ impl Vfs {
     pub fn push_open(&self, file: FileId, generation: Generation) -> NestResult<PushObject> {
         let buffered = self.serve_file(file, generation)?;
         // The same object, direct, where the store's filesystem allows it.
-        let direct = self.raw_attr(file).ok().and_then(|a| {
-            let src = self.local_source(&a)?;
-            src.open_read_direct(ObjectKey::new(file, generation)).ok()
-        });
+        let direct = self
+            .raw_attr(file)
+            .ok()
+            .and_then(|a| self.local_source(&a))
+            .ok_or_else(|| "the copy moved".to_string())
+            .and_then(|src| {
+                src.open_read_direct(ObjectKey::new(file, generation))
+                    .map_err(|e| e.to_string())
+            });
         Ok(PushObject {
             buffered,
             direct,
@@ -1962,7 +2047,7 @@ impl Vfs {
                 }
             };
             let buffered = Arc::new(st.open_read(key).map_err(io)?);
-            let direct = st.open_read_direct(key).ok();
+            let direct = st.open_read_direct(key).map_err(|e| e.to_string());
             return Ok(PushObject {
                 buffered,
                 direct,
@@ -1978,7 +2063,7 @@ impl Vfs {
             NestError::Unavailable("that archive does not serve this copy here".into())
         })?;
         let buffered = Arc::new(arch.store.open_read(key).map_err(io)?);
-        let direct = arch.store.open_read_direct(key).ok();
+        let direct = arch.store.open_read_direct(key).map_err(|e| e.to_string());
         Ok(PushObject {
             buffered,
             direct,
