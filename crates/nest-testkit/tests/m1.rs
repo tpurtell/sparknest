@@ -822,7 +822,7 @@ async fn file_work_goes_on_after_any_start() {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn fsck_timeout_keeps_the_claim_until_retirement_settles() {
-    use nest_data::fsck::{Action, FsckOptions, Orphans};
+    use nest_data::fsck::Action;
     let c = TestCluster::start(3).await;
     let a = create_file(&c, 1, "late.bin", b"0123456789").await;
     replicate(&c, &a, 1, 3).await;
@@ -833,16 +833,7 @@ async fn fsck_timeout_keeps_the_claim_until_retirement_settles() {
     let path = n.data.store().path(key);
     std::fs::remove_file(&path).unwrap();
     let (slow, go) = pause(&n.data.before_retire);
-    let opts = FsckOptions {
-        repair: true,
-        orphans: Orphans::Quarantine,
-        deep: false,
-        recheck: false,
-        settle_owned: false,
-        min_age: Duration::ZERO,
-        host: "n3".into(),
-        stamp: "late".into(),
-    };
+    let opts = repair_opts();
     let report = tokio::time::timeout(Duration::from_secs(10), n.vfs.fsck(&opts))
         .await
         .unwrap()
@@ -853,7 +844,7 @@ async fn fsck_timeout_keeps_the_claim_until_retirement_settles() {
         report
             .findings
             .iter()
-            .any(|f| matches!(f.action, Action::OutcomeUnknown))
+            .any(|f| matches!(f.action, Action::OutcomeUnknown { recovery: None }))
     );
     assert!(
         n.data
@@ -878,4 +869,126 @@ async fn fsck_timeout_keeps_the_claim_until_retirement_settles() {
     c.converge().await;
     assert_eq!(listed(&c, a.id), [1, 3]);
     assert_eq!(std::fs::read(path).unwrap(), b"0123456789");
+}
+
+#[cfg(debug_assertions)]
+fn repair_opts() -> nest_data::fsck::FsckOptions {
+    use nest_data::fsck::{FsckOptions, Orphans};
+    FsckOptions {
+        repair: true,
+        orphans: Orphans::Quarantine,
+        deep: false,
+        recheck: false,
+        settle_owned: false,
+        min_age: Duration::ZERO,
+        host: "n3".into(),
+        stamp: "late".into(),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn saved_bytes(c: &TestCluster) -> Vec<u8> {
+    let id =
+        [".lost+found", "late", "n3", "only.bin"]
+            .into_iter()
+            .fold(FileId::ROOT, |parent, name| {
+                c.lookup(3, parent, name)
+                    .expect("salvaged before retirement")
+            });
+    let a = c.attr(3, id).unwrap();
+    std::fs::read(
+        c.node(3)
+            .data
+            .store()
+            .path(ObjectKey::new(id, a.generation)),
+    )
+    .unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fsck_saves_last_bytes_before_a_late_retirement() {
+    let c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "only.bin", b"0123456789").await;
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let n = c.node(3);
+    let key = ObjectKey::new(a.id, a.generation);
+    let path = n.data.store().path(key);
+    std::fs::write(&path, b"0123").unwrap();
+    let (slow, go) = pause(&n.data.before_retire);
+    let report = tokio::time::timeout(Duration::from_secs(10), n.vfs.fsck(&repair_opts()))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.lost(), 0);
+    assert!(report.findings.iter().any(|f| matches!(&f.action, nest_data::fsck::Action::OutcomeUnknown { recovery: Some(dir) } if dir == "/.lost+found/late")));
+    assert_eq!(saved_bytes(&c), b"0123");
+    go.send(()).unwrap();
+    let claim = tokio::time::timeout(
+        Duration::from_secs(10),
+        n.data.claim(NodeId(3).live_store(), n.data.store(), key),
+    )
+    .await
+    .unwrap();
+    drop(claim);
+    c.converge().await;
+    assert!(listed(&c, a.id).is_empty());
+    assert_eq!(saved_bytes(&c), b"0123");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fsck_salvage_failure_keeps_the_original() {
+    let c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "only.bin", b"0123456789").await;
+    create_file(&c, 3, ".lost+found", b"occupied").await;
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let n = c.node(3);
+    let path = n.data.store().path(ObjectKey::new(a.id, a.generation));
+    std::fs::write(&path, b"0123").unwrap();
+    let report = n.vfs.fsck(&repair_opts()).await.unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| matches!(f.action, nest_data::fsck::Action::Failed { .. }))
+    );
+    c.converge().await;
+    assert_eq!(listed(&c, a.id), [3]);
+    assert_eq!(std::fs::read(path).unwrap(), b"0123");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn fsck_cancel_then_restart_keeps_last_bytes() {
+    let mut c = TestCluster::start(3).await;
+    let a = create_file(&c, 3, "only.bin", b"0123456789").await;
+    write_and_remove(&c, 3, "warm").await.unwrap();
+    let n = c.node(3);
+    let key = ObjectKey::new(a.id, a.generation);
+    std::fs::write(n.data.store().path(key), b"0123").unwrap();
+    let (slow, go) = pause(&n.data.before_retire);
+    let v = n.vfs.clone();
+    let caller = tokio::spawn(async move { v.fsck(&repair_opts()).await });
+    tokio::time::timeout(Duration::from_secs(10), slow)
+        .await
+        .unwrap()
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(
+        n.data
+            .try_claim(NodeId(3).live_store(), n.data.store(), key)
+            .is_none()
+    );
+    assert_eq!(saved_bytes(&c), b"0123");
+    c.stop(3).await;
+    go.send(()).unwrap();
+    c.restart(3).await;
+    c.converge().await;
+    assert_eq!(saved_bytes(&c), b"0123");
 }

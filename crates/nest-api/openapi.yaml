@@ -3108,7 +3108,10 @@ components:
         action:
           type: string
           enum: [reported, deleted, quarantined, retired, lost, finalized, failed, outcome_unknown]
-          description: With outcome_unknown, retirement may still complete. Recheck before acting.
+          description: With outcome_unknown, retirement may still complete. Check the daemon log.
+        recovery:
+          type: [string, "null"]
+          description: For outcome_unknown on a possible last copy, check here for salvaged bytes.
         to:
           type: [string, "null"]
           description: Where kept bytes went (quarantined, lost).

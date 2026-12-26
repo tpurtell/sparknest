@@ -1611,7 +1611,12 @@ async fn main() -> Result<()> {
                             Some(t) => format!(" -> LOST (bytes kept at {t})"),
                             None => " -> LOST".into(),
                         },
-                        "outcome_unknown" => " -> retirement outcome unknown, recheck later".into(),
+                        "outcome_unknown" => match f["recovery"].as_str() {
+                            Some(dir) => format!(
+                                " -> retirement outcome unknown; may be LOST. Check the daemon log and {dir}"
+                            ),
+                            None => " -> retirement outcome unknown. Check the daemon log".into(),
+                        },
                         "failed" => format!(" -> failed: {}", f["error"].as_str().unwrap_or("")),
                         "reported" => String::new(),
                         other => format!(" -> {other}"),

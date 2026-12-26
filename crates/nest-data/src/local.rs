@@ -1345,6 +1345,9 @@ impl DataNode {
             allow_last,
         };
         tokio::select! {
+            biased;
+            // Unanswered: this process never touches the key again.
+            _ = stop.wait_for(|s| *s) => { std::mem::forget(claim); None },
             r = self.meta().propose_settled(retire) => {
                 claim.settled();
                 if let Err(e) = &r {
@@ -1352,8 +1355,6 @@ impl DataNode {
                 }
                 Some(r.map(|_| claim))
             }
-            // Unanswered: this process never touches the key again.
-            _ = stop.wait_for(|s| *s) => { std::mem::forget(claim); None },
         }
     }
 
