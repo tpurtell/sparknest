@@ -189,6 +189,14 @@ another host, and files no host holds any more are logged as lost. If most
 hosts went down at once, they re-found the cluster from the most advanced
 surviving metadata when a majority is back.
 
+If the leader and other fabric hosts lose power while some fabric hosts are
+off, the cluster can stay down although a majority is up again: neither the
+hosts that kept running nor those that came back are a majority on their own
+(#1433). Each host that came back then logs "recovery: waiting for a majority
+of members". Switch on one of the hosts that are off, if it was shut down
+cleanly; restarting the running daemons does not help. So while fabric hosts
+are off, do not take the leader and another one down together.
+
 Nothing that might be the only copy of data is deleted: objects the
 metadata no longer knows go to `/.lost+found/<date-time>/<host>/<path>`.
 
