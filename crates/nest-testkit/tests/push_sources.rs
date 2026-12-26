@@ -665,3 +665,39 @@ async fn a_rejected_push_post_delivers_the_slot_once_by_rpc() {
     assert_eq!(source.stats().rpc_slots, before + 1);
     assert!(out[0] == a);
 }
+
+/// The source's own copy breaks off halfway (a bad disk): the source takes
+/// the rest from another copy, and the load does not notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_source_with_a_broken_copy_reads_another() {
+    let (c, h) = ready().await;
+    let a = pattern(40 << 20, 7);
+    let id = sealed(&c, h.source, &[4], "a.bin", &a).await;
+    let generation = c.attr(h.source, id).unwrap().generation;
+    let object = c
+        .data_dir(h.source)
+        .join("objects")
+        .join(format!("{:02x}", id.0 & 0xff))
+        .join(format!("{:016x}.{:x}", id.0, generation.0));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&object)
+        .unwrap()
+        .set_len(a.len() as u64 / 2)
+        .unwrap();
+    let (forecast, out) = push(
+        &c,
+        h.hub,
+        &[h.rank],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stores(&forecast), vec![format!("n{}", h.source)]);
+    assert!(out[0] == a);
+}

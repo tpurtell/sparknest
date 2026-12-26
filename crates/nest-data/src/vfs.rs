@@ -1772,7 +1772,7 @@ impl Vfs {
     /// copy as (store, the host that reads it, how far: 0 a fabric host's
     /// store or this host's, 1 an archive, 2 an off-grid host's). An
     /// archive is read by this host when it is a gateway, else by its
-    /// first gateway. This host's own copy counts only if it can serve it.
+    /// first answering gateway. This host's own copy counts only if it can serve it.
     pub fn push_holders(&self, a: &FileAttr) -> NestResult<Vec<(nest_types::StoreId, NodeId, u8)>> {
         let me = self.me();
         let offgrid = self.offgrid_hosts();
@@ -1786,13 +1786,10 @@ impl Vfs {
                 let Some((_, cfg)) = self.d.archive_row(r.store) else {
                     continue;
                 };
-                let host = if cfg.gateways.contains(&me) {
-                    Some(me)
+                if cfg.gateways.contains(&me) {
+                    out.push((r.store, me, 1));
                 } else {
-                    cfg.gateways.first().copied()
-                };
-                if let Some(h) = host {
-                    out.push((r.store, h, 1));
+                    out.extend(cfg.gateways.into_iter().map(|h| (r.store, h, 1)));
                 }
                 continue;
             }
@@ -1861,6 +1858,77 @@ impl Vfs {
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    /// The push source could not read its own copy. Try other holders
+    /// once in normal read order, always requesting the planned generation.
+    pub(crate) async fn push_read_any(
+        &self,
+        file: FileId,
+        generation: Generation,
+        off: u64,
+        len: usize,
+    ) -> NestResult<PushRead> {
+        let attr = self.raw_attr(file)?;
+        if attr.generation != generation || attr.gen_state != GenState::Stable || !attr.sealed {
+            return Err(NestError::Stale);
+        }
+        let mut last = NestError::Unavailable("no other copy".into());
+        for peer in self.read_order(file)? {
+            match self.push_read_from(peer, file, generation, off, len).await {
+                Ok(b) => return Ok(PushRead::Buffered(b)),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// `push_read_any` from one host: in bulk, else over the control
+    /// connection.
+    async fn push_read_from(
+        &self,
+        peer: NodeId,
+        file: FileId,
+        generation: Generation,
+        off: u64,
+        len: usize,
+    ) -> NestResult<Vec<u8>> {
+        /// Bytes per request on the control connection.
+        const PIECE: usize = 4 << 20;
+        let gone = || NestError::Unavailable(format!("node {peer} unreachable"));
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let (at, want) = (off + out.len() as u64, (len - out.len()).min(PIECE));
+            if let Some(bulk) = self.bulk_to(peer) {
+                let read = bulk_exact(bulk, peer, file, generation, at, want as u32);
+                match self.checked_read(peer, read).await.ok_or_else(gone)? {
+                    Ok(b) if b.len() == want => {
+                        out.extend_from_slice(&b);
+                        continue;
+                    }
+                    Err(NestError::Stale) => return Err(NestError::Stale),
+                    // Bulk trouble: the control connection for this piece.
+                    _ => {}
+                }
+            }
+            let req = DataReq::Read {
+                file,
+                generation,
+                offset: at,
+                len: want as u32,
+            };
+            match self.control_read(peer, req).await.ok_or_else(gone)?? {
+                DataResp::Data(b) if b.len() == want => out.extend_from_slice(&b),
+                DataResp::Data(b) => {
+                    return Err(NestError::Io(format!(
+                        "short read at {at}: {} of {want} bytes",
+                        b.len()
+                    )));
+                }
+                other => return Err(NestError::Io(format!("unexpected response {other:?}"))),
+            }
+        }
+        Ok(out)
     }
 
     /// Open `generation` of `file` from store `store` of this host (its own,

@@ -21,6 +21,15 @@ upgraded one at a time from 0.10.3, and can go back, until
 - A copy whose size is not the committed one is not served, but read from
   another host (#1358). It stays on disk for recovery.
 
+### Push loads (#1275, ADR-109)
+
+- A source that cannot read its own copy takes the bytes from another holder,
+  and the load goes on.
+- A host that is not a gateway of an archive uses any of its gateways that
+  answers, not only the first.
+- When it is unknown whether a host took landing slots back, the load ends and
+  names that host. The slots could belong to another writer already.
+
 ### Copies
 
 - Evict, offload and drain ask another holder for the last byte first, and
