@@ -812,7 +812,7 @@ impl Node {
     pub fn left_behind(&self) -> impl Future<Output = ()> + use<> {
         let data = self.data.clone();
         crate::recovery::left_behind(self.cfg.clone(), self.meta.clone(), move || {
-            data.caught_up()
+            data.lease_valid()
         })
     }
 
@@ -835,8 +835,7 @@ impl Node {
         self.shutdown().await;
         anyhow::ensure!(
             !left_behind,
-            "the cluster was re-founded while this host was away, and was not running yet when \
-             it started: start again to join it"
+            "the cluster was re-founded without this host: start again to join it"
         );
         Ok(())
     }

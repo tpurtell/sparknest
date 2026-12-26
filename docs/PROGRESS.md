@@ -63,8 +63,8 @@ upgraded one at a time from 0.10.3, and can go back, until
 - A host that was off while the others re-founded the cluster no longer wins
   with its older metadata after the next power cut (#1386, ADR-113). While the
   host with the lowest id still runs 0.10.3, it can; the others then log it.
-- A host that missed a re-found and starts before the others, or comes back
-  wiped, no longer stays outside: once the cluster runs, its daemon ends with
+- A host that missed a re-found because it was cut off, started before the
+  others, or came back wiped no longer stays outside: once the cluster runs, its daemon ends with
   an error, is started again by systemd, and joins (#1406, ADR-114).
 
 Known limits:

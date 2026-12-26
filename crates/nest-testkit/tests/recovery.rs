@@ -274,7 +274,7 @@ async fn a_host_left_behind_keeps_what_was_written_there() {
 
 /// Until its first election, host 3 asks the leader its saved vote names.
 /// That one leads the new cluster, and its answer makes host 3 believe it
-/// has caught up. It must notice all the same (#1406).
+/// has caught up, even with a lease. It must notice all the same (#1406).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_host_that_wrongly_caught_up_notices_too() {
     let (mut c, _) = refounded_without_3().await;
@@ -296,6 +296,63 @@ async fn a_host_that_wrongly_caught_up_notices_too() {
         .expect("it notices the new cluster");
 }
 
+/// Host `cut` runs, cut off, while the others lose power and re-found the
+/// cluster. What is written there meanwhile to a file it owns is kept when it
+/// ends to join them.
+async fn cut_off_during_a_refound(leader: bool) {
+    let mut c = ready(3).await;
+    let leads = c.wait_leader().await;
+    let cut = if leader { leads } else { leads % 3 + 1 };
+    let others: Vec<u64> = (1..=3).filter(|i| *i != cut).collect();
+    let v = c.node(cut).vfs.clone();
+    let (a, fh, _) = v
+        .create(FileId::ROOT, b"open", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    v.write(fh, 0, b"first".to_vec()).await.unwrap();
+    c.converge().await;
+    let left = tokio::spawn(c.node(cut).left_behind());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for &i in &others {
+        c.node(cut).rpc.filter().block(NodeId(i));
+    }
+    for &i in &others {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&others).await;
+    v.write(fh, 5, b" second".to_vec()).await.unwrap();
+    assert!(!left.is_finished(), "it cannot know yet");
+    let names_itself = c.node(cut).meta.leader() == Some(NodeId(cut));
+    assert_eq!(names_itself, leader);
+    c.node(cut).rpc.filter().unblock_all();
+    tokio::time::timeout(Duration::from_secs(20), left)
+        .await
+        .expect("it notices the new cluster")
+        .unwrap();
+    drop(v);
+    c.stop(cut).await;
+    c.restart(cut).await;
+    assert_eq!(
+        c.node(cut).meta.incarnation(),
+        c.node(others[0]).meta.incarnation()
+    );
+    c.eventually("the file is stable", Duration::from_secs(20), |c| {
+        c.attr(others[0], a.id)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    assert_eq!(read_all(&c, others[0], a.id).await, b"first second");
+}
+
+/// A host that is cut off and misses a re-found joins once it sees the others
+/// again, also as the former leader, which goes on naming itself (#1406).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cut_off_host_is_left_behind() {
+    cut_off_during_a_refound(false).await;
+    cut_off_during_a_refound(true).await;
+}
+
 /// A host in its own cluster does not take itself for left behind: alone,
 /// while the others start one by one, while it cannot catch up, and through
 /// changes of the leader and slow answers (#1406).
@@ -315,7 +372,7 @@ async fn a_healthy_host_is_not_left_behind() {
         assert_eq!(c.node(3).meta.incarnation().is_some(), refounded);
         stop_all(&mut c, &[1, 2, 3]).await;
         c.restart(3).await;
-        // As if it never caught up: it goes on looking all the time.
+        // As if its lease were never confirmed: it looks all the time.
         let watch = tokio::spawn(nest_testkit::sparknestd::recovery::left_behind(
             c.node_config(3),
             c.node(3).meta.clone(),

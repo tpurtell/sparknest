@@ -522,31 +522,25 @@ async fn superseded(cfg: &Config, rpc: &Rpc, ours: Option<&str>, plan: Option<&P
     }
 }
 
-/// Returns once a cluster runs that was re-founded without this host, which
-/// found none when it started. Never returns once the host has caught up in
-/// its own cluster: files may be open then.
-///
-/// That it caught up counts only while its own cluster is seen to run. Until
-/// its first election a host asks the leader its saved vote names, and that
-/// one may lead the new cluster by now.
-pub async fn left_behind(cfg: Config, meta: Arc<MetaNode>, caught_up: impl Fn() -> bool) {
+/// Returns once a cluster runs that was re-founded without this host. It
+/// looks only while a majority of its own cluster has not `confirmed` it
+/// lately. A leader it knows of is not enough: one that is cut off goes on
+/// naming itself.
+pub async fn left_behind(cfg: Config, meta: Arc<MetaNode>, confirmed: impl Fn() -> bool) {
     let (rpc, ours, peers) = (meta.rpc(), meta.incarnation(), others(&cfg));
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        if confirmed() {
+            continue;
+        }
         let infos = infos(rpc, &peers).await;
-        let own_runs = match live(rpc, &infos).await {
-            Some(i) if i.incarnation != ours => {
-                tracing::warn!(?ours, theirs = ?i.incarnation, "another re-found's cluster runs");
-                return;
-            }
-            Some(_) => true,
-            None => nest_raft::node::leads(rpc, cfg.node.id, Duration::from_secs(2)).await,
-        };
-        if own_runs && caught_up() {
-            break;
+        if let Some(i) = live(rpc, &infos).await
+            && i.incarnation != ours
+        {
+            tracing::warn!(?ours, theirs = ?i.incarnation, "another re-found's cluster runs");
+            return;
         }
     }
-    std::future::pending().await
 }
 
 /// Run a step of the recovery that waits for others, unless the cluster has
