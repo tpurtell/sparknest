@@ -1247,6 +1247,7 @@ dependencies = [
  "sparknestd",
  "tempfile",
  "tokio",
+ "toml",
  "tracing-subscriber",
 ]
 

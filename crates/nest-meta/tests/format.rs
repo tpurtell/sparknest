@@ -279,6 +279,17 @@ fn format_is_pinned() {
             },
             "AdoptStore",
         ),
+        (Command::EnableListingIds, "EnableListingIds"),
+        (
+            Command::RetireListing {
+                file: f,
+                generation: g,
+                store: StoreId(1),
+                allow_last: true,
+                listing: 1,
+            },
+            "RetireListing",
+        ),
     ];
     for (i, (c, name)) in cmds.iter().enumerate() {
         assert_eq!(tag(c) as usize, i, "Command::{name} moved");

@@ -153,6 +153,55 @@ pub fn replicas(c: &Connection, file: FileId) -> rusqlite::Result<Vec<ReplicaRow
     rows.collect()
 }
 
+pub fn listing_ids_enabled(c: &Connection) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM kv WHERE k='listing_id')")?
+        .query_row([], |r| r.get(0))
+}
+
+/// Identity is scoped to this exact (file, generation, store) key.
+pub fn listing(
+    c: &Connection,
+    file: FileId,
+    generation: Generation,
+    store: StoreId,
+) -> rusqlite::Result<Option<i64>> {
+    c.prepare_cached(
+        "SELECT listing FROM replicas WHERE file=?1 AND gen=?2 AND store=?3 AND state=1",
+    )?
+    .query_row(
+        params![file.0 as i64, generation.0 as i64, store.0 as i64],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Bind the command before the first send. A missing copy uses an
+/// impossible stamp so a later publication cannot satisfy this request.
+pub fn retirement(
+    c: &Connection,
+    file: FileId,
+    generation: Generation,
+    store: StoreId,
+    allow_last: bool,
+) -> rusqlite::Result<crate::Command> {
+    if listing_ids_enabled(c)? {
+        Ok(crate::Command::RetireListing {
+            file,
+            generation,
+            store,
+            allow_last,
+            listing: listing(c, file, generation, store)?.unwrap_or(-1),
+        })
+    } else {
+        Ok(crate::Command::RetireReplica {
+            file,
+            generation,
+            store,
+            allow_last,
+        })
+    }
+}
+
 /// The committed byte count only when this is a live replica of the
 /// current stable generation. Working objects can still change size.
 pub fn stable_replica_size(

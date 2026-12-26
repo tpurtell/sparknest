@@ -275,6 +275,16 @@ pub enum Command {
         from: StoreId,
         into: StoreId,
     },
+    /// Only after every Raft member supports listing identities.
+    EnableListingIds,
+    /// Remove exactly the observed incarnation, even after dedup pruning.
+    RetireListing {
+        file: FileId,
+        generation: Generation,
+        store: StoreId,
+        allow_last: bool,
+        listing: i64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

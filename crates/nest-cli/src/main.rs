@@ -867,6 +867,8 @@ enum DiskCmd {
 
 #[derive(Subcommand, Debug)]
 enum ClusterCmd {
+    /// Permanently activate replica listing IDs after upgrading all members. Prevents rollback to 0.10.3.
+    ActivateListings,
     /// Show members, voters and the leader.
     Ls,
     /// Remove a node from the cluster (e.g. before re-imaging it).
@@ -1319,6 +1321,15 @@ async fn wait_job(c: &Client, id: u64) -> Result<Value> {
     }
 }
 
+fn print_listing_status(v: &Value) {
+    let state = match v["listing_ids_active"].as_bool() {
+        Some(true) => "active",
+        Some(false) => "inactive",
+        None => "unknown",
+    };
+    println!("replica listing IDs: {state}");
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1333,6 +1344,7 @@ async fn main() -> Result<()> {
                     "leader: node{}   applied: {}   entries: {}   rules: {}",
                     v["leader"], v["applied"], v["entries"], v["rules"]
                 );
+                print_listing_status(&v);
                 println!(
                     "{:<9} {:<8} {:>10} {:>10} {:>8} {:>10}  rails",
                     "host", "serving", "free", "total", "objects", "stored"
@@ -2263,10 +2275,14 @@ async fn main() -> Result<()> {
             if *wait { wait_job(&c, id).await? } else { v }
         }
         Cmd::Cluster { cmd } => match cmd {
+            ClusterCmd::ActivateListings => {
+                c.post("/v1/cluster/activate-listings", json!({})).await?
+            }
             ClusterCmd::Ls => {
                 let v = c.get("/v1/cluster").await?;
                 if !cli.json {
                     println!("leader: node{}   term: {}", v["leader"], v["term"]);
+                    print_listing_status(&v);
                     for n in v["nodes"].as_array().into_iter().flatten() {
                         println!(
                             "  {:>3} {:<9} {:<22} {:<7} {}",

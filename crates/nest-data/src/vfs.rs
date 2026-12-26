@@ -502,8 +502,9 @@ fn sql(e: rusqlite::Error) -> NestError {
     NestError::Io(format!("metadata: {e}"))
 }
 
-// Local to the host handling eviction. A gateway cannot mark another
-// gateway or fence a delayed proposal after a restart (#1360).
+// Local to the host handling eviction: a gateway cannot mark another
+// gateway. A proposal delayed past a restart is fenced by the listing it
+// names, once listing IDs are active (ADR-107).
 struct Retirement<'a> {
     vfs: &'a Vfs,
     copy: (nest_types::StoreId, ObjectKey),
@@ -4542,15 +4543,11 @@ impl Vfs {
             return Err(NestError::Busy("copy being evicted".into()));
         }
         let _retiring = Retirement { vfs: self, copy };
+        // Bind the listing before looking for another copy: one published
+        // here meanwhile is not the one to remove (ADR-107).
+        let cmd = self.q(|c| query::retirement(c, file, generation, store, false))?;
         self.confirm_other(&a, store).await?;
-        self.propose(Command::RetireReplica {
-            file,
-            generation,
-            store,
-            allow_last: false,
-        })
-        .await
-        .map(|_| ())
+        self.propose(cmd).await.map(|_| ())
     }
 
     /// Remove `store`'s copy of `file` (refused for the last live copy).

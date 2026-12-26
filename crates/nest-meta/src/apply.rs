@@ -147,12 +147,40 @@ fn exec(c: &Connection, cmd: &Command, fx: &mut Vec<Effect>) -> R<Reply> {
             generation,
             store,
         } => publish_replica(c, *file, *generation, *store, fx),
+        Command::EnableListingIds => {
+            crate::schema::enable_listings(c)?;
+            Ok(Reply::Done)
+        }
+        Command::RetireListing {
+            file,
+            generation,
+            store,
+            allow_last,
+            listing,
+        } => {
+            if !query::listing_ids_enabled(c)? {
+                return err(NestError::Stale);
+            }
+            let Some(actual) = query::listing(c, *file, *generation, *store)? else {
+                return err(NestError::NotFound);
+            };
+            if actual != *listing {
+                return err(NestError::Stale);
+            }
+            retire_replica(c, *file, *generation, *store, *allow_last, fx)
+        }
         Command::RetireReplica {
             file,
             generation,
             store,
             allow_last,
-        } => retire_replica(c, *file, *generation, *store, *allow_last, fx),
+        } => {
+            // Legacy requests crossing activation have no identity.
+            if query::listing_ids_enabled(c)? {
+                return err(NestError::Stale);
+            }
+            retire_replica(c, *file, *generation, *store, *allow_last, fx)
+        }
         Command::OpenSession { node, now } => open_session(c, *node, *now, fx),
         Command::RenewSession { session, now } => {
             let n = c
@@ -395,9 +423,29 @@ fn exec(c: &Connection, cmd: &Command, fx: &mut Vec<Effect>) -> R<Reply> {
         Command::DeleteStore { store } => delete_store(c, *store),
         Command::AdoptStore { from, into } => adopt_store(c, *from, *into, fx),
         Command::Batch(cmds) => {
-            let mut out = Vec::with_capacity(cmds.len());
+            let mut out: Vec<Result<Reply, NestError>> = Vec::with_capacity(cmds.len());
             for sub in cmds {
-                out.push(apply_one(c, sub, fx)?);
+                // Import and disk finalize move the primary listing created
+                // earlier in this same atomic batch. Only bind that listing
+                // if creation actually succeeded (a replay cannot rebind).
+                if let Command::RetireReplica {
+                    file,
+                    generation,
+                    store,
+                    allow_last,
+                } = sub
+                    && out.len() == 2
+                    && out[0].is_ok()
+                    && out[1].is_ok()
+                    && matches!(&cmds[0], Command::Import {file:f,..} | Command::Finalize {file:f,..} if f==file)
+                    && matches!(&cmds[1], Command::PublishReplica {file:f,generation:g,..} if f==file && g==generation)
+                    && query::listing_ids_enabled(c)?
+                {
+                    let bound = query::retirement(c, *file, *generation, *store, *allow_last)?;
+                    out.push(apply_one(c, &bound, fx)?);
+                } else {
+                    out.push(apply_one(c, sub, fx)?);
+                }
             }
             Ok(Reply::Batch(out))
         }
@@ -1480,8 +1528,19 @@ fn adopt_store(c: &Connection, from: StoreId, into: StoreId, fx: &mut Vec<Effect
             "{clash} files have a copy in both stores already"
         )));
     }
-    c.prepare_cached("UPDATE replicas SET store = ?2 WHERE store = ?1")?
-        .execute(params![from.0 as i64, into.0 as i64])?;
+    let (f, t) = (from.0 as i64, into.0 as i64);
+    if query::listing_ids_enabled(c)? {
+        let n = kv_next(c, "listing_id")? + 1;
+        c.execute(
+            "UPDATE replicas SET store = ?2, listing = ?3 WHERE store = ?1",
+            params![f, t, n],
+        )?;
+    } else {
+        c.execute(
+            "UPDATE replicas SET store = ?2 WHERE store = ?1",
+            params![f, t],
+        )?;
+    }
     c.prepare_cached("DELETE FROM stores WHERE id = ?1")?
         .execute(params![from.0 as i64])?;
     fx.push(Effect::StoreAdopted { from, into });

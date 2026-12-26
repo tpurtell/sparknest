@@ -310,3 +310,102 @@ async fn duplicate_requests_apply_once() {
         assert_eq!(count, 1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_gate_includes_learners_and_survives_restart() {
+    let mut c = Cluster::new(3, 100).await;
+    let leader = c.wait_leader().await;
+    let m = c.nodes[&leader].meta.clone();
+    m.add_node(NodeId(4), String::new(), false).await.unwrap();
+    let follower = &c.nodes[&(leader % 3 + 1)].meta;
+    follower.barrier().await.unwrap();
+    assert!(
+        m.activate_listings()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("node 4")
+    );
+    assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
+    m.remove_node(NodeId(4)).await.unwrap();
+    // Simulate an old but reachable member rejecting an unknown RPC.
+    use futures::FutureExt;
+    let other = &c.nodes[&((leader + 1) % 3 + 1)].rpc;
+    let handler = other
+        .register(
+            nest_rpc::service::META,
+            Arc::new(|_: NodeId, _: bytes::Bytes| {
+                async { Err("unknown request".to_owned()) }.boxed()
+            }),
+        )
+        .unwrap();
+    assert!(m.activate_listings().await.is_err());
+    other.register(nest_rpc::service::META, handler);
+    m.activate_listings().await.unwrap();
+    c.converge().await;
+    for n in c.nodes.values() {
+        assert!(query::listing_ids_enabled(&n.meta.open_reader().unwrap()).unwrap());
+    }
+    m.add_node(NodeId(4), String::new(), false).await.unwrap();
+    let id = follower.id().0;
+    c.stop(id).await;
+    // Only reopening the state matters here. Rpc::shutdown signals the
+    // old listener asynchronously, so let the OS pick a fresh port.
+    c.start(id, "127.0.0.1:0".parse().unwrap()).await;
+    assert!(query::listing_ids_enabled(&c.nodes[&id].meta.open_reader().unwrap()).unwrap());
+}
+
+// A new voter within 5,000 entries counts as caught up. With a longer
+// log its add waits for replication, possibly forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_voter_add_prevents_activation_but_not_other_membership_changes() {
+    use futures::StreamExt;
+    let c = Cluster::new(3, 100_000).await;
+    let m = c.nodes[&c.wait_leader().await].meta.clone();
+    futures::stream::iter(0..5300)
+        .for_each_concurrent(256, |i| {
+            let m = m.clone();
+            async move {
+                m.propose(Command::SetSetting {
+                    name: "t".into(),
+                    value: Some(i),
+                })
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = dead.local_addr().unwrap().to_string();
+    let proposer = m.clone();
+    let add = tokio::spawn(async move { proposer.add_node(NodeId(9), addr, true).await });
+    let timeout = Duration::from_secs(15);
+    m.raft()
+        .wait(Some(timeout))
+        .metrics(
+            |v| v.committed_membership_config.get_node(&9).is_some(),
+            "learner added",
+        )
+        .await
+        .unwrap();
+    assert!(!add.is_finished());
+    assert!(
+        m.activate_listings()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("membership change pending")
+    );
+    assert!(!query::listing_ids_enabled(&m.open_reader().unwrap()).unwrap());
+    tokio::time::timeout(timeout, m.add_node(NodeId(4), String::new(), false))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(timeout, m.remove_node(NodeId(9)))
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(timeout, add).await.unwrap().unwrap();
+    m.remove_node(NodeId(4)).await.unwrap();
+    m.activate_listings().await.unwrap();
+}

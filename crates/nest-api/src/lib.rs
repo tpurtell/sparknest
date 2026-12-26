@@ -246,6 +246,7 @@ pub fn router(api: Api) -> Router {
         .route("/v1/cluster/remove", post(cluster_remove))
         .route("/v1/cluster/role", post(cluster_role))
         .route("/v1/cluster/add", post(cluster_add))
+        .route("/v1/cluster/activate-listings", post(activate_listings))
         .route("/v1/cluster/release", post(cluster_release))
         .with_state(api)
 }
@@ -363,6 +364,7 @@ async fn status_json_with(
         // This host serves: caught up, admitted after any recovery, lease valid.
         "serving": d.caught_up() && d.lease_valid(),
         "leader": d.meta().leader(),
+        "listing_ids_active": d.with_reader(nest_meta::query::listing_ids_enabled).map_err(|e| NestError::Io(e.to_string()))?,
         "applied": d.meta().applied_index(),
         "mountpoint": api.mountpoint,
         "entries": t,
@@ -1811,6 +1813,16 @@ struct AddReq {
     addr: String,
     #[serde(default = "yes")]
     voter: bool,
+}
+
+async fn activate_listings(
+    State(api): State<Api>,
+    Json(_): Json<serde_json::Value>,
+) -> R<serde_json::Value> {
+    api.placer
+        .change_membership(nest_place::admin::MembershipChange::ActivateListings)
+        .await?;
+    Ok(Json(json!({"listing_ids_active":true})))
 }
 
 async fn cluster_add(State(api): State<Api>, Json(r): Json<AddReq>) -> R<serde_json::Value> {

@@ -4021,3 +4021,26 @@ reads on each CPU left 28 MiB of payload pages resident at depth 18.
 Sixteen simultaneous reads on each CPU in turn left 137 MiB. The kernel
 split those reads into 128 KiB requests. These measurements understate
 the possible footprint with 1 MiB requests.
+
+## ADR-107 — Retire the observed listing (2026-12-26, amends ADR-105)
+
+A host can restart while its loss report waits to reach the log. Even a
+successful retry can fall out of the deduplication window. The command now
+names the incarnation of the copy at (file, generation, store). A mismatch
+leaves the copy and the object alone. An import or disk finalize can move
+the primary listing it just made in that same batch.
+
+Check the state with `nest cluster ls` or `nest status`. Only
+`nest cluster activate-listings` starts the migration. The leader refuses
+if a membership change is pending or a voter or learner cannot confirm
+support. Until activation, schema 3 databases, snapshots and recovery
+seeds allow rollback to 0.10.3, with the previous replay risk. Activation
+migrates to schema 4 and starts the replicated counter. Existing listings
+start at zero. Inserts and store adoption advance the counter, repeat
+publication keeps the stamp.
+
+There is no rollback after activation. The new snapshot ID key makes
+0.10.3 refuse schema 4 snapshots before restore. If added while offline,
+a 0.10.3 host can report running even though its Raft has stopped.
+Upgrade that host. After a power cut on an activated cluster, 0.10.3
+hosts can move the seed metadata to `pre-refound-*` before stopping.

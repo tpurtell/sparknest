@@ -75,6 +75,7 @@ enum MetaReq {
     ReadIndex,
     /// Make the log durable up to this entry (once it is here).
     Sync(crate::LogId),
+    ListingSupport,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +90,7 @@ enum MetaResp {
     NoQuorum,
     Failed(String),
     Synced,
+    ListingSupport,
 }
 
 pub struct MetaNode {
@@ -104,6 +106,9 @@ pub struct MetaNode {
     incarnation: Option<String>,
     seq: AtomicU64,
     lead: Arc<leadership::State>,
+    /// Shared by membership changes (Raft orders them, and one may wait for
+    /// a host for as long as it is off), exclusive for the activation.
+    membership_change: tokio::sync::RwLock<()>,
 }
 
 struct MetaService {
@@ -140,6 +145,7 @@ impl Handler for MetaService {
                         .is_none_or(|t| t.into_inner().elapsed() > Duration::from_millis(lease_ms))
             };
             let resp = match req {
+                MetaReq::ListingSupport => MetaResp::ListingSupport,
                 MetaReq::Propose(_) if stale_leader => MetaResp::NoQuorum,
                 MetaReq::Propose(r) => match raft.client_write(r).await {
                     Ok(w) => MetaResp::Written {
@@ -311,6 +317,7 @@ impl MetaNode {
             incarnation,
             seq: AtomicU64::new(1),
             lead,
+            membership_change: tokio::sync::RwLock::new(()),
         });
         leadership::watch_leader(&node);
         leadership::watch_preferred(&node);
@@ -382,6 +389,7 @@ impl MetaNode {
     /// Make every host in `voters` a voter (adding learners first). Returns
     /// once the change commits; absent hosts catch up when they return.
     pub async fn expand_to(&self, voters: BTreeMap<u64, BasicNode>) -> anyhow::Result<()> {
+        let _guard = self.membership_change.read().await;
         let have: BTreeSet<u64> = self
             .metrics()
             .membership_config
@@ -394,6 +402,8 @@ impl MetaNode {
                 self.rpc.set_peer(NodeId(*id), a);
             }
             if !have.contains(id) {
+                // Recovery reinstates the prior voters, including hosts
+                // that have not booted yet. This is not a fresh admission.
                 self.raft.add_learner(*id, n.clone(), false).await?;
             }
         }
@@ -691,11 +701,99 @@ impl MetaNode {
         }
     }
 
+    // None is an absent peer, Some(false) a peer that rejected the RPC.
+    // Admission permits add-before-start, activation needs positive proof.
+    async fn listing_support(&self, peer: NodeId) -> Option<bool> {
+        let body = nest_rpc::encode(&MetaReq::ListingSupport).ok()?.into();
+        match self
+            .rpc
+            .call(peer, service::META, body, Duration::from_secs(2))
+            .await
+        {
+            Ok(reply) => Some(matches!(
+                nest_rpc::decode(&reply),
+                Ok(MetaResp::ListingSupport)
+            )),
+            Err(nest_rpc::RpcError::Remote(_)) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    fn listings_active(&self) -> rusqlite::Result<bool> {
+        nest_meta::query::listing_ids_enabled(&self.open_reader()?)
+    }
+
+    /// Leader-only. Probe before taking the admission lock, then recheck
+    /// membership under the lock before committing the one-way transition.
+    pub async fn activate_listings(&self) -> anyhow::Result<u64> {
+        let (read, _) = self.raft.get_read_log_id(ReadPolicy::ReadIndex).await?;
+        self.wait_applied(read.index()).await?;
+        if self.listings_active()? {
+            return Ok(self.applied_index());
+        }
+        let pending =
+            || anyhow::anyhow!("membership change pending, retry activation once it finishes");
+        drop(self.membership_change.try_write().map_err(|_| pending())?);
+        let metrics = self.metrics();
+        let members = metrics.membership_config;
+        if members != metrics.committed_membership_config
+            || members.membership().get_joint_config().len() != 1
+        {
+            return Err(pending());
+        }
+        let peers = members
+            .nodes()
+            .map(|(id, _)| NodeId(*id))
+            .filter(|id| *id != self.id());
+        futures::future::try_join_all(peers.map(|peer| async move {
+            match self.listing_support(peer).await {
+                Some(true) => (),
+                Some(false) => anyhow::bail!(
+                    "node {} does not support listing IDs, upgrade it before activation",
+                    peer.0
+                ),
+                None => anyhow::bail!("node {} did not answer the listing support check", peer.0),
+            }
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
+        let _guard = self.membership_change.try_write().map_err(|_| pending())?;
+        let checked = self.metrics();
+        anyhow::ensure!(
+            checked.membership_config == members && checked.committed_membership_config == members,
+            "membership changed during activation, retry"
+        );
+        let written = self
+            .raft
+            .client_write(Request {
+                client: self.client,
+                seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                cmd: Command::EnableListingIds,
+            })
+            .await?;
+        written.data.0?;
+        Ok(written.log_id.index())
+    }
+
+    async fn check_admission(&self, id: NodeId) -> anyhow::Result<()> {
+        let (read, _) = self.raft.get_read_log_id(ReadPolicy::ReadIndex).await?;
+        self.wait_applied(read.index()).await?;
+        if self.listings_active()? {
+            anyhow::ensure!(
+                self.listing_support(id).await != Some(false),
+                "host {id} rejected listing support probe"
+            );
+        }
+        Ok(())
+    }
+
     /// Add a node as learner, then optionally promote it to voter.
     pub async fn add_node(&self, id: NodeId, addr: String, voter: bool) -> anyhow::Result<()> {
+        let _guard = self.membership_change.read().await;
         if let Ok(a) = addr.parse() {
             self.rpc.set_peer(id, a);
         }
+        self.check_admission(id).await?;
         // A voter must catch up before it is promoted; a learner (an
         // off-grid host, added before it first starts) catches up whenever
         // it connects.
@@ -715,6 +813,7 @@ impl MetaNode {
     /// once and its address is cleared, so others stop dialling it. Onto the
     /// fabric: its address is set while still a learner, then it is promoted.
     pub async fn set_role(&self, id: NodeId, addr: String) -> anyhow::Result<()> {
+        let _guard = self.membership_change.read().await;
         let one = BTreeSet::from([id.0]);
         let node = BTreeMap::from([(id.0, BasicNode { addr: addr.clone() })]);
         if addr.is_empty() {
@@ -739,6 +838,7 @@ impl MetaNode {
             if let Ok(a) = addr.parse() {
                 self.rpc.set_peer(id, a);
             }
+            self.check_admission(id).await?;
             self.raft
                 .change_membership(ChangeMembers::SetNodes(node), false)
                 .await?;
@@ -765,7 +865,9 @@ impl MetaNode {
         if voter {
             self.set_role(id, String::new()).await?;
         }
+        let _guard = self.membership_change.read().await;
         self.rpc.set_peer(id, a);
+        self.check_admission(id).await?;
         let node = BTreeMap::from([(id.0, BasicNode { addr })]);
         self.raft
             .change_membership(ChangeMembers::SetNodes(node), false)
@@ -774,6 +876,7 @@ impl MetaNode {
     }
 
     pub async fn remove_node(&self, id: NodeId) -> anyhow::Result<()> {
+        let _guard = self.membership_change.read().await;
         self.raft
             .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([id.0])), false)
             .await?;

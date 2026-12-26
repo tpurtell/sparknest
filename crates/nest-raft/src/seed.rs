@@ -49,7 +49,7 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         let c = Connection::open(out)?;
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
-             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'raft_format', 'refound_id');
+             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id');
              DROP TABLE IF EXISTS sm_dedup;",
         )?;
         c.execute(
