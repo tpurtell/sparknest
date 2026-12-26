@@ -1508,6 +1508,16 @@ classes would complicate sharing the fabric with the LLM engine); stretching
 the lease during elections (weakens the guarantee that a cut-off host stops
 serving); SQLite on SMB with `nobrl` (unsafe if two writers ever meet).
 
+**Addition (2026-12-26): reads wait out a rewrite too.** A read is refused
+(`Stale`) while the owner of a new generation has not moved its copy into
+place yet, which a worker does after the grant is applied, or has not applied
+the grant itself. Six attempts without a pause were often over before that,
+and the read failed with ESTALE. It now retries with backoff (10 ms doubling
+to 200 ms) until one lease after the first `Stale`: under load every read
+was served within 150 ms, and a copy missing on disk should not hold a reader
+for the whole recovery wait. `Stale` and `Unavailable` in turn do not start
+either wait again.
+
 ## ADR-057 — A 10G standby for the control plane and data; remote writes over RDMA; leader handoff and a preferred leader; serve cache closed on fence (2026-10-17)
 
 **Context.** ADR-056 shortened control-plane retransmits but left every

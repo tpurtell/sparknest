@@ -63,6 +63,12 @@ pub const RESTART_WAIT: Duration = Duration::from_secs(15);
 /// How often a waiting read looks whether the host is back.
 const RESTART_CHECK: Duration = Duration::from_millis(100);
 
+/// The first pause of a read that found no copy it may read.
+const READ_PAUSE: Duration = Duration::from_millis(50);
+
+/// The same for one that met a rewrite: most owners are ready 20 ms later.
+const STALE_PAUSE: Duration = Duration::from_millis(10);
+
 /// When a sealed file with a local copy is served by the kernel directly
 /// (fastest for one reader, but only ever from this host's disk).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2758,7 +2764,8 @@ impl Vfs {
     /// quorum barrier still leaves only offline holders, free the reply
     /// slot: FUSE over io_uring has just two per CPU. Only a holder that
     /// answered a moment ago is waited for, as it may be restarting
-    /// (ADR-099).
+    /// (ADR-099). A read that stays `Stale` met a rewrite its owner has not
+    /// carried out yet, and retries for one lease (ADR-056).
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
         self.read_for(0, fh, offset, size).await
     }
@@ -2766,37 +2773,49 @@ impl Vfs {
     /// `read` for thread `tid` (0: unknown), which nobody waits for once it
     /// is being killed: the kernel would keep it until the reply.
     pub async fn read_for(&self, tid: u32, fh: u64, offset: u64, size: u32) -> NestResult<Vec<u8>> {
-        let began = Instant::now();
-        let mut deadline = None;
-        let mut pause = Duration::from_millis(50);
+        // A host that comes and goes holds no read for longer than one
+        // restart.
+        let give_up = Instant::now() + self.cfg.restart_wait;
+        // When the read first failed, and when first as Stale. Neither moves
+        // while the two errors alternate: one read, one limit.
+        let (mut failed, mut stale) = (None, None);
+        let (mut pause, mut stale_pause) = (READ_PAUSE, STALE_PAUSE);
         let mut recovering = false;
         loop {
             let r = self.read_once(fh, offset, size, recovering).await;
             recovering = true;
             match r {
                 Err(ReadFailure::Offline(e, holders)) => {
-                    // A host that comes and goes holds no read for longer
-                    // than one restart.
-                    let give_up = began + self.cfg.restart_wait;
                     if !self.wait_for_restart(tid, fh, &holders, give_up).await {
                         return Err(e);
                     }
                     // Back, it may take a moment until it serves.
-                    (deadline, pause) = (None, Duration::from_millis(50));
+                    (failed, stale) = (None, None);
+                    (pause, stale_pause) = (READ_PAUSE, STALE_PAUSE);
                 }
                 Ok(bytes) => return Ok(bytes),
-                Err(ReadFailure::Fs(e @ NestError::Unavailable(_))) => {
-                    let d = *deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now()
-                            + Duration::from_millis(self.setting(Setting::ReadRecoveryWait))
-                    });
-                    let now = tokio::time::Instant::now();
-                    if now >= d || self.abandoned(tid) {
+                Err(ReadFailure::Fs(e @ (NestError::Unavailable(_) | NestError::Stale))) => {
+                    let now = Instant::now();
+                    let first = *failed.get_or_insert(now);
+                    let wait = Duration::from_millis(self.setting(Setting::ReadRecoveryWait));
+                    let (until, pause, longest) = if e == NestError::Stale {
+                        let lease = self.d.lease();
+                        let until = (*stale.get_or_insert(now) + lease)
+                            .min(first + wait.max(lease))
+                            .min(give_up);
+                        (until, &mut stale_pause, Duration::from_millis(200))
+                    } else {
+                        (first + wait, &mut pause, Duration::from_millis(500))
+                    };
+                    if now >= until || self.abandoned(tid) {
                         return Err(e);
                     }
                     tracing::debug!(fh, error = %e, "read found no servable copy; retrying");
-                    tokio::time::sleep(pause.min(d - now)).await;
-                    pause = (pause * 2).min(Duration::from_millis(500));
+                    tokio::time::sleep((*pause).min(until - now)).await;
+                    if self.abandoned(tid) {
+                        return Err(e);
+                    }
+                    *pause = (*pause * 2).min(longest);
                 }
                 Err(ReadFailure::Fs(e)) => return Err(e),
             }
