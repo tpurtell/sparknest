@@ -60,9 +60,13 @@ async fn create_file(c: &TestCluster, on: u64, name: &str, content: &[u8]) -> Fi
 async fn replicate(c: &TestCluster, a: &FileAttr, from: u64, to: u64) {
     let key = ObjectKey::new(a.id, a.generation);
     let bytes = std::fs::read(c.node(from).data.store().path(key)).unwrap();
-    let st = c.node(to).data.store().begin_staging(key).unwrap();
+    // As a transfer does: no check there removes it before it is listed.
+    let store = c.node(to).data.store();
+    let mine = NodeId(to).live_store();
+    let _claim = c.node(to).data.claim(mine, store, key).await;
+    let st = store.begin_staging(key).unwrap();
     std::os::unix::fs::FileExt::write_all_at(st.file(), &bytes, 0).unwrap();
-    c.node(to).data.store().commit_staging(st).unwrap();
+    store.commit_staging(st).unwrap();
     c.node(to)
         .meta
         .propose(Command::PublishReplica {
@@ -543,9 +547,12 @@ async fn snapshot_to_3(c: &TestCluster, name: &str) {
         let r = c.node(1).meta.propose(mkdir(&format!("{name}{i}"))).await;
         r.unwrap();
     }
-    let leader = c.node(1).meta.leader().unwrap().0;
-    c.node(leader).meta.compact_now().await.unwrap();
-    let at = c.node(leader).meta.metrics().snapshot.unwrap().index();
+    // Both, as either may lead by the time node 3 is back.
+    let mut at = u64::MAX;
+    for n in [1, 2] {
+        c.node(n).meta.compact_now().await.unwrap();
+        at = at.min(c.node(n).meta.metrics().snapshot.unwrap().index());
+    }
     c.heal();
     c.eventually("the snapshot", Duration::from_secs(8), |c| {
         let s = c.node(3).meta.metrics().snapshot;
@@ -567,7 +574,8 @@ fn pause(
     let (go, wait) = std::sync::mpsc::channel::<()>();
     *hook.0.lock().unwrap() = Some(Box::new(move || {
         let _ = there.send(());
-        let _ = wait.recv();
+        // Other tasks may be queued behind this thread's.
+        tokio::task::block_in_place(|| wait.recv()).ok();
     }));
     (reached, go)
 }
@@ -599,6 +607,7 @@ async fn a_slow_retirement_never_hits_a_restored_copy() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    c.converge().await; // node 3 knows it, too
     let v = c.node(3).vfs.clone();
     let mut back = tokio::spawn(async move { v.replicate_here(a.id).await });
     let early = tokio::time::timeout(Duration::from_secs(1), &mut back).await;
