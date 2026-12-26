@@ -148,12 +148,11 @@ async fn main() -> Result<()> {
     let node = std::sync::Arc::new(node);
     let n2 = node.clone();
     tokio::spawn(async move { n2.keep_mounting().await });
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
-    tracing::info!("shutting down");
-    sparknestd::sdnotify::notify("STOPPING=1");
-    node.shutdown().await;
-    Ok(())
+    let stop = async {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    };
+    node.run(stop).await
 }

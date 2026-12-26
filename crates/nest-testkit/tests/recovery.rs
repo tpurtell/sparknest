@@ -216,6 +216,206 @@ async fn host_absent_during_refound_joins_the_new_incarnation() {
     assert_eq!(read_all(&c, 3, f).await, b"before");
 }
 
+/// Hosts 1 and 2 re-found the cluster while host 3 is off, cleanly stopped
+/// with `owned` open for writing.
+async fn refounded_without_3() -> (TestCluster, FileId) {
+    let mut c = ready(3).await;
+    // Host 3 is further applied than the new cluster will be for a while.
+    for i in 0..20 {
+        write_file(&c, 1, &format!("before{i}")).await;
+    }
+    let v = c.node(3).vfs.clone();
+    let (a, fh, _) = v
+        .create(FileId::ROOT, b"owned", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    v.write(fh, 0, b"first".to_vec()).await.unwrap();
+    c.converge().await;
+    c.stop(3).await;
+    c.power_loss(1, None).await;
+    c.power_loss(2, None).await;
+    c.restart_many(&[1, 2]).await;
+    c.wait_leader().await;
+    c.eventually("both serve", Duration::from_secs(8), |c| {
+        (1..=2).all(|i| c.node(i).data.caught_up())
+    })
+    .await;
+    (c, a.id)
+}
+
+/// Host 3 missed a re-found, and the new cluster at its start too. What is
+/// written there meanwhile to a file it already owned, which needs no other
+/// host, is kept when it ends to join (#1406).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_left_behind_keeps_what_was_written_there() {
+    let (mut c, f) = refounded_without_3().await;
+    stop_all(&mut c, &[1, 2]).await;
+    c.restart(3).await;
+    let v = c.node(3).vfs.clone();
+    let (fh, _) = v.open(f, oflags::WRONLY).await.unwrap();
+    v.write(fh, 5, b" second".to_vec()).await.unwrap();
+    let left = c.node(3).left_behind();
+    c.restart_many(&[1, 2]).await;
+    tokio::time::timeout(Duration::from_secs(20), left)
+        .await
+        .expect("it notices the new cluster");
+    drop(v);
+    c.stop(3).await;
+    c.restart(3).await;
+    assert_eq!(c.node(3).meta.incarnation(), c.node(1).meta.incarnation());
+    c.eventually("the file is stable", Duration::from_secs(20), |c| {
+        c.attr(1, f)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    assert_eq!(read_all(&c, 1, f).await, b"first second");
+}
+
+/// Until its first election, host 3 asks the leader its saved vote names.
+/// That one leads the new cluster, and its answer makes host 3 believe it
+/// has caught up, even with a lease. It must notice all the same (#1406).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_host_that_wrongly_caught_up_notices_too() {
+    let (mut c, _) = refounded_without_3().await;
+    for i in 1..=2 {
+        c.node(i).rpc.filter().block(NodeId(3));
+    }
+    (c.tuning.election_min_ms, c.tuning.election_max_ms) = (4_000, 5_000);
+    c.restart(3).await;
+    assert_ne!(c.node(3).meta.incarnation(), c.node(1).meta.incarnation());
+    for i in 1..=2 {
+        c.node(i).rpc.filter().unblock_all();
+    }
+    c.eventually("wrongly caught up", Duration::from_secs(8), |c| {
+        c.node(3).data.caught_up()
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), c.node(3).left_behind())
+        .await
+        .expect("it notices the new cluster");
+}
+
+/// Host `cut` runs, cut off, while the others lose power and re-found the
+/// cluster. What is written there meanwhile to a file it owns is kept when it
+/// ends to join them.
+async fn cut_off_during_a_refound(leader: bool) {
+    let mut c = ready(3).await;
+    let leads = c.wait_leader().await;
+    let cut = if leader { leads } else { leads % 3 + 1 };
+    let others: Vec<u64> = (1..=3).filter(|i| *i != cut).collect();
+    let v = c.node(cut).vfs.clone();
+    let (a, fh, _) = v
+        .create(FileId::ROOT, b"open", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    v.write(fh, 0, b"first".to_vec()).await.unwrap();
+    c.converge().await;
+    let left = tokio::spawn(c.node(cut).left_behind());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for &i in &others {
+        c.node(cut).rpc.filter().block(NodeId(i));
+    }
+    for &i in &others {
+        c.power_loss(i, None).await;
+    }
+    c.restart_many(&others).await;
+    v.write(fh, 5, b" second".to_vec()).await.unwrap();
+    assert!(!left.is_finished(), "it cannot know yet");
+    let names_itself = c.node(cut).meta.leader() == Some(NodeId(cut));
+    assert_eq!(names_itself, leader);
+    c.node(cut).rpc.filter().unblock_all();
+    tokio::time::timeout(Duration::from_secs(20), left)
+        .await
+        .expect("it notices the new cluster")
+        .unwrap();
+    drop(v);
+    c.stop(cut).await;
+    c.restart(cut).await;
+    assert_eq!(
+        c.node(cut).meta.incarnation(),
+        c.node(others[0]).meta.incarnation()
+    );
+    c.eventually("the file is stable", Duration::from_secs(20), |c| {
+        c.attr(others[0], a.id)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    c.converge().await;
+    assert_eq!(read_all(&c, others[0], a.id).await, b"first second");
+}
+
+/// A host that is cut off and misses a re-found joins once it sees the others
+/// again, also as the former leader, which goes on naming itself (#1406).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cut_off_host_is_left_behind() {
+    cut_off_during_a_refound(false).await;
+    cut_off_during_a_refound(true).await;
+}
+
+/// A host in its own cluster does not take itself for left behind: alone,
+/// while the others start one by one, while it cannot catch up, and through
+/// changes of the leader and slow answers (#1406).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_healthy_host_is_not_left_behind() {
+    use nest_rpc::service;
+    // A re-founded cluster, and one that never was.
+    for refounded in [true, false] {
+        let mut c = ready(3).await;
+        if refounded {
+            for i in 1..=3 {
+                c.power_loss(i, None).await;
+            }
+            c.restart_many(&[1, 2, 3]).await;
+            c.wait_leader().await;
+        }
+        assert_eq!(c.node(3).meta.incarnation().is_some(), refounded);
+        stop_all(&mut c, &[1, 2, 3]).await;
+        c.restart(3).await;
+        // As if its lease were never confirmed: it looks all the time.
+        let watch = tokio::spawn(nest_testkit::sparknestd::recovery::left_behind(
+            c.node_config(3),
+            c.node(3).meta.clone(),
+            || false,
+        ));
+        // Alone, then in a majority without host 2.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        c.restart(1).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        c.restart(2).await;
+        // The leader changes; greetings come at once, late, or too late.
+        for ms in [0, 800, 1500] {
+            for i in [1, 2] {
+                c.stop(i).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                c.restart(i).await;
+                for id in [1, 2] {
+                    let by = Duration::from_millis(ms);
+                    let filter = c.node(id).rpc.filter();
+                    filter.slow(NodeId(3), service::HELLO, by);
+                    filter.slow(NodeId(3), service::META, by);
+                }
+                c.wait_leader().await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+        assert!(!watch.is_finished(), "refounded {refounded}: it left");
+        watch.abort();
+        // One that has caught up stays as well.
+        c.heal();
+        c.stop(3).await;
+        c.restart(3).await;
+        let watch = tokio::spawn(c.node(3).left_behind());
+        c.eventually("host 3 caught up", Duration::from_secs(20), |c| {
+            c.node(3).data.caught_up()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!watch.is_finished(), "refounded {refounded}: it left");
+        watch.abort();
+    }
+}
+
 /// Host 3 stays off after a power cut on every host while the others re-found
 /// the cluster. After a second power cut it takes part, with an applied
 /// position from the first cluster that is higher than any in the new one.

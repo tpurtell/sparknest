@@ -168,8 +168,8 @@ impl Node {
             .unwrap_or_else(crate::runstate::boot_id);
         let (mut runstate, prior) = crate::runstate::RunState::begin(&cfg.node.state_dir, &boot)
             .context("recording the run state")?;
-        if prior == crate::runstate::Prior::Unchecked {
-            tracing::warn!("the recovery of this host was interrupted: carrying on with it");
+        if prior == crate::runstate::Prior::Unchecked || runstate.was_set_aside() {
+            tracing::warn!("this host has yet to finish recovering or joining: carrying on");
         } else if prior.dirty() {
             tracing::warn!(
                 "this host went down while sparknestd was running: unsynced writes may be lost; \
@@ -807,6 +807,38 @@ impl Node {
         );
         data.admit();
         Ok(report)
+    }
+
+    /// See [`crate::recovery::left_behind`].
+    pub fn left_behind(&self) -> impl Future<Output = ()> + use<> {
+        let data = self.data.clone();
+        crate::recovery::left_behind(self.cfg.clone(), self.meta.clone(), move || {
+            data.lease_valid()
+        })
+    }
+
+    /// Serve until `stop`, then shut down. An error if the cluster turns out
+    /// to have been re-founded without this host: started again, it joins.
+    pub async fn run(&self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let left_behind = tokio::select! {
+            () = stop => false,
+            () = self.left_behind() => true,
+        };
+        if left_behind {
+            // The next start then waits for that cluster. A quick look could
+            // miss it each time, as over a slow link, and end here again.
+            if let Err(e) = self.runstate.lock().set_aside(None) {
+                tracing::warn!(error = %e, "could not record that this host is to join");
+            }
+        }
+        tracing::info!("shutting down");
+        crate::sdnotify::notify("STOPPING=1");
+        self.shutdown().await;
+        anyhow::ensure!(
+            !left_behind,
+            "the cluster was re-founded without this host: start again to join it"
+        );
+        Ok(())
     }
 
     pub async fn shutdown(&self) {

@@ -512,17 +512,41 @@ fn under_way<'a>(infos: &'a BTreeMap<u64, Info>, me: u64, local: &Local) -> Opti
         })
 }
 
+fn others(cfg: &Config) -> Vec<u64> {
+    let ids = cfg.cluster.members.iter().map(|m| m.id);
+    ids.filter(|id| *id != cfg.node.id).map(|id| id.0).collect()
+}
+
 /// Returns once the others have gone on without this host: a running cluster
 /// is of another incarnation than `ours`, or `plan` is outdated.
 async fn superseded(cfg: &Config, rpc: &Rpc, ours: Option<&str>, plan: Option<&Plan>) {
-    let me = cfg.node.id;
-    let members = cfg.cluster.members.iter().map(|m| m.id);
-    let peers: Vec<u64> = members.filter(|id| *id != me).map(|id| id.0).collect();
+    let peers = others(cfg);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let infos = infos(rpc, &peers).await;
         let other = |i: &Info| i.incarnation.as_deref() != ours;
         if live(rpc, &infos).await.is_some_and(other) || plan.is_some_and(|p| p.outdated(&infos)) {
+            return;
+        }
+    }
+}
+
+/// Returns once a cluster runs that was re-founded without this host. It
+/// looks only while a majority of its own cluster has not `confirmed` it
+/// lately. A leader it knows of is not enough: one that is cut off goes on
+/// naming itself.
+pub async fn left_behind(cfg: Config, meta: Arc<MetaNode>, confirmed: impl Fn() -> bool) {
+    let (rpc, ours, peers) = (meta.rpc(), meta.incarnation(), others(&cfg));
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if confirmed() {
+            continue;
+        }
+        let infos = infos(rpc, &peers).await;
+        if let Some(i) = live(rpc, &infos).await
+            && i.incarnation != ours
+        {
+            tracing::warn!(?ours, theirs = ?i.incarnation, "another re-found's cluster runs");
             return;
         }
     }

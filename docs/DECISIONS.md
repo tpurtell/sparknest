@@ -4275,6 +4275,48 @@ when the end of the metadata is lost.
 on the way, have the same count: the applied position decides, with the
 warning.
 
+## ADR-114 — A host left behind by a re-found ends to join (2026-12-26, amends ADR-027 and ADR-111)
+
+**Context.** A cleanly stopped host looks once, at its start, whether a
+cluster runs that was re-founded without it. If none ran at that moment, it
+started in the old cluster and stayed outside until it was restarted by hand.
+A wiped host did the same in a cluster that had been re-founded (#1406).
+
+**Decision.**
+1. **It looks whenever its own cluster does not confirm it**: every 2 s while
+   it holds no valid read lease. When the cluster that runs is of another
+   re-found, the daemon ends with an error, and systemd starts it again. That
+   covers a host that was cut off while the others re-founded, too. A healthy
+   host has a lease and asks nobody.
+2. **Only a leader that a majority of its voters confirms counts**, as in
+   ADR-111. No answer, a missing leader, or a long catch-up is no reason.
+3. **It writes down first that it is to join**, as a join does. The next start
+   then waits for that cluster (or a majority to recover with). The look at
+   the start waits 1 s per host, less than dialling a dead fabric link takes
+   before the LAN is tried: it could miss the cluster every time, and the
+   daemon would end again and again.
+4. **The lease, not the leader or having caught up.** A leader that is cut off
+   goes on naming itself. And until its first election a returning host asks
+   the leader its saved vote names; if that one leads the new cluster, its
+   read index does not say so, and the host takes itself for caught up.
+
+**Open files.** Outside, a host can commit nothing. It can write to files it
+already owns: the bytes are in its store, and the join keeps them, or saves
+them in `/.lost+found` where the new cluster does not list them. Names only
+its old metadata knew are left in `pre-join-*`. Programs with files open get
+errors, as at any restart, but at a time nobody chose.
+
+**Alternatives.** Waiting at the start until a cluster runs: a cluster that was
+stopped cleanly would never start. Changing the incarnation in place: metadata,
+Raft state and every service on top would have to be replaced while in use.
+
+**Not covered.** Requests to a leader do not name an incarnation. After the
+wrong catch-up of point 4 a host serves from its old metadata for a few
+seconds, and its requests can reach the new cluster. An off-grid host holds no
+elections, so its saved vote goes on naming that leader: cut off during a
+re-found, it can get a lease from the new cluster and stay outside until it is
+restarted.
+
 ## ADR-115 — Recovery checks each local disk (2026-12-27, amends ADR-111)
 
 A trusted start reconciles the primary and every extra disk, so recovery
