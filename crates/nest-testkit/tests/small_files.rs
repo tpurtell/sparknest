@@ -460,6 +460,49 @@ async fn files_nobody_can_serve_do_not_hold_up_the_others() {
     }
 }
 
+/// A host that cannot catch up fails its whole part. That says nothing about
+/// the files: the leader's next pass brings them (#1356).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn trouble_at_the_target_puts_no_file_on_hold() {
+    let mut tuning = nest_testkit::fast_tuning();
+    // It goes on serving meanwhile, so the pass does not leave it out.
+    tuning.lease = Duration::from_secs(60);
+    let c = TestCluster::start_with(3, tuning).await;
+    settled(&c, 3).await;
+    let dir = hub(&c).await;
+    c.small_files(None).await;
+    let leader = c.wait_leader().await;
+    let (target, other) = if leader == 3 { (2, 3) } else { (3, 2) };
+    let filter = c.node(leader).rpc.filter().clone();
+    let meta = nest_rpc::service::META;
+    let has = |c: &TestCluster, n: u64| c.node(n).data.store().scan().unwrap().len();
+    filter.slow(NodeId(target), meta, Duration::from_secs(60));
+    import_many(&c, 50).await;
+    // Two passes: the first gives the other host its copies, so in the
+    // second the files fail with the holders they still have in the third.
+    for n in [50, 51] {
+        if n > 50 {
+            file(&c, 1, dir, "one more", 100).await;
+        }
+        c.eventually("the other host has them", Duration::from_secs(30), |c| {
+            has(c, other) == n
+        })
+        .await;
+        // Its part fails once it gives up on the leader's answer.
+        tokio::time::sleep(c.tuning.propose_deadline + Duration::from_secs(2)).await;
+        assert_eq!(has(&c, target), 0);
+    }
+    filter.slow(NodeId(target), meta, Duration::ZERO);
+    // The next change starts the next pass.
+    file(&c, 1, dir, "and another", 100).await;
+    c.eventually(
+        "the next pass brings them all",
+        Duration::from_secs(30),
+        |c| has(c, target) == 52,
+    )
+    .await;
+}
+
 /// A small file replaced by a large one between the plan and the copy is
 /// not copied: the plan's room and the group's size did not count it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -3870,8 +3870,8 @@ model by size leaves each small file on one host like any other.
    slot for two minutes each, in every pass). A replicate job tries each
    small file once, then those that failed again after all the others, for
    two minutes together and with no slot or commit held meanwhile. The
-   leader leaves a file that still failed out of its own passes for 10
-   minutes, then twice as long each time up to 6 hours, unless its content
+   leader leaves a file that no source could serve even then out of its own
+   passes for 10 minutes, then twice as long each time up to 6 hours, unless its content
    or its holders change. A repair somebody asks for tries them all.
 3. **Room first.** A host that would be left with less than 64 GiB or 5%
    free gets none. The rule only adds copies; it never makes room.

@@ -814,14 +814,13 @@ impl Admin {
                 .partition(|(_, size)| *size <= TOGETHER_MAX);
             // Small files share their metadata commits: one each would be
             // tens of thousands of log entries for a hub's worth of them.
-            // One that no source can serve now is tried again after all the
-            // others, so it holds none of them up.
-            let mut todo = small;
-            let mut until = None;
-            let mut pause = Duration::from_secs(1);
-            loop {
+            // Each is tried once; those no source could serve are returned.
+            // Not one whose commit's outcome is unknown: a shared store keeps
+            // its claim then (ADR-104), and a second try would only turn
+            // "unknown" into "refused".
+            let once = async |files: Vec<(FileId, u64)>| {
                 let mut again = Vec::new();
-                for group in together(&todo) {
+                for group in together(&files) {
                     if progress.lock().cancelled {
                         break;
                     }
@@ -834,34 +833,17 @@ impl Admin {
                         .await;
                     for ((f, size), r) in group.iter().zip(r) {
                         match r {
-                            Some(Err(e @ NestError::Unavailable(_))) => again.push((*f, *size, e)),
+                            Some(Err(e)) if nest_data::vfs::no_source(&e) => {
+                                again.push((*f, *size, e))
+                            }
                             Some(r) => done(*f, *size, r),
                             None => {}
                         }
                     }
                 }
-                let now = tokio::time::Instant::now();
-                let until = *until.get_or_insert_with(|| now + vfs.copy_wait());
-                // Nor does waiting help while the target itself is away.
-                if again.is_empty() || now >= until || vfs.data().store_for(target).is_none() {
-                    for (f, size, e) in again {
-                        done(f, size, Err(e));
-                    }
-                    break;
-                }
-                let next = (now + pause).min(until);
-                pause = (pause * 2).min(Duration::from_secs(15));
-                while tokio::time::Instant::now() < next && !progress.lock().cancelled {
-                    tokio::time::sleep_until(
-                        next.min(tokio::time::Instant::now() + Duration::from_millis(200)),
-                    )
-                    .await;
-                }
-                if progress.lock().cancelled {
-                    break;
-                }
-                todo = again.into_iter().map(|(f, size, _)| (f, size)).collect();
-            }
+                again
+            };
+            let mut again = once(small).await;
             futures::stream::iter(large)
                 .map(|(f, size)| {
                     let (vfs, progress, copied) = (&vfs, &progress, counter());
@@ -892,6 +874,27 @@ impl Admin {
                     futures::future::ready(())
                 })
                 .await;
+            // Again only after all the others, so they hold none of them up.
+            let until = tokio::time::Instant::now() + vfs.copy_wait();
+            let mut pause = Duration::from_secs(1);
+            while !again.is_empty() && !progress.lock().cancelled {
+                let now = tokio::time::Instant::now();
+                if now >= until {
+                    for (f, size, e) in again {
+                        done(f, size, Err(e));
+                    }
+                    break;
+                }
+                let next = (now + pause).min(until);
+                pause = (pause * 2).min(Duration::from_secs(15));
+                while tokio::time::Instant::now() < next && !progress.lock().cancelled {
+                    tokio::time::sleep_until(
+                        next.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+                    )
+                    .await;
+                }
+                again = once(again.into_iter().map(|(f, size, _)| (f, size)).collect()).await;
+            }
             progress.lock().finished = true;
             me.copying.lock().remove(&job);
         });

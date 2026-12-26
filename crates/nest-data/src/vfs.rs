@@ -472,6 +472,18 @@ pub struct Vfs {
 
 /// How long a copy keeps trying when no source can serve it right now.
 pub const COPY_RECOVERY_WAIT: Duration = Duration::from_secs(120);
+
+/// How the reason starts when no source could serve a copy: trouble with
+/// the file, not with the host it was for. Hosts read it in each other's job
+/// failures, too.
+pub const NO_SOURCE: &str = "no source could serve it";
+
+/// Whether a copy failed for want of a source: only then does trying again
+/// make sense, as nothing was committed.
+pub fn no_source(e: &NestError) -> bool {
+    matches!(e, NestError::Unavailable(why) if why.starts_with(NO_SOURCE))
+}
+
 /// How long a read of the settings stays fresh: a change applies on every
 /// host within this.
 const SETTINGS_TTL: Duration = Duration::from_secs(1);
@@ -4017,8 +4029,6 @@ impl Vfs {
                         .get_or_insert_with(|| tokio::time::Instant::now() + self.copy_wait());
                     let now = tokio::time::Instant::now();
                     if now >= d {
-                        tracing::warn!(file = a.id.0, generation = a.generation.0, error = %e,
-                            "copy failed from every source");
                         return Err(e);
                     }
                     tracing::debug!(file = a.id.0, error = %e, "no source could serve a copy; retrying");
@@ -4064,7 +4074,9 @@ impl Vfs {
             sources.push(None);
         }
         if sources.is_empty() {
-            return Err(NestError::Unavailable("no live copy to copy from".into()));
+            return Err(NestError::Unavailable(format!(
+                "{NO_SOURCE} (no live copy to copy from)"
+            )));
         }
         let mut tried = Vec::new();
         let mut last = NestError::Unavailable("no holder reachable".into());
@@ -4085,13 +4097,10 @@ impl Vfs {
                     if now.generation != a.generation || now.gen_state != GenState::Stable {
                         return Err(NestError::Stale);
                     }
-                    tracing::warn!(file = a.id.0, generation = a.generation.0, %from,
+                    tracing::debug!(file = a.id.0, generation = a.generation.0, %from,
                         "source no longer has this generation; trying the next");
                     tried.push(format!("{from}: stale"));
-                    last = NestError::Unavailable(format!(
-                        "no source could serve it ({})",
-                        tried.join(", ")
-                    ));
+                    last = NestError::Unavailable("stale".into());
                 }
                 Err(e) => {
                     tried.push(format!("{from}: {e}"));
@@ -4099,10 +4108,14 @@ impl Vfs {
                 }
             }
         }
-        // Whoever gives the file up says so once: this may be tried again.
-        tracing::debug!(file = a.id.0, generation = a.generation.0, tried = %tried.join("; "),
+        // Whoever gives the file up says so once, with the sources tried.
+        let tried = tried.join("; ");
+        tracing::debug!(file = a.id.0, generation = a.generation.0, %tried,
             "copy failed from every source");
-        Err(last)
+        Err(match last {
+            NestError::Unavailable(_) => NestError::Unavailable(format!("{NO_SOURCE} ({tried})")),
+            e => e,
+        })
     }
 
     async fn copy_from(

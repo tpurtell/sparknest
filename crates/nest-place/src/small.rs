@@ -12,6 +12,7 @@
 use crate::admin::{self, AdminReq, AdminResp};
 use crate::placer::{ClusterJob, NodeStatus, Placer, Target, now_ms, room_kept, semver};
 use crate::selector::{Entry, Manifest};
+use nest_data::vfs::NO_SOURCE;
 use nest_meta::query::{self, HeldFile};
 use nest_types::{FileId, Generation, NestError, NestResult, NodeId, Setting, StoreId};
 use parking_lot::Mutex;
@@ -34,7 +35,7 @@ const GATHER: Duration = Duration::from_secs(10);
 const SWEEP: Duration = Duration::from_secs(600);
 /// Copies per host at once.
 const PARALLEL: usize = 8;
-/// A file that could not be copied is left out of the leader's own passes
+/// A file no source could serve is left out of the leader's own passes
 /// this long, then twice as long each time, up to `LONGEST_PAUSE`.
 const FIRST_PAUSE: Duration = SWEEP;
 const LONGEST_PAUSE: Duration = Duration::from_secs(6 * 3600);
@@ -320,11 +321,14 @@ impl Placer {
         }));
         tokio::select! {
             r = copies => {
+                // Not those that failed for trouble at the host they were for.
                 let failed: HashSet<FileId> = job
                     .lock()
                     .copy_parts
                     .iter()
-                    .flat_map(|(_, p)| p.failed.iter().map(|(f, _)| *f))
+                    .flat_map(|(_, p)| &p.failed)
+                    .filter(|(_, why)| why.contains(NO_SOURCE))
+                    .map(|(f, _)| *f)
                     .collect();
                 let mut failures = self.small_failed.lock();
                 for f in held.iter().filter(|f| failed.contains(&f.file)) {
@@ -424,7 +428,7 @@ impl Placer {
     }
 }
 
-/// Files that could not be copied, such as those whose only listed copy is
+/// Files no source could serve, such as those whose only listed copy is
 /// not there: when the leader tries each again. A file that is rewritten
 /// or gets another holder starts afresh.
 #[derive(Default)]
