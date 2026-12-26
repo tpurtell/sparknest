@@ -807,7 +807,7 @@ impl Admin {
                     Err(e) => {
                         let path = vfs.path_string(f).unwrap_or_default();
                         tracing::warn!(job, file = f.0, %path, error = %e, "replicate: file not copied");
-                        p.failed.push((f, format!("{path}: {e}")));
+                        p.failed.push((f, crate::small::why_failed(&path, &e)));
                     }
                 }
             };

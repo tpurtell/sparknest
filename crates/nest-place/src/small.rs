@@ -327,7 +327,7 @@ impl Placer {
                     .copy_parts
                     .iter()
                     .flat_map(|(_, p)| &p.failed)
-                    .filter(|(_, why)| why.contains(NO_SOURCE))
+                    .filter(|(_, why)| why.starts_with(NO_SOURCE))
                     .map(|(f, _)| *f)
                     .collect();
                 let mut failures = self.small_failed.lock();
@@ -481,6 +481,15 @@ impl Failures {
     }
 }
 
+/// Why a file was not copied, as its job reports it. A path can be any
+/// text, so it starts with `NO_SOURCE` only if that is the reason.
+pub(crate) fn why_failed(path: &str, e: &NestError) -> String {
+    match e {
+        NestError::Unavailable(why) if nest_data::vfs::no_source(e) => format!("{why}: {path}"),
+        _ => format!("{path}: {e}"),
+    }
+}
+
 #[derive(Default)]
 struct Work {
     copies: Vec<(Target, Manifest)>,
@@ -586,6 +595,17 @@ mod tests {
         assert!(x.due(&f, t));
         x.keep(&[f]);
         assert!(x.0.is_empty());
+    }
+
+    #[test]
+    fn only_the_reason_puts_a_file_on_hold_never_its_name() {
+        let named = format!("/hub/{NO_SOURCE} (x)");
+        let lost = NestError::Unavailable(format!("{NO_SOURCE} (n2: gone)"));
+        assert!(why_failed("/hub/a", &lost).starts_with(NO_SOURCE));
+        assert!(why_failed(&named, &lost).ends_with(&named));
+        assert!(!why_failed(&named, &NestError::NoSpace).starts_with(NO_SOURCE));
+        let down = NestError::Unavailable("n3 is off".into());
+        assert!(!why_failed(&named, &down).starts_with(NO_SOURCE));
     }
 
     #[test]
