@@ -4131,25 +4131,54 @@ objects nobody had checked, or was held as a new host (ADR-090).
 2. **`set_aside`**: the Raft state may have been moved away. Having no
    metadata then does not make this a first start, and objects the metadata
    does not know are kept in `/.lost+found`, also after a restart.
-3. **`founding`**: the plan whose seed this host is. It carries on with that
-   plan at its next start, unless a cluster runs. The others need not write
-   it down: a restarted host takes part again in a plan its peers have
-   committed, if the seed host is at it, or is the restarted host itself.
-   A host that is committed to a plan does not count towards another one.
-4. **`raft_sound`**: the boot in which the Raft state was renewed, or had
+3. **`plan`**: every host writes the plan down before it changes anything.
+   A host that ended with the seed copied but not installed finishes that
+   first, before the others hear of it: no other host is needed, and its
+   metadata is never half gone when it counts for a plan. The seed host then
+   carries on with its plan and says so from its first answer. The others
+   take part again in a plan their peers have committed, if the seed host is
+   at it, or is the restarted host itself. A host that is committed to a
+   plan does not count towards another one.
+4. **A plan names the incarnation its seed descends from**, in its id
+   (`<own>-<parent>`), as 0.10.3 fixes the fields of the message. A host
+   takes part again only with metadata of that incarnation or of the plan
+   itself. On any other the cluster has gone on since, and the plan would
+   undo that. The seed host gives its plan up when a host of another
+   incarnation is there and none at the plan. A plan made by 0.10.3 names no
+   parent: only hosts that have installed it take part again. The copies of
+   seeds are deleted when the recovery is done.
+5. **`raft_sound`**: the boot in which the Raft state was renewed, or had
    caught up. If only the daemon ends after that, the host goes on with its
    Raft state and is there for a majority; the fsck is still to come.
-5. **Every step can be run again.** Seed and metadata appear by rename,
+6. **Every step can be run again.** Seed and metadata appear by rename,
    whole or not at all. A leader ends a change of voters that was left
    between its two steps. Until then the old voters are needed as well, and
-   in a group being founded that is one host.
-6. **A host that waits for a plan the others have given up** (its seed host
-   is gone, a majority was restarted and re-founded) looks every 2 s for a
-   running cluster of another incarnation, ends with an error and joins when
-   systemd starts it again.
-7. **The schema is checked first**: metadata of a newer release is refused
-   before the marker, the port or any file is touched, and a seed of a newer
-   release before it is installed.
+   in a group being founded that is one host. While it is alone, that host
+   answers no client: it would be a majority by itself.
+7. **Only a cluster that runs is reason to give anything up.** A leader cut
+   off from the others goes on naming itself. Before a host sets its state
+   aside to join, or leaves the plan it waits for, the leader must confirm
+   itself with a majority of its voters (a read index, which 0.10.3 answers
+   too). Members without a vote do not count, and neither does the asking
+   host. A host that goes on with its own Raft state gives nothing up and
+   takes the leader's word: it may be the one missing for the majority.
+8. **A host that waits for a plan the others have given up** looks every 2 s
+   for such a cluster, or for the signs of point 4, ends with an error and
+   joins, or agrees anew, when systemd starts it again.
+9. **What cannot be read is not absent.** Metadata of a newer release, and
+   metadata or a marker that is there and cannot be read, is refused before
+   the marker, the port or any file is touched. A seed of a newer release is
+   refused before it is installed.
+10. **The fsck counts as done only if it saved every object the metadata
+   does not know.** Without a majority it cannot record them in
+   `/.lost+found`. The daemon then ends with an error and the recovery stays
+   pending. Taken for done, the start after it deleted them. An object
+   already moved to its new id is found there again.
+11. **A restarted leader is elected anew**, also after a plain daemon crash.
+   openraft by default lets it go on in its term. It then writes no entry of
+   its own, and its read index leaves out what its log had not committed. A
+   host that "caught up" there could move an object a second time, and leave
+   a file without a copy in `/.lost+found`. The cost is one election.
 
 **Consequence.** Before it has caught up once, a crashed host waits for a
 running cluster or a majority of recovering hosts, however often its daemon
@@ -4157,13 +4186,15 @@ is restarted. Restarting it twice used to skip that, at the risk of losing
 committed entries.
 
 **Going back to 0.10.3 while a recovery is pending** works before the state
-is set aside and once the group is founded. In between, 0.10.3 knows no way
+is set aside and once the host has caught up. In between, 0.10.3 knows no way
 on, as before: let the recovery finish first.
 
 **Not covered.** A seed host that is gone for good still leaves the others
-waiting until their daemons are restarted. Which metadata seeds a plan is
-still decided by the applied position alone.
+waiting until their daemons are restarted. A host stopped between setting
+its state aside and joining needs a majority without it. Which metadata
+seeds a plan is still decided by the applied position alone.
 
 `tests/recovery_killed.rs` kills real processes at every step: the seed
 host, another one, or all of them; with three hosts and with a bare
-majority; with a second power cut; and while joining a running cluster.
+majority; with a second power cut; and while joining a running cluster. It
+also brings back hosts at an outdated plan, and a leader that was cut off.

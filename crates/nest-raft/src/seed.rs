@@ -12,28 +12,32 @@ use std::path::{Path, PathBuf};
 
 /// The applied position recorded in a `meta.sqlite` of any Raft format:
 /// `(term, index)`. Formats 1 and 2 encode the log id identically
-/// (leader term, leader node, index).
-pub fn applied_of(meta: &Path) -> Option<(u64, u64)> {
-    let c = Connection::open_with_flags(meta, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let b: Vec<u8> = c
-        .query_row("SELECT v FROM sm_state WHERE k = 'last_applied'", [], |r| {
-            r.get(0)
-        })
-        .optional()
-        .ok()??;
-    let v: Option<(u64, u64, u64)> = postcard::from_bytes(&b).ok()?;
-    v.map(|(term, _node, index)| (term, index))
+/// (leader term, leader node, index). None if there is no metadata; metadata
+/// that cannot be read is an error, never taken for none.
+pub fn applied_of(meta: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+    let Some(c) = nest_meta::schema::open_existing(meta)? else {
+        return Ok(None);
+    };
+    let Some(b) = state(&c, "last_applied")? else {
+        return Ok(None);
+    };
+    let v: Option<(u64, u64, u64)> = postcard::from_bytes(&b)?;
+    Ok(v.map(|(term, _node, index)| (term, index)))
 }
 
 /// The re-found this metadata descends from, if any.
-pub fn refound_of(c: &Connection) -> Option<String> {
-    c.query_row("SELECT v FROM sm_state WHERE k = 'refound_id'", [], |r| {
-        r.get::<_, Vec<u8>>(0)
-    })
-    .optional()
-    .ok()
-    .flatten()
-    .map(|b| String::from_utf8_lossy(&b).into_owned())
+pub fn refound_of(c: &Connection) -> rusqlite::Result<Option<String>> {
+    Ok(state(c, "refound_id")?.map(|b| String::from_utf8_lossy(&b).into_owned()))
+}
+
+fn state(c: &Connection, k: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    // Not there yet: Raft has never started on it.
+    let there = "SELECT count(*) FROM sqlite_master WHERE name = 'sm_state'";
+    if c.query_row(there, [], |r| r.get::<_, i64>(0))? == 0 {
+        return Ok(None);
+    }
+    c.query_row("SELECT v FROM sm_state WHERE k = ?1", [k], |r| r.get(0))
+        .optional()
 }
 
 /// Build a seed from `meta` into `out`: a consistent copy with the Raft
@@ -95,27 +99,39 @@ pub fn sha256_file(p: &Path) -> anyhow::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A host's Raft and metadata state. The files beside a database go with it:
+/// SQLite would apply them to the next one of that name.
+const STATE: [&str; 9] = [
+    "raft.sqlite",
+    "raft.sqlite-journal",
+    "raft.sqlite-wal",
+    "raft.sqlite-shm",
+    "meta.sqlite",
+    "meta.sqlite-journal",
+    "meta.sqlite-wal",
+    "meta.sqlite-shm",
+    "snapshots",
+];
+
+fn move_state(dir: &Path, aside: &Path) -> std::io::Result<()> {
+    for name in STATE {
+        match std::fs::rename(dir.join(name), aside.join(name)) {
+            Ok(()) => crate::step::at(name),
+            // Never there, or SQLite just removed it with its last reader.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Move this host's Raft and metadata state aside (kept for inspection) and
 /// install `seed` as its metadata. Objects are untouched. Run again after
 /// it was interrupted, it does the rest.
 pub fn install(dir: &Path, seed: &Path, refound: &str) -> anyhow::Result<PathBuf> {
     let aside = dir.join(format!("pre-refound-{refound}"));
     std::fs::create_dir_all(&aside)?;
-    for name in [
-        "raft.sqlite",
-        "raft.sqlite-wal",
-        "raft.sqlite-shm",
-        "meta.sqlite",
-        "meta.sqlite-wal",
-        "meta.sqlite-shm",
-        "snapshots",
-    ] {
-        let p = dir.join(name);
-        if p.exists() {
-            std::fs::rename(&p, aside.join(name))?;
-            crate::step::at(name);
-        }
-    }
+    move_state(dir, &aside)?;
     crate::step::at("moved aside");
     let tmp = dir.join("meta.sqlite.tmp");
     std::fs::copy(seed, &tmp)?;
@@ -137,20 +153,6 @@ pub fn discard(dir: &Path, why: &str) -> anyhow::Result<PathBuf> {
             Err(e) => return Err(e.into()),
         }
     };
-    for name in [
-        "raft.sqlite",
-        "raft.sqlite-wal",
-        "raft.sqlite-shm",
-        "meta.sqlite",
-        "meta.sqlite-wal",
-        "meta.sqlite-shm",
-        "snapshots",
-    ] {
-        let p = dir.join(name);
-        if p.exists() {
-            std::fs::rename(&p, aside.join(name))?;
-            crate::step::at(name);
-        }
-    }
+    move_state(dir, &aside)?;
     Ok(aside)
 }

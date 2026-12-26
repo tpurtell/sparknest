@@ -54,8 +54,9 @@ struct Recovery {
     /// Raft and metadata state may have been set aside: objects the
     /// metadata does not know are kept.
     set_aside: bool,
-    /// The plan whose seed this host is, until the group is founded.
-    founding: Option<Plan>,
+    /// The plan this host carries out: until its seed is installed here,
+    /// and on the seed host until the group is founded.
+    plan: Option<Plan>,
     /// The boot in which the Raft state was last known to be sound.
     raft_sound: Option<String>,
 }
@@ -78,17 +79,19 @@ pub struct RunState {
     recovery: Option<Recovery>,
 }
 
-fn read(state_dir: &Path) -> Option<Marker> {
-    let b = std::fs::read(state_dir.join("run.json")).ok()?;
-    serde_json::from_slice(&b).ok()
+fn read(state_dir: &Path) -> std::io::Result<Option<Marker>> {
+    match std::fs::read(state_dir.join("run.json")) {
+        Ok(b) => Ok(serde_json::from_slice(&b).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether a pending recovery has set this host's metadata aside: having
 /// none does not make this its first start.
-pub fn metadata_set_aside(state_dir: &Path) -> bool {
-    read(state_dir)
-        .and_then(|m| m.recovery)
-        .is_some_and(|r| r.set_aside)
+pub fn metadata_set_aside(state_dir: &Path) -> std::io::Result<bool> {
+    let pending = read(state_dir)?.and_then(|m| m.recovery);
+    Ok(pending.is_some_and(|r| r.set_aside))
 }
 
 /// The kernel's id for this boot.
@@ -114,7 +117,7 @@ impl RunState {
     /// Read how the previous run ended and mark this one as running.
     pub fn begin(state_dir: &Path, boot_id: &str) -> std::io::Result<(RunState, Prior)> {
         let path = state_dir.join("run.json");
-        let old = read(state_dir);
+        let old = read(state_dir)?;
         let pending = old.as_ref().and_then(|m| m.recovery.as_ref());
         let prior = match &old {
             _ if pending.is_some_and(|r| r.raft_sound.as_deref() == Some(boot_id)) => {
@@ -165,11 +168,11 @@ impl RunState {
     }
 
     /// This host is about to set its Raft state aside, to join a running
-    /// cluster or to re-found one; with `founding` it founds the new group.
-    pub fn set_aside(&mut self, founding: Option<Plan>) -> std::io::Result<()> {
+    /// cluster or to carry out `plan`.
+    pub fn set_aside(&mut self, plan: Option<Plan>) -> std::io::Result<()> {
         let r = self.recovery();
         r.set_aside = true;
-        r.founding = founding;
+        r.plan = plan;
         r.raft_sound = None;
         self.write(false)
     }
@@ -178,13 +181,25 @@ impl RunState {
         self.recovery.as_ref().is_some_and(|r| r.set_aside)
     }
 
-    /// The plan this host still has to found the group of.
-    pub fn founding(&self) -> Option<&Plan> {
-        self.recovery.as_ref()?.founding.as_ref()
+    /// The plan this host still has something to do for.
+    pub fn plan(&self) -> Option<&Plan> {
+        self.recovery.as_ref()?.plan.as_ref()
     }
 
-    pub fn founded(&mut self) -> std::io::Result<()> {
-        self.recovery().founding = None;
+    /// This host's part of the plan is done.
+    pub fn plan_done(&mut self) -> std::io::Result<()> {
+        self.recovery().plan = None;
+        self.write(false)
+    }
+
+    /// The seed of the plan is installed; its host has yet to found the
+    /// group (`founds`). There is no Raft state an earlier boot could have
+    /// lost anything of.
+    pub fn installed(&mut self, founds: bool) -> std::io::Result<()> {
+        let sound = Some(self.boot_id.clone());
+        let r = self.recovery();
+        r.raft_sound = sound;
+        r.plan.take_if(|_| !founds);
         self.write(false)
     }
 
@@ -257,7 +272,7 @@ mod tests {
         assert_eq!(as_0_10_3(d.path(), "boot-b"), Prior::HostCrashed);
         let (mut rs, p) = begin("boot-b");
         assert_eq!(p, Prior::HostCrashed);
-        assert!(!metadata_set_aside(d.path()));
+        assert!(!metadata_set_aside(d.path()).unwrap());
         let plan = Plan {
             id: "p".into(),
             coordinator: 1,
@@ -265,18 +280,18 @@ mod tests {
             participants: vec![1, 2],
         };
         rs.set_aside(Some(plan.clone())).unwrap();
-        assert!(metadata_set_aside(d.path()));
-        rs.raft_sound().unwrap();
+        assert!(metadata_set_aside(d.path()).unwrap());
+        rs.installed(true).unwrap();
         let (mut rs, p) = begin("boot-b");
         assert_eq!(p, Prior::Unchecked);
         assert!(!p.checked() && rs.was_set_aside());
-        assert_eq!(rs.founding(), Some(&plan));
+        assert_eq!(rs.plan(), Some(&plan));
         assert_eq!(as_0_10_3(d.path(), "boot-b"), Prior::HostCrashed);
-        rs.founded().unwrap();
+        rs.plan_done().unwrap();
         // The power fails again: the Raft state may have lost its end.
         let (mut rs, p) = begin("boot-c");
         assert_eq!(p, Prior::HostCrashed);
-        assert!(rs.was_set_aside() && rs.founding().is_none());
+        assert!(rs.was_set_aside() && rs.plan().is_none());
         rs.recovered(Some("p".into())).unwrap();
         assert_eq!(rs.refound(), Some("p"));
         assert_eq!(as_0_10_3(d.path(), "boot-c"), Prior::DaemonCrashed);

@@ -30,6 +30,7 @@ const SEED: &[&str] = &[
     "learners added",
     "expanded",
     "caught up",
+    "object moved",
     "checked",
 ];
 
@@ -49,7 +50,8 @@ const OTHER: &[&str] = &[
 ];
 
 /// Not a test: one host's daemon, started by [`Host::start`]. Ends itself
-/// with SIGKILL at the step `NEST_KILL_AT`.
+/// with SIGKILL at the step `NEST_KILL_AT`, and waits at the step the file
+/// beside its config names ([`hold`]).
 #[test]
 #[ignore = "a host of the other tests here"]
 fn host() {
@@ -68,6 +70,10 @@ fn host() {
         println!("step: {step}");
         if std::env::var("NEST_KILL_AT").is_ok_and(|s| s == step) {
             nix::sys::signal::raise(nix::sys::signal::SIGKILL).unwrap();
+        }
+        let hold = PathBuf::from(std::env::var("NEST_HOST_CONFIG").unwrap()).with_extension("hold");
+        while std::fs::read_to_string(&hold).is_ok_and(|s| s == step) {
+            std::thread::sleep(Duration::from_millis(50));
         }
     });
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -101,8 +107,17 @@ fn host() {
     std::process::exit(0);
 }
 
+/// Host `id` waits at `step`, until the file returned is removed.
+fn hold(c: &TestCluster, id: u64, step: &str) -> PathBuf {
+    let hold = c.state_dir(id).with_extension("hold");
+    std::fs::write(&hold, step).unwrap();
+    hold
+}
+
 /// A host whose daemon runs as a process. Killed when dropped.
 struct Host {
+    /// Where the log of its current run begins.
+    from: usize,
     /// Another release's daemon to run instead of this build's.
     older: Option<PathBuf>,
     cfg: PathBuf,
@@ -122,11 +137,24 @@ impl Host {
         let cfg = dir.with_extension("toml");
         let mut config = c.node_config(id);
         config.node.counters_listen = Some("127.0.0.1:0".parse().unwrap());
+        // On real hosts the config also names members without a vote.
+        for &i in c.running().iter().filter(|i| c.is_offgrid(**i)) {
+            config.cluster.members.push(sparknestd::config::Member {
+                id: NodeId(i),
+                name: format!("n{i}"),
+                addr: c.node(i).rpc.local_addr(),
+                voter: false,
+                lanes: None,
+                lan: None,
+            });
+        }
         std::fs::write(&config.cluster.secret_file, b"testkit-secret").unwrap();
         std::fs::write(&cfg, toml::to_string(&config).unwrap()).unwrap();
         let log = dir.with_extension("log");
+        let from = std::fs::metadata(&log).map_or(0, |m| m.len() as usize);
         let child = Self::spawn(&cfg, &log, &boot, kill_at);
         Host {
+            from,
             older: None,
             cfg,
             log,
@@ -164,6 +192,7 @@ impl Host {
     /// error).
     fn again(&mut self) {
         self.kill();
+        self.from = self.text().len();
         self.child = match &self.older {
             None => Self::spawn(&self.cfg, &self.log, &self.boot, None),
             Some(bin) => {
@@ -188,16 +217,35 @@ impl Host {
         self.said("RUNNING") || self.said("sparknestd running")
     }
 
+    /// Whether a line of its current run ends with `what`.
     fn said(&self, what: &str) -> bool {
-        std::fs::read_to_string(&self.log)
-            .unwrap()
-            .lines()
-            .any(|l| l.ends_with(what))
+        self.text()[self.from..].lines().any(|l| l.ends_with(what))
+    }
+
+    /// The log of all its runs.
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    async fn says(&self, what: &str) {
+        let mut limit = Limit::new(IN_TIME);
+        loop {
+            let said = self.said(what);
+            limit.check(&format!("it says {what:?}"), said, || on_disk(self));
+            if said {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn signal(&self, s: nix::sys::signal::Signal) {
+        let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
+        nix::sys::signal::kill(pid, s).unwrap();
     }
 
     async fn stop(mut self) {
-        let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM).unwrap();
+        self.signal(nix::sys::signal::SIGTERM);
         let end = Instant::now() + Duration::from_secs(20);
         while !self.ended() {
             assert!(Instant::now() < end, "a daemon does not stop");
@@ -234,12 +282,76 @@ impl Drop for Logs {
     }
 }
 
+/// Most waits take under 5 s. With some 300 runnable threads on 64 cores one
+/// took 85 s: the hosts missed heartbeats and elected again and again.
+const IN_TIME: Duration = Duration::from_secs(120);
+
+/// How long a case that missed its time goes on, to tell whether it was
+/// late or stuck. It fails either way.
+const LATE: Duration = Duration::from_secs(180);
+
+/// Fails a wait that took more than `limit`: at once if it is `over`, else
+/// once `LATE` has passed too. `state` is printed when the limit is passed.
+struct Limit(Instant, Duration, bool);
+
+impl Limit {
+    fn new(limit: Duration) -> Limit {
+        Limit(Instant::now(), limit, false)
+    }
+
+    fn check(&mut self, what: &str, over: bool, state: impl Fn() -> String) {
+        let t = self.0.elapsed();
+        if t > self.1 && !self.2 {
+            self.2 = true;
+            eprintln!("NOT IN TIME: {what}\n{}", state());
+        }
+        if self.2 && over {
+            panic!("LATE, not stuck: {what} after {t:?}");
+        }
+        assert!(t < self.1 + LATE, "STUCK: {what}\n{}", state());
+    }
+}
+
+/// What a host's files say: marker, position, incarnation, vote, voters, and
+/// the last line of its log.
+fn on_disk(h: &Host) -> String {
+    let dir = h.cfg.with_extension("");
+    let get = |db: &str, q: &str| -> Option<Vec<u8>> {
+        let c = nest_meta::open_read(&dir.join(db)).ok()?;
+        c.query_row(q, [], |r| r.get(0)).ok()
+    };
+    let meta = |k: &str| {
+        get(
+            "meta.sqlite",
+            &format!("SELECT v FROM sm_state WHERE k='{k}'"),
+        )
+    };
+    type Members = openraft::alias::StoredMembershipOf<nest_raft::TypeConfig>;
+    let members = meta("membership").and_then(|b| postcard::from_bytes::<Members>(&b).ok());
+    let vote = get("raft.sqlite", "SELECT v FROM state WHERE k='vote'");
+    let text = h.text();
+    format!(
+        "{}: marker {}, applied {:?}, incarnation {:?}, vote {:?}, voters {:?}, last line {:?}",
+        dir.display(),
+        std::fs::read_to_string(dir.join("run.json")).unwrap_or_default(),
+        nest_raft::seed::applied_of(&dir.join("meta.sqlite")),
+        meta("refound_id").map(|b| String::from_utf8_lossy(&b).into_owned()),
+        vote.and_then(|b| postcard::from_bytes::<nest_raft::Vote>(&b).ok()),
+        members.map(|m| m.membership().get_joint_config().clone()),
+        text.lines().last(),
+    )
+}
+
 /// Wait until every host serves. One that ends by itself is started again,
 /// as systemd does.
 async fn all_run(hosts: &mut [Host]) {
-    let end = Instant::now() + Duration::from_secs(30);
+    let mut limit = Limit::new(IN_TIME);
     loop {
         let up = hosts.iter().filter(|h| h.runs()).count();
+        let what = format!("{up} of {} hosts serve", hosts.len());
+        limit.check(&what, up == hosts.len(), || {
+            hosts.iter().map(on_disk).collect::<Vec<_>>().join("\n")
+        });
         if up == hosts.len() {
             return;
         }
@@ -248,20 +360,19 @@ async fn all_run(hosts: &mut [Host]) {
                 h.again();
             }
         }
-        assert!(
-            Instant::now() < end,
-            "only {up} of {} hosts serve",
-            hosts.len()
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 /// Wait until `h` has ended itself at its step.
 async fn killed(h: &mut Host, step: &str) {
-    let end = Instant::now() + Duration::from_secs(20);
-    while !h.ended() {
-        assert!(Instant::now() < end, "never came to the step {step:?}");
+    let mut limit = Limit::new(IN_TIME);
+    loop {
+        let ended = h.ended();
+        limit.check(&format!("the step {step:?}"), ended, || on_disk(h));
+        if ended {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
@@ -273,21 +384,34 @@ async fn killed(h: &mut Host, step: &str) {
 /// Wait until one of `hosts` has ended itself at its step, and a moment for
 /// the others: some steps are the seed's alone, or need a majority.
 async fn one_killed(hosts: &mut [Host], step: &str) {
-    let end = Instant::now() + Duration::from_secs(20);
-    while !hosts.iter_mut().any(|h| h.ended()) {
-        assert!(Instant::now() < end, "no host came to the step {step:?}");
+    let mut limit = Limit::new(IN_TIME);
+    loop {
+        let ended = hosts.iter_mut().any(|h| h.ended());
+        limit.check(&format!("a host's step {step:?}"), ended, || {
+            hosts.iter().map(on_disk).collect::<Vec<_>>().join("\n")
+        });
+        if ended {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 async fn serving(c: &TestCluster) {
-    c.eventually("serving", Duration::from_secs(15), |c| {
-        c.running()
-            .iter()
-            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
-    })
-    .await;
+    let mut limit = Limit::new(IN_TIME);
+    let up = |i: &u64| c.node(*i).data.caught_up() && c.node(*i).data.session().is_some();
+    loop {
+        let all = c.running().iter().all(up);
+        limit.check("the hosts serve in process", all, || {
+            let state = |i: &u64| format!("n{i}: up {}, {:?}", up(i), c.node(*i).meta.metrics());
+            c.running().iter().map(state).collect::<Vec<_>>().join("\n")
+        });
+        if all {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A file named and filled `name` whose only copy is on `node`.
@@ -299,7 +423,7 @@ async fn write_file(c: &TestCluster, node: u64, name: &str) {
         .unwrap();
     v.write(fh, 0, name.as_bytes().to_vec()).await.unwrap();
     v.release(fh, None).await;
-    c.eventually("stable", Duration::from_secs(5), |c| {
+    c.eventually("stable", IN_TIME, |c| {
         c.attr(node, a.id)
             .is_some_and(|x| x.gen_state == GenState::Stable)
     })
@@ -341,22 +465,26 @@ async fn check(c: &TestCluster, files: &[&str], strays: &[u64]) {
         }
     }
     for id in strays {
-        let mut found = vec![];
+        // By its bytes: a recovery that ends between moving the object and
+        // recording it finds it again under the id it moved it to.
+        let mut found = 0;
         if let Some(lf) = c.lookup(1, FileId::ROOT, ".lost+found") {
             for (_, run) in c.node(1).vfs.readdir(lf, 0, 64).unwrap() {
-                let name = format!("{:016x}.1", 7_000_000 + id);
-                found.extend(
-                    c.lookup(1, run.id, &format!("n{id}"))
-                        .and_then(|d| c.lookup(1, d, "unknown"))
-                        .and_then(|d| c.lookup(1, d, &name)),
-                );
+                let dir = c
+                    .lookup(1, run.id, &format!("n{id}"))
+                    .and_then(|d| c.lookup(1, d, "unknown"));
+                let Some(dir) = dir else { continue };
+                for (_, f) in c.node(1).vfs.readdir(dir, 0, 64).unwrap() {
+                    if f.name != b"."
+                        && f.name != b".."
+                        && read_file(c, 1, f.id).await == format!("stray {id}").as_bytes()
+                    {
+                        found += 1;
+                    }
+                }
             }
         }
-        assert_eq!(found.len(), 1, "the stray object of n{id} is kept");
-        assert_eq!(
-            read_file(c, 1, found[0]).await,
-            format!("stray {id}").into_bytes()
-        );
+        assert_eq!(found, 1, "the stray object of n{id} is kept");
     }
     write_file(c, 1, "after").await;
 }
@@ -451,8 +579,8 @@ async fn the_seed_host_does_not_come_back() {
     }
     all_run(&mut hosts).await;
     assert!(
-        std::fs::read_to_string(&hosts[0].log)
-            .unwrap()
+        hosts[0]
+            .text()
             .contains("refused: the cluster was re-founded without this host")
     );
     seed.again();
@@ -465,10 +593,456 @@ async fn the_seed_host_does_not_come_back() {
     check(&c, &["on1", "on2", "on3", "on4", "on5"], &[1, 2]).await;
 }
 
+/// Host 2 stops while it founds plan P, and hosts 1 and 3 re-found the
+/// cluster as Q without it and go on. The power fails on them, and host 2 is
+/// back first, still at P: nobody goes back to P. With one of the others
+/// only, host 2 gives P up, as both are needed.
+async fn outdated_plan_of_the_seed_host(both: bool) {
+    let all = [1, 2, 3];
+    let mut c = power_cut(3, &all).await;
+    let mut hosts: Vec<Host> = all
+        .iter()
+        .map(|&i| Host::start(&c, i, (i == 2).then_some("founded")))
+        .collect();
+    let _logs = Logs::of(format!("outdated plan of the seed host, {both}"), &hosts);
+    killed(&mut hosts[1], "founded").await;
+    let mut seed = hosts.remove(1);
+    for h in &mut hosts {
+        h.again();
+    }
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&[1, 3]).await;
+    serving(&c).await;
+    write_file(&c, 1, "on Q").await;
+    c.converge().await;
+    c.power_loss(1, None).await;
+    c.power_loss(3, None).await;
+    seed.again();
+    seed.says("step: founded").await;
+    let mut hosts = vec![seed, Host::start(&c, 1, None)];
+    if both {
+        hosts.push(Host::start(&c, 3, None));
+    }
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(if both { &all } else { &all[..2] }).await;
+    if !both {
+        serving(&c).await;
+        c.restart(3).await;
+    }
+    check(&c, &["on1", "on2", "on3", "on Q"], &[1, 2]).await;
+}
+
+/// The other way round: host 2, the seed of plan P, is killed with its seed
+/// built. Host 1 waits for it, cut off from the others (its process is
+/// stopped), who re-found the cluster as Q; host 2 joins them and takes
+/// writes. After a power cut host 2 sees host 1 only, still at P.
+async fn outdated_plan_of_another_host() {
+    let all = [1, 2, 3, 4, 5];
+    let mut c = power_cut(5, &all).await;
+    let mut hosts: Vec<Host> = all
+        .iter()
+        .map(|&i| Host::start(&c, i, (i == 2).then_some("seed ready")))
+        .collect();
+    let _logs = Logs::of("outdated plan of another host", &hosts);
+    killed(&mut hosts[1], "seed ready").await;
+    let cut_off = hosts.remove(0);
+    cut_off.says("step: written down").await;
+    cut_off.signal(nix::sys::signal::SIGSTOP);
+    for h in &mut hosts[1..] {
+        h.again();
+    }
+    all_run(&mut hosts[1..]).await;
+    hosts[0].again();
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    let left = c.state_dir(2).join("refound").exists();
+    c.restart_many(&all[1..]).await;
+    serving(&c).await;
+    write_file(&c, 2, "on Q").await;
+    c.converge().await;
+    for i in 2..=5 {
+        c.power_loss(i, None).await;
+    }
+    cut_off.signal(nix::sys::signal::SIGCONT);
+    let two = Host::start(&c, 2, None);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!two.said("step: decided"), "two of five hosts went ahead");
+    let mut hosts = vec![cut_off, two];
+    hosts.extend((3..=5).map(|i| Host::start(&c, i, None)));
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    check(&c, &["on1", "on2", "on3", "on4", "on5", "on Q"], &[1, 2]).await;
+    assert!(!left, "the copy of an outdated seed was still there");
+}
+
+/// No host goes back to a plan the cluster has gone on from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_outdated_plan_stays_dead() {
+    let boxed = |f| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> { f };
+    run_cases(vec![
+        (
+            "the seed host is behind, all return".into(),
+            boxed(Box::pin(outdated_plan_of_the_seed_host(true))),
+        ),
+        (
+            "the seed host is behind, one returns".into(),
+            boxed(Box::pin(outdated_plan_of_the_seed_host(false))),
+        ),
+        (
+            "another host is behind".into(),
+            boxed(Box::pin(outdated_plan_of_another_host())),
+        ),
+    ])
+    .await;
+}
+
+/// A leader cut off from the other voters goes on naming itself, and a
+/// member without a vote still follows it. The others re-found the cluster;
+/// the leader comes back into sight while they do. It is no reason for them
+/// to give the new cluster up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_former_leader_stops_no_refound() {
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    for i in 1..=3 {
+        write_file(&c, i, &format!("on{i}")).await;
+    }
+    c.converge().await;
+    c.add_offgrid(4).await;
+    c.converge().await;
+    let leader = c.wait_leader().await;
+    let others: Vec<u64> = (1..=3).filter(|i| *i != leader).collect();
+    for &i in &others {
+        c.node(leader).rpc.filter().block(NodeId(i));
+        c.node(4).rpc.filter().block(NodeId(i));
+    }
+    let mut holds = vec![];
+    for &i in &others {
+        c.power_loss(i, None).await;
+        holds.push(hold(&c, i, "founded"));
+    }
+    let mut hosts: Vec<Host> = others.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("former leader", &hosts);
+    let end = Instant::now() + Duration::from_secs(20);
+    // Both have left the old cluster; until then they may go back to it.
+    while !hosts.iter().any(|h| h.said("step: founded"))
+        || !hosts.iter().all(|h| h.said("step: raft started"))
+    {
+        assert!(Instant::now() < end, "the others do not re-found");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for i in [leader, 4] {
+        assert_eq!(c.node(i).meta.leader(), Some(NodeId(leader)), "n{i}");
+        c.node(i).rpc.filter().unblock_all();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for h in &hosts {
+        assert!(!h.text().contains("refused: "), "{}", h.text());
+    }
+    for h in &holds {
+        std::fs::remove_file(h).unwrap();
+    }
+    all_run(&mut hosts).await;
+    for i in [4, leader] {
+        c.stop(i).await;
+    }
+    // The former leader returns to the cluster that runs now.
+    let mut back = vec![Host::start(&c, leader, None)];
+    all_run(&mut back).await;
+    for h in back.into_iter().chain(hosts) {
+        h.stop().await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    assert!(c.node(1).meta.incarnation().is_some());
+    check(&c, &["on1", "on2", "on3"], &[]).await;
+}
+
+/// One voter of three is off, one crashed: it is the one the leader lacks
+/// for a majority, so it must not wait for one. A member without a vote is
+/// there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_crashed_host_and_the_leader_make_a_majority() {
+    let mut c = TestCluster::start_on_own_ports(3).await;
+    serving(&c).await;
+    c.add_offgrid(4).await;
+    let leader = c.wait_leader().await;
+    let mut others = (1..=3).filter(|i| *i != leader);
+    let (crashed, off) = (others.next().unwrap(), others.next().unwrap());
+    write_file(&c, crashed, "on the crashed host").await;
+    c.converge().await;
+    c.stop(off).await;
+    c.power_loss(crashed, None).await;
+    let mut hosts = [Host::start(&c, crashed, None)];
+    let _logs = Logs::of("crashed host", &hosts);
+    all_run(&mut hosts).await;
+    write_file(&c, leader, "after").await;
+    let [h] = hosts;
+    h.stop().await;
+    c.restart(crashed).await;
+    serving(&c).await;
+    c.converge().await;
+    let f = c.lookup(leader, FileId::ROOT, "on the crashed host");
+    let got = read_file(&c, leader, f.unwrap()).await;
+    assert_eq!(got, b"on the crashed host");
+}
+
+/// While the seed host is the only voter of the new group it is a majority
+/// by itself. It answers no client then, though its Raft would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_group_of_one_answers_no_client() {
+    /// The requests and answers of the META service, by their place there.
+    #[derive(serde::Serialize)]
+    enum Ask {
+        Propose(nest_raft::Request),
+        ReadIndex,
+    }
+    const NO_QUORUM: u8 = 3;
+
+    let all = [1, 2, 3];
+    let c = power_cut(3, &all).await;
+    let held = hold(&c, 2, "founded");
+    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("group of one", &hosts);
+    hosts[1].says("step: founded").await;
+    let rpc = nest_rpc::Rpc::bind(nest_rpc::RpcConfig {
+        node: NodeId(9),
+        cluster: "testkit".into(),
+        secret: b"testkit-secret".to_vec(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        connect_timeout: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    rpc.set_peer(NodeId(2), c.node_config(2).node.listen);
+    let write = nest_raft::Request {
+        client: 9,
+        seq: 1,
+        cmd: nest_meta::Command::SetSetting {
+            name: nest_types::Setting::SmallFileMib.name().into(),
+            value: Some(7),
+        },
+    };
+    for ask in [Ask::ReadIndex, Ask::Propose(write)] {
+        let body = nest_rpc::encode(&ask).unwrap();
+        let answer = rpc
+            .call(
+                NodeId(2),
+                nest_rpc::service::META,
+                body.into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer[0], NO_QUORUM, "{answer:?}");
+    }
+    std::fs::remove_file(held).unwrap();
+    all_run(&mut hosts).await;
+    let end = Instant::now() + Duration::from_secs(10);
+    let leads = |i| nest_raft::node::leads(&rpc, NodeId(i), Duration::from_secs(1));
+    for i in [1, 3] {
+        rpc.set_peer(NodeId(i), c.node_config(i).node.listen);
+    }
+    while !(leads(1).await || leads(2).await || leads(3).await) {
+        assert!(Instant::now() < end, "nobody leads the group");
+    }
+}
+
+/// Two hosts end with their old metadata moved away and the seed's not there
+/// yet, and the seed host is gone. Both have a copy of the seed: they finish
+/// with it, and go on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_install_is_finished_without_the_seed_host() {
+    let all = [1, 2, 3];
+    let mut c = power_cut(3, &all).await;
+    let mut hosts: Vec<Host> = all
+        .iter()
+        .map(|&i| Host::start(&c, i, (i != 2).then_some("meta.sqlite")))
+        .collect();
+    let _logs = Logs::of("install without the seed host", &hosts);
+    killed(&mut hosts[0], "meta.sqlite").await;
+    killed(&mut hosts[2], "meta.sqlite").await;
+    let mut seed = hosts.remove(1);
+    seed.kill();
+    for h in &mut hosts {
+        h.again();
+    }
+    all_run(&mut hosts).await;
+    seed.again();
+    hosts.push(seed);
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
+}
+
+/// A recovery fsck that cannot record what it finds: the others are gone, so
+/// nothing commits. The recovery stays pending, and the object is saved at a
+/// later start. (Taken for done, the start after it deletes the object.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn objects_the_fsck_cannot_save_are_kept() {
+    let all = [1, 2, 3];
+    let mut c = power_cut(3, &all).await;
+    let held = hold(&c, 1, "caught up");
+    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("a fsck without a majority", &hosts);
+    hosts[0].says("step: caught up").await;
+    all_run(&mut hosts[1..]).await;
+    for h in &mut hosts[1..] {
+        h.kill();
+    }
+    std::fs::remove_file(held).unwrap();
+    let mut limit = Limit::new(IN_TIME);
+    loop {
+        let over = hosts[0].ended() || hosts[0].runs();
+        limit.check("the fsck is over", over, || on_disk(&hosts[0]));
+        if over {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for h in &mut hosts {
+        h.again();
+    }
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
+}
+
+/// The term in the vote on `h`'s disk.
+fn term(h: &Host) -> u64 {
+    let c = nest_meta::open_read(&h.cfg.with_extension("").join("raft.sqlite")).unwrap();
+    let vote = |r: &rusqlite::Row| r.get::<_, Vec<u8>>(0);
+    let b = c.query_row("SELECT v FROM state WHERE k='vote'", [], vote);
+    let v: nest_raft::Vote = postcard::from_bytes(&b.unwrap()).unwrap();
+    v.leader_id.term
+}
+
+/// The leader writes to its log where it moved an object to, and ends before
+/// that commits. Its next fsck must know of it: moved once more, the object
+/// leaves an entry behind that has no copy. That takes an unlucky moment, so
+/// this also looks at what rules it out: the leader is elected anew, and
+/// commits its log before it answers a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_restarted_leader_knows_what_its_log_says() {
+    let mut c = power_cut(3, &[1, 2]).await;
+    let held = hold(&c, 2, "object moved");
+    let mut hosts: Vec<Host> = [1, 2].map(|i| Host::start(&c, i, None)).into();
+    let _logs = Logs::of("an entry not committed", &hosts);
+    hosts[1].says("step: object moved").await;
+    hosts[0].kill();
+    std::fs::remove_file(held).unwrap();
+    let mut limit = Limit::new(IN_TIME);
+    loop {
+        let over = hosts[1].ended();
+        limit.check("the leader gave up", over, || on_disk(&hosts[1]));
+        if over {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = term(&hosts[1]);
+    for h in &mut hosts {
+        h.again();
+    }
+    all_run(&mut hosts).await;
+    assert!(term(&hosts[1]) > before, "it went on leading term {before}");
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&[1, 2]).await;
+    serving(&c).await;
+    c.restart(3).await;
+    check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
+}
+
+/// Metadata that is there and cannot be read: the host refuses to start and
+/// touches nothing. It is not taken for a host without metadata, or for one
+/// of an old schema. (A process of its own: SQLite in this one may still
+/// have the file open.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn unreadable_metadata_is_refused_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let all = [1, 2, 3];
+    let mut c = power_cut(3, &all).await;
+    let meta = c.state_dir(2).join("meta.sqlite");
+    let mode = |m| std::fs::set_permissions(&meta, PermissionsExt::from_mode(m)).unwrap();
+    let state = |c: &TestCluster| {
+        let files = std::fs::read_dir(c.state_dir(2)).unwrap();
+        let mut l: Vec<_> = files.map(|e| e.unwrap().file_name()).collect();
+        l.sort();
+        let marker = std::fs::read_to_string(c.state_dir(2).join("run.json")).unwrap();
+        (l, marker)
+    };
+    let before = state(&c);
+    mode(0o000);
+    let mut hosts: Vec<Host> = all.iter().map(|&i| Host::start(&c, i, None)).collect();
+    let _logs = Logs::of("unreadable metadata", &hosts);
+    if std::fs::read(&meta).is_err() {
+        // Not as root, who reads everything.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !hosts[1].ended() {
+            assert!(Instant::now() < end, "not refused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let refused = format!("refused: reading {}", meta.display());
+        assert!(hosts[1].text().contains(&refused), "{}", hosts[1].text());
+        assert_eq!(state(&c), before);
+    }
+    mode(0o644);
+    all_run(&mut hosts).await;
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&all).await;
+    check(&c, &["on1", "on2", "on3"], &[1, 2]).await;
+}
+
+/// 0.10.3 (`NEST_OLD_DAEMON`) runs the cluster, re-founded without host 3:
+/// this release joins it, though 0.10.3 reports nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
+async fn a_host_joins_an_older_daemons_cluster() {
+    let older = PathBuf::from(std::env::var_os("NEST_OLD_DAEMON").unwrap());
+    let mut c = power_cut(3, &[1, 2]).await;
+    let mut hosts: Vec<Host> = [1, 2].map(|i| Host::start(&c, i, Some("marked"))).into();
+    let _logs = Logs::of("older cluster", &hosts);
+    for h in &mut hosts {
+        killed(h, "marked").await;
+        h.older = Some(older.clone());
+        h.again();
+    }
+    all_run(&mut hosts).await;
+    let mut three = [Host::start(&c, 3, None)];
+    all_run(&mut three).await;
+    assert!(three[0].text().contains("joining it afresh"));
+    hosts.extend(three);
+    for h in hosts {
+        h.stop().await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    check(&c, &["on1", "on2", "on3", "late"], &[1, 2]).await;
+}
+
 /// Hosts go back to 0.10.3 (`NEST_OLD_DAEMON`) with a recovery pending: it
 /// takes the marker for a host crash and recovers from the start. (Between
-/// setting the state aside and founding the group it cannot: it knows no way
-/// on from there.)
+/// setting the state aside and catching up with the new group it cannot: it
+/// knows no way on from there.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires NEST_OLD_DAEMON (0.10.3), without NEST_TEST_ACTIVATE_LISTINGS"]
 async fn an_older_daemon_recovers_from_a_pending_marker() {
@@ -481,13 +1055,17 @@ async fn an_older_daemon_recovers_from_a_pending_marker() {
             let all = [1, 2, 3];
             let mut c = power_cut(3, &all).await;
             // In this kernel's boot, as 0.10.3 will be.
+            let holds = all.map(|i| hold(&c, i, step));
             let mut hosts: Vec<Host> = all
-                .map(|i| Host::start_in(&c, i, boot.clone(), Some(step)))
+                .map(|i| Host::start_in(&c, i, boot.clone(), None))
                 .into();
             let _logs = Logs::of(step, &hosts);
-            one_killed(&mut hosts, step).await;
-            for h in &mut hosts {
+            for h in &hosts {
+                h.says(&format!("step: {step}")).await;
+            }
+            for (h, held) in hosts.iter_mut().zip(holds) {
                 h.kill();
+                std::fs::remove_file(held).unwrap();
             }
             for h in &mut hosts {
                 h.older = Some(older.clone());
@@ -495,7 +1073,7 @@ async fn an_older_daemon_recovers_from_a_pending_marker() {
             }
             all_run(&mut hosts).await;
             for h in &hosts {
-                let t = std::fs::read_to_string(&h.log).unwrap();
+                let t = h.text();
                 assert!(t.contains("recovery fsck done"), "{t}");
             }
             for h in hosts {
@@ -520,7 +1098,7 @@ where
             let slots = slots.clone();
             let t = tokio::spawn(async move {
                 let _slot = slots.acquire_owned().await.unwrap();
-                tokio::time::timeout(Duration::from_secs(120), f)
+                tokio::time::timeout(4 * IN_TIME + LATE, f)
                     .await
                     .expect("not done in time");
             });
@@ -616,7 +1194,7 @@ async fn returning(crashed: bool, step: &'static str, host_1_off: bool) {
     all_run(&mut h).await;
     let [h] = h;
     if host_1_off {
-        c.eventually("two of three serve", Duration::from_secs(15), |c| {
+        c.eventually("two of three serve", IN_TIME, |c| {
             c.node(2).meta.leader().is_some()
         })
         .await;

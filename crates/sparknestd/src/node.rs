@@ -125,8 +125,8 @@ impl Node {
         nest_meta::schema::check(&meta_path).map_err(anyhow::Error::msg)?;
         // The objects' folder must be this host's (ADR-094), checked before
         // the host binds a port or tells the cluster it is starting.
-        let first_start = nest_raft::seed::applied_of(&meta_path).is_none()
-            && !crate::runstate::metadata_set_aside(&cfg.node.state_dir);
+        let first_start = nest_raft::seed::applied_of(&meta_path)?.is_none()
+            && !crate::runstate::metadata_set_aside(&cfg.node.state_dir)?;
         crate::datadir::check(&cfg, first_start)?;
         let rpc = Rpc::bind_with(
             RpcConfig {
@@ -177,19 +177,29 @@ impl Node {
             );
         }
         step::at("marked");
+        // An install that was interrupted comes first: nothing here is
+        // judged while the metadata is half gone.
+        if let Some(plan) = runstate.plan().cloned()
+            && crate::recovery::finish_install(&cfg.node.state_dir, &plan)?
+        {
+            runstate.installed(plan.seed == id.0)?;
+        }
         // Before Raft: how to start (normal, join afresh, or re-found).
         let local = crate::recovery::Local::read(&cfg.node.state_dir, &runstate, prior.dirty(), id)
             .inspect_err(|_| rpc.shutdown())?;
-        let founding = runstate.founding();
-        let hello = crate::recovery::Hello::register(
+        let plan = runstate.plan().cloned();
+        let mine = plan.as_ref().filter(|p| p.seed == id.0);
+        let hello =
+            crate::recovery::Hello::register(&rpc, local.phase(), local.incarnation.clone(), mine);
+        let outcome = crate::recovery::decide(
+            &cfg,
             &rpc,
-            local.phase(),
-            local.incarnation.clone(),
-            founding,
-        );
-        let outcome =
-            crate::recovery::decide(&cfg, &rpc, &hello, &local, founding, tuning.recovery_grace)
-                .await?;
+            &hello,
+            &local,
+            plan.as_ref(),
+            tuning.recovery_grace,
+        )
+        .await?;
         step::at("decided");
         // From here until the recovery is done, the marker says how far it
         // is, written before each change it stands for (ADR-111).
@@ -202,10 +212,10 @@ impl Node {
                 runstate.raft_sound()?;
             }
             crate::recovery::Outcome::Refound(plan) => {
-                runstate.set_aside((plan.seed == id.0).then(|| plan.clone()))?;
+                runstate.set_aside(Some(plan.clone()))?;
                 step::at("written down");
                 crate::recovery::execute(&cfg, &rpc, &hello, plan).await?;
-                runstate.raft_sound()?;
+                runstate.installed(plan.seed == id.0)?;
             }
         }
         let trust_local = prior.checked() && outcome == crate::recovery::Outcome::Normal;
@@ -260,6 +270,11 @@ impl Node {
         if let crate::recovery::Outcome::Join(inc) = &outcome {
             mc.join_incarnation = inc.clone();
         }
+        let refound = match &outcome {
+            crate::recovery::Outcome::Refound(plan) => Some(plan),
+            _ => None,
+        };
+        mc.founding = refound.is_some_and(|p| p.seed == id.0);
         let meta = MetaNode::start(mc, rpc.clone(), handler).await?;
         step::at("raft started");
         // A host whose control requests have fallen back to the LAN is not
@@ -284,7 +299,7 @@ impl Node {
                 )
             })
             .collect();
-        if let crate::recovery::Outcome::Refound(plan) = &outcome
+        if let Some(plan) = refound
             && plan.seed == id.0
         {
             // Found alone, snapshot and drop the log before anyone joins, so
@@ -296,9 +311,9 @@ impl Node {
                 .map(|(v, n)| (*v, n.clone()))
                 .collect();
             let found = meta.found(me_only, &voters);
-            crate::recovery::unless_superseded(&cfg, &rpc, Some(&plan.id), found).await?;
+            crate::recovery::unless_superseded(&cfg, &rpc, Some(&plan.id), refound, found).await?;
             step::at("expanded");
-            runstate.founded()?;
+            runstate.plan_done()?;
             tracing::warn!(plan = %plan.id, "founded the new Raft group from this host's metadata");
         }
         hello.running(meta.clone(), meta.incarnation());
@@ -338,9 +353,11 @@ impl Node {
             } else {
                 nest_data::fsck::Orphans::Delete
             };
-            let r = Self::recover(&cfg, &data, &vfs, orphans, &mut runstate).await?;
+            let r = Self::recover(&cfg, &data, &vfs, orphans, refound, &mut runstate).await?;
             step::at("checked");
             runstate.recovered(meta.incarnation())?;
+            // The copies of seeds: no plan is left that could use them.
+            let _ = std::fs::remove_dir_all(cfg.node.state_dir.join("refound"));
             Some(r)
         } else {
             None
@@ -728,6 +745,7 @@ impl Node {
         data: &Arc<DataNode>,
         vfs: &Arc<Vfs>,
         orphans: nest_data::fsck::Orphans,
+        plan: Option<&crate::recovery::Plan>,
         runstate: &mut crate::runstate::RunState,
     ) -> anyhow::Result<nest_data::fsck::FsckReport> {
         crate::sdnotify::status("recovering: catching up with the cluster");
@@ -744,7 +762,8 @@ impl Node {
         };
         let meta = data.meta();
         let ours = meta.incarnation();
-        crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), catch_up).await?;
+        crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), plan, catch_up)
+            .await?;
         runstate.raft_sound()?;
         step::at("caught up");
         crate::sdnotify::status("recovering: checking this host's objects (fsck)");
@@ -760,6 +779,14 @@ impl Node {
                 stamp: nest_data::fsck::stamp_now(),
             })
             .await?;
+        // Still pending then: the next start finds them, also where a move
+        // that got no answer left them.
+        anyhow::ensure!(
+            report.unsaved() == 0,
+            "{} objects unknown to the cluster could not be saved to /.lost+found; \
+             the recovery goes on at the next start",
+            report.unsaved()
+        );
         tracing::info!(
             objects = report.objects,
             findings = report.findings.len(),

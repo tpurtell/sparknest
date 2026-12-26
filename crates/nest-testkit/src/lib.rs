@@ -383,6 +383,10 @@ impl TestCluster {
         &self.nodes[&id]
     }
 
+    pub fn is_offgrid(&self, id: u64) -> bool {
+        self.offgrid.contains(&id)
+    }
+
     pub fn running(&self) -> Vec<u64> {
         self.nodes.keys().copied().collect()
     }
@@ -712,14 +716,23 @@ fn reserve_port_pair() -> PortPair {
 }
 
 /// As [`reserve_port_pair`], below the ports of outgoing connections
-/// (32768 and up by default).
+/// (32768 and up by default), from a block no other test process uses.
 fn reserve_own_port_pair() -> PortPair {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const BLOCK: u16 = 2000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    /// The first port of the block, and the socket that keeps it ours.
+    static OURS: LazyLock<(u16, std::net::TcpListener)> = LazyLock::new(|| {
+        (10_000..32_000)
+            .step_by(BLOCK as usize)
+            .find_map(|p| Some((p, std::net::TcpListener::bind(("127.0.0.77", p)).ok()?)))
+            .expect("a free block of ports")
+    });
     loop {
-        // Processes start at places of their own.
-        let n = NEXT.fetch_add(4, Ordering::Relaxed) + std::process::id() * 64;
-        let port = 10_000 + (n % 20_000) as u16;
+        // Four apart: the lanes are at the port plus 2. The first is OURS.
+        let n = NEXT.fetch_add(4, Ordering::Relaxed) % (BLOCK - 4);
+        let port = OURS.0 + 4 + n / 4 * 4;
         let control = tokio::net::TcpSocket::new_v4().unwrap();
         let lanes = tokio::net::TcpSocket::new_v4().unwrap();
         if control.bind(SocketAddr::from(([0; 4], port))).is_ok()

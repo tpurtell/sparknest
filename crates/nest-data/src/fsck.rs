@@ -220,6 +220,17 @@ impl FsckReport {
             .filter(|f| matches!(f.action, Action::Lost { .. }))
             .count()
     }
+
+    /// Objects no metadata knows that could not be saved. The next
+    /// reconcile of a host that trusts its store would delete them.
+    pub fn unsaved(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| {
+                matches!(f.issue, Issue::Orphan { .. }) && matches!(f.action, Action::Failed { .. })
+            })
+            .count()
+    }
 }
 
 fn io(e: std::io::Error) -> NestError {
@@ -820,10 +831,10 @@ impl Vfs {
         };
         let to = ObjectKey::new(first, Generation(1));
         let live = self.me().live_store();
-        let moved = self
-            .data()
-            .try_claim(live, store, to)
-            .expect("a new file id");
+        // Metadata older than an earlier move here hands its id out again.
+        let moved = self.data().try_claim(live, store, to).ok_or_else(|| {
+            NestError::Io(format!("an object is already at the new id {}", first.0))
+        })?;
         if keep_source {
             // The source remains listed until retirement. It must never share
             // a writable inode with the recovered file.
@@ -849,6 +860,7 @@ impl Vfs {
             .map_err(io)?;
         } else {
             store.move_object(key, to).map_err(io)?;
+            nest_raft::step::at("object moved");
         }
         moved.asked();
         let r = self
