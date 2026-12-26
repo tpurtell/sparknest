@@ -783,7 +783,7 @@ async fn closing_a_sealed_file_does_not_wait_behind_stuck_reads() {
         (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
     })
     .await;
-    for (on, name, mib) in [(1, "here", 1), (3, "there", 8)] {
+    for (on, name, mib) in [(1, "here", 1), (3, "there", 20), (1, "probe", 1)] {
         let v = c.node(on).vfs.clone();
         let (a, fh, _) = v
             .create(FileId::ROOT, name.as_bytes(), 0o644, oflags::WRONLY)
@@ -808,17 +808,19 @@ async fn closing_a_sealed_file_does_not_wait_behind_stuck_reads() {
         (File::open(here).unwrap(), File::open(there).unwrap(), new)
     })
     .await;
+    let probe = mp.join("probe");
+    let mut writer = File::create(mp.join("written")).unwrap();
+    writer.write_all(b"x").unwrap();
     c.stop(3).await;
     // On a thread of its own, which stays on one CPU: so do its requests.
-    let (sealed, written) = std::thread::spawn(move || {
+    let (healthy, sealed, written) = std::thread::spawn(move || {
         // SAFETY: a zeroed cpu_set_t is valid, and only this thread moves.
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(libc::sched_getcpu() as usize, &mut set);
             assert_eq!(libc::sched_setaffinity(0, size_of_val(&set), &set), 0);
         }
-        // More reads than the CPU's queue has entries.
-        for i in 0..6 {
+        let advise = |i: i64| {
             // SAFETY: plain advice on an open descriptor.
             let r = unsafe {
                 libc::posix_fadvise(
@@ -829,19 +831,35 @@ async fn closing_a_sealed_file_does_not_wait_behind_stuck_reads() {
                 )
             };
             assert_eq!(r, 0);
-        }
+        };
+        // #1346: a typical readahead burst must still leave room for
+        // metadata and FLUSH, even when submitted immediately afterwards.
+        (0..16).for_each(advise);
+        let t = Instant::now();
+        assert_eq!(probe.metadata().unwrap().len(), 1 << 20);
+        let _opened = File::open(probe).unwrap();
+        // SAFETY: transfer ownership once to observe FLUSH errors.
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(writer);
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+        let healthy = t.elapsed();
+        // #1344: exceed the new depth to check NOFLUSH under saturation.
+        (16..20).for_each(advise);
         std::thread::sleep(Duration::from_millis(300));
         let t = Instant::now();
         drop(here);
         let sealed = t.elapsed();
         let t = Instant::now();
         drop(new);
-        (sealed, t.elapsed())
+        (healthy, sealed, t.elapsed())
     })
     .join()
     .unwrap();
     assert!(sealed < Duration::from_millis(500), "waited {sealed:?}");
     if nest_fuse_uring() {
+        assert!(
+            healthy < Duration::from_millis(100),
+            "same CPU: {healthy:?}"
+        );
         assert!(written > wait / 4, "the queue was not blocked: {written:?}");
     }
     c.node(1).unmount();

@@ -38,8 +38,12 @@ const IN_HEADER: usize = 40; // struct fuse_in_header
 const OUT_HEADER: usize = 16; // struct fuse_out_header
 const CMD_REGISTER: u32 = 1;
 const CMD_COMMIT_AND_FETCH: u32 = 2;
-/// Entries per queue: one being answered while the next request waits.
-const DEPTH: usize = 2;
+/// Leave the normal pair available behind a burst of 16 readahead
+/// requests waiting for a restarting holder (#1346). Register up front:
+/// REGISTER alone cannot dispatch requests already queued by the kernel.
+/// Each entry costs at most one negotiated payload plus its header. Keep
+/// the payload zero-allocated and untouched until a request uses it.
+const DEPTH: usize = 16 + 2;
 const EVENTFD_TAG: u64 = u64::MAX;
 const _: () = assert!(std::mem::size_of::<Entry128>() == 128);
 
