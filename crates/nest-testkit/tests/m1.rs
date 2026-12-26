@@ -622,10 +622,29 @@ async fn a_slow_retirement_never_hits_a_restored_copy() {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn overlapping_checks_never_truncate_new_bytes() {
-    let c = TestCluster::start(3).await;
+    second_check_waits_for_the_writer(false).await;
+}
+
+/// The same when the first check is the one after a start.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_snapshot_during_the_first_check_never_truncates_new_bytes() {
+    second_check_waits_for_the_writer(true).await;
+}
+
+#[cfg(debug_assertions)]
+async fn second_check_waits_for_the_writer(after_start: bool) {
+    let mut c = TestCluster::start(3).await;
     let a = create_file(&c, 3, "edited.bin", b"0123456789").await;
     c.converge().await;
-    write_and_remove(&c, 3, "warm").await.unwrap();
+    if after_start {
+        // Cut off, it cannot begin its first check before the snapshot.
+        c.stop(3).await;
+        c.partition(&[3], &[1, 2]);
+        c.restart(3).await;
+    } else {
+        write_and_remove(&c, 3, "warm").await.unwrap();
+    }
     let st = c.node(3).data.store().clone();
     // Something for the first check to delete, where it is stopped.
     drop(
@@ -634,10 +653,15 @@ async fn overlapping_checks_never_truncate_new_bytes() {
     );
     let (first, go_first) = pause(&st.before_delete);
     snapshot_to_3(&c, "a").await;
-    tokio::time::timeout(Duration::from_secs(5), first)
+    // A request sent while cut off may take 5 s to fail.
+    tokio::time::timeout(Duration::from_secs(15), first)
         .await
         .unwrap()
         .unwrap();
+    c.eventually("session", Duration::from_secs(15), |c| {
+        c.node(3).data.session().is_some()
+    })
+    .await;
     let v = c.node(3).vfs.clone();
     let mut writer = tokio::spawn(async move {
         let flags = oflags::WRONLY | oflags::TRUNC;
