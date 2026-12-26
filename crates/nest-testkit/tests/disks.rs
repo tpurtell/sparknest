@@ -236,6 +236,12 @@ async fn a_disk_is_drained_and_removed_and_an_unmounted_one_is_never_used() {
     let d1 = disk_dir(&c, 2, "nvme1");
     let s1 = p.add_disk("n2", &d1, None).await.unwrap();
     let f = write_file(&c, 1, "big", 7, 2 << 20).await;
+    // write_file waits for n1. The copy starts from n2's local view.
+    c.eventually("stable on n2", Duration::from_secs(5), |c| {
+        c.attr(2, f)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
     // Fill n2's disk directly: copy into it.
     c.node(2).vfs.replicate_into(f, s1).await.unwrap();
     assert!(stores_of(&c, f).contains(&s1));
