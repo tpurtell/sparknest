@@ -314,6 +314,11 @@ impl MetaNode {
         Ok(node)
     }
 
+    /// Normal proposal budget for callers waiting on a background operation.
+    pub fn propose_deadline(&self) -> Duration {
+        self.cfg.propose_deadline
+    }
+
     pub fn id(&self) -> NodeId {
         self.cfg.node
     }

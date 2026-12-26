@@ -3107,7 +3107,8 @@ components:
           type: boolean
         action:
           type: string
-          enum: [reported, deleted, quarantined, retired, lost, finalized, failed]
+          enum: [reported, deleted, quarantined, retired, lost, finalized, failed, outcome_unknown]
+          description: With outcome_unknown, retirement may still complete. Recheck before acting.
         to:
           type: [string, "null"]
           description: Where kept bytes went (quarantined, lost).

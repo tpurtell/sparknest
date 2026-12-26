@@ -177,6 +177,8 @@ pub enum Action {
         to: String,
     },
     Retired,
+    /// Retirement may still take effect. Run fsck again after it settles.
+    OutcomeUnknown,
     /// No copy left: the file's data is gone; any bytes kept are in `to`.
     Lost {
         to: Option<String>,
@@ -530,13 +532,7 @@ impl Vfs {
                 let action = if !opts.repair {
                     Action::Reported
                 } else {
-                    match self.retire(key, true).await {
-                        Ok(()) if other == 0 => Action::Lost { to: None },
-                        Ok(()) => Action::Retired,
-                        Err(e) => Action::Failed {
-                            error: e.to_string(),
-                        },
-                    }
+                    self.retire(key, other, None, None, opts).await
                 };
                 report.findings.push(Finding { issue, action });
                 continue;
@@ -596,38 +592,14 @@ impl Vfs {
                 }
                 _ => 0,
             };
-            // Once it is not listed any more, only we touch the object.
-            let claim = d.claim(live, &store, key).await;
             let action = if !opts.repair {
                 Action::Reported
-            } else if other > 0 {
-                match self.retire(key, false).await {
-                    Ok(()) => {
-                        let _ = store.delete(key);
-                        Action::Retired
-                    }
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                }
             } else {
-                // The only copy: keep any bytes, stop claiming a good copy.
-                match self.retire(key, true).await {
-                    Ok(()) if found == 0 => {
-                        let _ = store.delete(key);
-                        Action::Lost { to: None }
-                    }
-                    Ok(()) => match self.quarantine(&claim, Some(path.clone()), opts).await {
-                        Ok(to) => Action::Lost { to: Some(to) },
-                        Err(e) => {
-                            tracing::warn!(?key, error = %e, "fsck: could not keep damaged bytes");
-                            Action::Lost { to: None }
-                        }
-                    },
-                    Err(e) => Action::Failed {
-                        error: e.to_string(),
-                    },
-                }
+                let hash = matches!(issue, Issue::Corrupt { .. })
+                    .then(|| hf_sha256(&path, &sha_of_xet))
+                    .flatten();
+                self.retire(key, other, Some((found, path)), hash.as_deref(), opts)
+                    .await
             };
             report.findings.push(Finding { issue, action });
         }
@@ -669,22 +641,76 @@ impl Vfs {
         for f in &report.findings {
             match &f.action {
                 Action::Lost { .. } => tracing::error!(finding = ?f, "fsck: data lost"),
-                Action::Reported => tracing::warn!(finding = ?f, "fsck"),
+                Action::Reported | Action::OutcomeUnknown => tracing::warn!(finding = ?f, "fsck"),
                 _ => tracing::info!(finding = ?f, "fsck"),
             }
         }
         Ok(report)
     }
 
-    async fn retire(&self, key: ObjectKey, allow_last: bool) -> NestResult<()> {
-        self.propose(Command::RetireReplica {
-            file: key.file,
-            generation: key.generation,
-            store: self.me().live_store(),
-            allow_last,
-        })
-        .await
-        .map(|_| ())
+    async fn retire(
+        &self,
+        key: ObjectKey,
+        other: usize,
+        damaged: Option<(u64, String)>,
+        hash: Option<&str>,
+        opts: &FsckOptions,
+    ) -> Action {
+        let d = self.data().clone();
+        let live = self.me().live_store();
+        let failed = |error: &str| Action::Failed {
+            error: error.into(),
+        };
+        let Some(claim) = d.try_claim(live, d.store(), key) else {
+            return failed("copy busy; retry fsck");
+        };
+        // The inventory and even the digest may predate a successful restore.
+        let unchanged = match (d.store().size(key), &damaged) {
+            (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+            (Ok(size), Some((found, _))) if size == *found => match hash {
+                Some(want) => self.sha256_matches(key, want).await == Some(false),
+                None => true,
+            },
+            _ => false,
+        };
+        if !unchanged || !d.lists(live, key).unwrap_or(false) {
+            return failed("copy changed or unreadable; retry fsck");
+        }
+
+        // Dropping the JoinHandle on timeout or caller cancellation detaches
+        // the task. It still owns the claim until local apply or shutdown.
+        let budget = d.meta().propose_deadline();
+        let vfs = self.arc();
+        let opts = opts.clone();
+        let task = tokio::spawn(async move {
+            let claim = match d
+                .retire_claimed(live, claim, damaged.is_none() || other == 0)
+                .await
+            {
+                None => return Action::OutcomeUnknown,
+                Some(Err(e)) => return failed(&e.to_string()),
+                Some(Ok(claim)) => claim,
+            };
+            // Keep the claim through salvage even if fsck has returned.
+            // Invalidation queues deletion as soon as retirement applies.
+            if let Some((found, path)) = damaged {
+                if other == 0 && found != 0 {
+                    let to = vfs.quarantine(&claim, Some(path), &opts).await
+                        .inspect_err(|e| tracing::warn!(?key, error = %e, "fsck: could not keep damaged bytes")).ok();
+                    return Action::Lost { to };
+                }
+                let _ = d.store().delete(key);
+            }
+            if other == 0 {
+                Action::Lost { to: None }
+            } else {
+                Action::Retired
+            }
+        });
+        match tokio::time::timeout(budget, task).await {
+            Ok(Ok(action)) => action,
+            _ => Action::OutcomeUnknown,
+        }
     }
 
     /// Finalize a file left owned by the previous run, with the size on

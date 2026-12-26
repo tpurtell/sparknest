@@ -1,4 +1,4 @@
-use crate::claim::{Claims, Removal};
+use crate::claim::{Claim, Claims, Removal};
 use nest_meta::{Effect, query};
 use nest_raft::{EffectHandler, MetaNode, SmEvent};
 use nest_store::{ObjectKey, ObjectStore};
@@ -1318,6 +1318,19 @@ impl DataNode {
         if !self.lost(store, k) {
             return;
         }
+        tracing::error!(?k, %store, "copy missing from its store; retiring it");
+        self.retire_claimed(store, claim, true).await;
+    }
+
+    /// Return the claim for any local cleanup only after a definite answer.
+    pub(crate) async fn retire_claimed(
+        &self,
+        store: StoreId,
+        claim: Claim,
+        allow_last: bool,
+    ) -> Option<nest_types::NestResult<Claim>> {
+        let k = claim.key();
+        let mut stop = self.stopping.subscribe();
         #[cfg(debug_assertions)]
         {
             let hook = self.before_retire.0.lock().unwrap().take();
@@ -1325,22 +1338,22 @@ impl DataNode {
                 f();
             }
         }
-        tracing::error!(?k, %store, "copy missing from its store; retiring it");
         let retire = nest_meta::Command::RetireReplica {
             file: k.file,
             generation: k.generation,
             store,
-            allow_last: true,
+            allow_last,
         };
         tokio::select! {
             r = self.meta().propose_settled(retire) => {
                 claim.settled();
-                if let Err(e) = r {
+                if let Err(e) = &r {
                     tracing::warn!(?k, %store, error = %e, "retiring missing replica failed");
                 }
+                Some(r.map(|_| claim))
             }
             // Unanswered: this process never touches the key again.
-            _ = stop.wait_for(|s| *s) => std::mem::forget(claim),
+            _ = stop.wait_for(|s| *s) => { std::mem::forget(claim); None },
         }
     }
 

@@ -920,7 +920,7 @@ impl Vfs {
         self.fence_hooks.lock().push(hook);
     }
 
-    fn arc(&self) -> Arc<Vfs> {
+    pub(crate) fn arc(&self) -> Arc<Vfs> {
         self.weak.upgrade().expect("Vfs used after drop")
     }
 
