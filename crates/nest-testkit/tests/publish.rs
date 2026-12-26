@@ -1180,8 +1180,8 @@ async fn fsck_only_reports_old_gateway_claims() {
     assert_eq!(fs::read(&old).unwrap(), b"held");
 }
 
-/// Failure to recheck a listing keeps the disk's object pending, even
-/// when the primary holds an object with the very same key.
+/// Failure to recheck a listing keeps the disk's object pending. On retry
+/// the primary also holds an object with the same key. Save both.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn extra_disk_lookup_error_keeps_recovery_pending() {
@@ -1230,7 +1230,16 @@ async fn recovery_refuses_an_unavailable_extra_disk() {
     let away = root.with_extension("absent");
     std::fs::rename(root, &away).unwrap();
     let error = n.vfs.fsck(&recovery()).await.unwrap_err();
-    assert!(error.to_string().contains("cannot open disk"), "{error}");
+    for text in [
+        "cannot open disk",
+        root.to_str().unwrap(),
+        "mount",
+        "nest disk rm",
+        "--forget-copies",
+        "last copy",
+    ] {
+        assert!(error.to_string().contains(text), "{error}");
+    }
     assert!(!root.exists());
     std::fs::rename(away, root).unwrap();
 }

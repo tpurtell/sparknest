@@ -273,17 +273,25 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Remove an object. Missing objects are not an error: deletion is
-    /// idempotent. Readers holding descriptors keep reading until they close.
-    /// Give an object a different key, file id included (fsck moving an
-    /// orphan into lost+found). Refuses to overwrite.
+    /// Move an orphan into lost+found without overwriting another object.
+    /// Persist the new name before the old name's removal. The recovery
+    /// marker can be on a different filesystem and cannot flush either.
     pub fn move_object(&self, from: ObjectKey, to: ObjectKey) -> io::Result<()> {
-        if let Some(d) = self.path(to).parent() {
+        let from = self.path(from);
+        let to = self.path(to);
+        if let Some(d) = to.parent() {
             fs::create_dir_all(d)?;
         }
-        rename_noreplace(&self.path(from), &self.path(to))
+        rename_noreplace(&from, &to)?;
+        sync_dir(&to)?;
+        if from.parent() != to.parent() {
+            sync_dir(&from)?;
+        }
+        Ok(())
     }
 
+    /// Remove an object. Missing objects are not an error: deletion is
+    /// idempotent. Readers holding descriptors keep reading until they close.
     pub fn delete(&self, k: ObjectKey) -> io::Result<bool> {
         #[cfg(debug_assertions)]
         {

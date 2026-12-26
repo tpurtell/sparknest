@@ -450,7 +450,12 @@ impl Vfs {
             {
                 let id = row.id;
                 let disk = d.disk(id).filter(|d| d.healthy_now()).ok_or_else(|| {
-                    NestError::Io(format!("recovery cannot open disk {} ({id:?})", row.name))
+                    let path = serde_json::from_str::<crate::DiskConfig>(&row.config)
+                        .map(|cfg| cfg.path).unwrap_or_else(|_| row.config.clone());
+                    NestError::Io(format!(
+                        "recovery cannot open disk {} at {path}. Repair or mount the disk and retry. If permanently lost, run nest disk rm {:?} --forget-copies from another host with quorum. This requires a readable copy elsewhere for each listed file and refuses a file's last copy",
+                        row.name, row.name
+                    ))
                 })?;
                 extras.push(disk);
             }
@@ -464,17 +469,29 @@ impl Vfs {
             if !opts.settle_owned {
                 continue;
             }
-            // A new file may have been written on one of the disks
-            // (ADR-077): it is there, not lost.
-            let on_disk = !disk.contains_key(&key) && self.data().find_working(key);
-            if on_disk {
-                working.insert(key, d.working_store_id(key).0);
+            // Search the checked stores directly. A failed stat is not
+            // evidence that we may recreate the working object empty.
+            let mut found = None;
+            let stores = std::iter::once((live, &store))
+                .chain(extras.iter().map(|disk| (disk.id, &disk.store)));
+            for (id, st) in stores {
+                match st.stat(key) {
+                    Ok(stat) => {
+                        working.insert(key, id);
+                        found = Some(stat);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(NestError::Io(format!(
+                            "recovery cannot stat working object {}: {e}",
+                            st.path(key).display()
+                        )));
+                    }
+                }
             }
-            let (size, lost) = match disk.get(&key) {
-                Some(s) => (*s, false),
-                None if on_disk => (self.data().working_store(key).size(key).unwrap_or(0), false),
-                None => (0, a.size > 0),
-            };
+            let size = found.map_or(0, |(size, _)| size);
+            let lost = found.is_none() && a.size > 0;
             let issue = Issue::Unfinished {
                 file: a.id.0,
                 generation: a.generation.0,
@@ -485,7 +502,7 @@ impl Vfs {
             let action = if !opts.repair {
                 Action::Reported
             } else {
-                match self.settle_owned(a, key, disk.contains_key(&key)).await {
+                match self.settle_owned(a, key, working[&key], found).await {
                     Ok(size) => Action::Finalized { size },
                     Err(e) => Action::Failed {
                         error: e.to_string(),
@@ -861,14 +878,13 @@ impl Vfs {
         &self,
         a: &nest_types::FileAttr,
         key: ObjectKey,
-        present: bool,
+        on: nest_types::StoreId,
+        found: Option<(u64, Timestamp)>,
     ) -> NestResult<u64> {
-        let (on, store) = self.data().working_store_id(key);
-        let present = present || on != self.me().live_store();
-        let (size, mtime) = if present {
-            store.stat(key).map_err(io)?
+        let (size, mtime) = if let Some(stat) = found {
+            stat
         } else {
-            store.create(key).map_err(io)?;
+            self.data().store().create(key).map_err(io)?;
             (0, a.mtime)
         };
         self.propose(
@@ -960,7 +976,13 @@ impl Vfs {
             .map_err(|e| NestError::Io(e.to_string()))?
             .map_err(io)?;
         } else {
-            store.move_object(key, to).map_err(io)?;
+            let st = store.clone();
+            tokio::task::spawn_blocking(move || st.move_object(key, to))
+                .await
+                .map_err(|e| NestError::Io(e.to_string()))?
+                .map_err(|e| {
+                    NestError::Io(format!("moving to {}: {e}", store.path(to).display()))
+                })?;
             nest_raft::step::at("object moved");
         }
         moved.asked();
@@ -1001,6 +1023,9 @@ impl Vfs {
                 match replies.next() {
                     Some(Err(e)) => Some(e),
                     Some(Ok(_)) => {
+                        // Import created a stable generation 1 on the primary.
+                        // Publish therefore matches, and leaves two listings
+                        // for Retire. Nothing interleaves inside the batch.
                         for reply in replies {
                             reply?;
                         }
@@ -1015,7 +1040,8 @@ impl Vfs {
             if keep_source {
                 let _ = store.delete(to);
             } else {
-                let _ = store.move_object(to, key);
+                let st = store.clone();
+                let _ = tokio::task::spawn_blocking(move || st.move_object(to, key)).await;
             }
         }
         moved.settled();

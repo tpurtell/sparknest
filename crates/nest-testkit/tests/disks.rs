@@ -749,3 +749,82 @@ async fn empty_extra_disk_copy_falls_back_to_remote_primary() {
     assert_eq!(store.size(key).unwrap(), 0);
     assert_eq!(stores_of(&c, file), [StoreId(1), disk]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn recovery_checks_the_working_object_before_deleting_strays() {
+    use nest_data::fsck::{FsckOptions, Orphans};
+    use nest_store::ObjectKey;
+    let c = ready(3).await;
+    let p = &c.node(1).placer;
+    let d2 = p
+        .add_disk("n2", &disk_dir(&c, 2, "one"), None)
+        .await
+        .unwrap();
+    let d3 = p
+        .add_disk("n2", &disk_dir(&c, 2, "two"), None)
+        .await
+        .unwrap();
+    set_new_files(&c, "n2 (D3)").await;
+    let n = c.node(2);
+    let (a, fh, _) = n
+        .vfs
+        .create(FileId::ROOT, b"interrupted", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    n.vfs.write(fh, 0, vec![42; 4096]).await.unwrap();
+    n.vfs.fsync(fh, false).await.unwrap();
+    let key = ObjectKey::new(a.id, a.generation);
+    let working = n.data.store_for(d3).unwrap().path(key);
+    let missing = working.with_extension("hidden");
+    std::fs::rename(&working, &missing).unwrap();
+    std::os::unix::fs::symlink(&working, &working).unwrap();
+    let opts = FsckOptions {
+        repair: true,
+        orphans: Orphans::Delete,
+        deep: false,
+        recheck: false,
+        settle_owned: true,
+        min_age: Duration::ZERO,
+        host: "n2".into(),
+        stamp: "test".into(),
+    };
+    n.data.working_done(key);
+    let error = n.vfs.fsck(&opts).await.unwrap_err();
+    assert!(
+        error.to_string().contains(working.to_str().unwrap()),
+        "{error}"
+    );
+    assert_eq!(c.attr(2, a.id).unwrap().gen_state, GenState::Owned);
+    assert!(!n.data.store().path(key).exists());
+    std::fs::rename(missing, &working).unwrap();
+    let stray = ObjectKey::new(FileId(9_999_999), Generation(3));
+    let paths = [d2, d3].map(|id| n.data.store_for(id).unwrap().path(stray));
+    for path in &paths {
+        std::fs::write(path, b"stray").unwrap();
+    }
+    let report = n.vfs.fsck(&opts).await.unwrap();
+    assert!(report.unsaved().is_empty());
+    assert!(paths.iter().all(|p| !p.exists()));
+    c.converge().await;
+    assert_eq!(stores_of(&c, a.id), vec![d3]);
+    assert_eq!(std::fs::read(working).unwrap(), vec![42; 4096]);
+    // The operation behind 'nest disk rm NAME --forget-copies' refuses the last copy.
+    assert!(
+        matches!(p.remove_disk("n2 (D3)", true).await, Err(NestError::Busy(s)) if s == "last live copy")
+    );
+    if let Some(cli) = std::env::var_os("NEST_TEST_CLI") {
+        let result = tokio::process::Command::new(cli)
+            .arg("--socket")
+            .arg(c.node_config(1).api_socket())
+            .args(["disk", "rm", "n2 (D3)", "--forget-copies"])
+            .output()
+            .await
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && err.contains("last live copy"),
+            "{err}"
+        );
+    }
+    assert_eq!(stores_of(&c, a.id), vec![d3]);
+}
