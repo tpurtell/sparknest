@@ -1485,20 +1485,11 @@ impl Placer {
         let mut forgot = 0;
         if forget_copies {
             let copies = query::store_inventory(&self.conn()?, id).map_err(sql)?;
-            for chunk in copies.chunks(1024) {
-                let cmds = chunk
-                    .iter()
-                    .map(|&(file, generation)| Command::RetireReplica {
-                        file,
-                        generation,
-                        store: id,
-                        allow_last: false,
-                    })
-                    .collect();
-                if let nest_meta::Reply::Batch(rs) =
-                    self.vfs.data().meta().propose(Command::Batch(cmds)).await?
-                {
-                    forgot += rs.iter().filter(|r| r.is_ok()).count() as u64;
+            for (file, generation) in copies {
+                match self.vfs.evict_generation(file, generation, id).await {
+                    Ok(()) => forgot += 1,
+                    Err(NestError::NotFound) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -3688,7 +3679,7 @@ impl Placer {
     async fn evict_files(&self, files: &[FileId], hosts: &[String]) -> NestResult<()> {
         let small = self.small_kept()?;
         for h in self.resolve_targets(hosts).await? {
-            admin::call(
+            match admin::call(
                 self.rpc(),
                 h.node,
                 &AdminReq::Evict {
@@ -3701,7 +3692,20 @@ impl Placer {
                 },
                 Duration::from_secs(600),
             )
-            .await?;
+            .await?
+            {
+                AdminResp::Evicted { refused, .. } => {
+                    if let Some((file, why)) = refused.first() {
+                        return Err(NestError::Io(format!(
+                            "{} refused {} evictions, first file {file}: {why}",
+                            h.name,
+                            refused.len()
+                        )));
+                    }
+                }
+                AdminResp::Err(e) => return Err(NestError::Io(e)),
+                other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+            }
         }
         Ok(())
     }
@@ -4462,26 +4466,11 @@ impl Placer {
         drop(c);
         tracing::warn!(host = %host.name, copies = copies.len(), "forgetting a lost host's copies");
         let (mut retired, mut kept) = (0, Vec::new());
-        for chunk in copies.chunks(1024) {
-            let cmds = chunk
-                .iter()
-                .map(|&(file, generation, store)| Command::RetireReplica {
-                    file,
-                    generation,
-                    store,
-                    allow_last: false,
-                })
-                .collect();
-            match self.vfs.data().meta().propose(Command::Batch(cmds)).await? {
-                nest_meta::Reply::Batch(rs) => {
-                    for (r, &(file, _, _)) in rs.into_iter().zip(chunk) {
-                        match r {
-                            Ok(_) | Err(NestError::NotFound) => retired += 1,
-                            Err(_) => kept.push(file),
-                        }
-                    }
-                }
-                other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+        for (file, generation, store) in copies {
+            match self.vfs.evict_generation(file, generation, store).await {
+                Ok(()) | Err(NestError::NotFound) => retired += 1,
+                Err(NestError::Busy(_) | NestError::Unavailable(_)) => kept.push(file),
+                Err(e) => return Err(e),
             }
         }
         Ok((retired, kept))

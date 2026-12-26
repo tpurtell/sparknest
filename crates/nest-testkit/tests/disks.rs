@@ -242,6 +242,15 @@ async fn a_disk_is_drained_and_removed_and_an_unmounted_one_is_never_used() {
     // Not removable while it holds a copy.
     assert!(p.remove_disk("n2 (D2)", false).await.is_err());
 
+    // A listed but missing primary cannot justify forgetting the disk.
+    let key = nest_store::ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+    let source = c.node(1).data.store().path(key);
+    let saved = std::fs::read(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    assert!(p.remove_disk("n2 (D2)", true).await.is_err());
+    assert!(stores_of(&c, f).contains(&s1));
+    std::fs::write(&source, saved).unwrap();
+
     // The disk goes away (unmounted): its marker is gone, so it is never
     // read; n3 reads from n1 instead.
     let marker = std::path::Path::new(&d1).join(nest_store::MARKER);
