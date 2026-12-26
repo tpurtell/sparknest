@@ -475,7 +475,7 @@ impl RankSlot {
 struct SourceState {
     credits: Vec<VecDeque<Grant>>,
     notify: Arc<tokio::sync::Notify>,
-    cancelled: bool,
+    cancelled: Option<String>,
     /// This stream, and each rank's host.
     src: Src,
     rank_hosts: Vec<NodeId>,
@@ -487,19 +487,48 @@ struct SourceState {
     want_seq: u64,
 }
 
+fn refused_demand(error: &NestError) -> bool {
+    matches!(error, NestError::Unavailable(msg) if msg == DECODE_REFUSAL)
+}
+
+/// A demand-only update is idempotent by sequence number. Retry once
+/// within the original RPC deadline, never when handing slots back.
+async fn deliver_want<F: Future<Output = NestResult<()>>>(
+    msg: PushMsg,
+    mut send: impl FnMut(PushMsg) -> F,
+) -> NestResult<()> {
+    let retry =
+        matches!(&msg, PushMsg::Want { returned, .. } if returned.is_empty()).then(|| msg.clone());
+    let deadline = tokio::time::Instant::now() + RPC;
+    match send(msg).await {
+        Err(e) if !refused_demand(&e) && tokio::time::Instant::now() < deadline => {
+            let Some(msg) = retry else { return Err(e) };
+            tokio::time::timeout_at(deadline, send(msg))
+                .await
+                .unwrap_or(Err(e))
+        }
+        result => result,
+    }
+}
+
 impl SourceState {
     /// Only a decoder refusal proves the rank never applied the handback.
     /// Otherwise the slots may already belong to a different writer. Stop
     /// the stream and wake drain even if no further credit will arrive.
     fn want_failed(&mut self, rank: usize, back: Vec<Grant>, error: &NestError) {
-        if matches!(error, NestError::Unavailable(msg) if msg == DECODE_REFUSAL) {
+        if refused_demand(error) {
             self.legacy[rank] = true;
             self.wants[rank] = true;
             for grant in back.into_iter().rev() {
                 self.credits[rank].push_front(grant);
             }
         } else {
-            self.cancelled = true;
+            self.cancelled.get_or_insert_with(|| {
+                format!(
+                    "push demand to node {} failed: {error}",
+                    self.rank_hosts[rank].0
+                )
+            });
         }
         self.notify.notify_waiters();
     }
@@ -2564,7 +2593,7 @@ impl Push {
         tracing::info!(group, %reason, ranks = ?failed_ranks, "push group ended here; ranks told");
         for ((g, _), s) in st.sources.iter_mut() {
             if *g == group {
-                s.cancelled = true;
+                s.cancelled.get_or_insert_with(|| reason.to_string());
                 s.notify.notify_waiters();
             }
         }
@@ -2605,7 +2634,7 @@ impl Push {
                 SourceState {
                     credits,
                     notify: notify.clone(),
-                    cancelled: false,
+                    cancelled: None,
                     src: source,
                     rank_hosts: ranks.iter().map(|(h, _)| *h).collect(),
                     // As a rank host assumes of a source it has not heard.
@@ -2705,11 +2734,14 @@ impl Push {
     }
 
     /// A grant for `rank` if one is here; Err once the stream is cancelled.
-    fn try_credit(&self, group: u64, store: StoreId, rank: u32) -> Result<Option<Grant>, ()> {
+    fn try_credit(&self, group: u64, store: StoreId, rank: u32) -> Result<Option<Grant>, String> {
         let mut st = self.state.lock();
-        let s = st.sources.get_mut(&(group, store)).ok_or(())?;
-        if s.cancelled {
-            return Err(());
+        let s = st
+            .sources
+            .get_mut(&(group, store))
+            .ok_or_else(|| "cancelled".to_string())?;
+        if let Some(reason) = &s.cancelled {
+            return Err(reason.clone());
         }
         Ok(s.credits[rank as usize].pop_front())
     }
@@ -2759,8 +2791,10 @@ impl Push {
                 want,
                 returned,
             };
-            if let Err(e) = me.send(to, m).await {
-                tracing::debug!(group, rank, error = %e, "push demand failed");
+            if let Err(e) = deliver_want(m, |m| me.send(to, m)).await {
+                if !refused_demand(&e) {
+                    tracing::warn!(group, rank, node = to.0, error = %e, "push demand failed");
+                }
                 if let Some(s) = me.state.lock().sources.get_mut(&(group, src.store)) {
                     s.want_failed(rank as usize, back, &e);
                 }
@@ -3198,7 +3232,7 @@ impl Stream {
         let st = self.push.state.lock();
         st.sources
             .get(&(self.group, self.me.store))
-            .is_none_or(|s| s.cancelled)
+            .is_none_or(|s| s.cancelled.is_some())
     }
 
     /// Pack one read's bytes (`buf`, file range `[at, end)`) into the
@@ -3270,10 +3304,7 @@ impl Stream {
             let woken = notify.notified();
             for ri in 0..self.parked.len() {
                 while !self.parked[ri].is_empty() {
-                    let Some(grant) = self
-                        .push
-                        .try_credit(self.group, self.me.store, ri as u32)
-                        .map_err(|()| "cancelled".to_string())?
+                    let Some(grant) = self.push.try_credit(self.group, self.me.store, ri as u32)?
                     else {
                         break;
                     };
@@ -3556,6 +3587,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_only_demand_without_grants_or_decode_refusal() {
+        for (returned, error, attempts) in [
+            (vec![], "outcome unknown", 2),
+            (vec![(0, 7)], "outcome unknown", 1),
+            (vec![], DECODE_REFUSAL, 1),
+        ] {
+            let msg = PushMsg::Want {
+                group: 2,
+                rank: 0,
+                source: Src::host(NodeId(3)),
+                seq: 9,
+                want: false,
+                returned,
+            };
+            let wire = nest_rpc::encode(&msg).unwrap();
+            let mut sent = 0;
+            let result = deliver_want(msg, |m| {
+                assert_eq!(nest_rpc::encode(&m).unwrap(), wire);
+                sent += 1;
+                std::future::ready(if sent == 1 {
+                    Err(NestError::Unavailable(error.into()))
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+            assert_eq!(sent, attempts);
+            assert_eq!(result.is_ok(), attempts == 2);
+        }
+    }
+
+    #[tokio::test]
     async fn lost_want_reply_never_restores_a_reassigned_grant() {
         let src = Src::host(NodeId(2));
         for refused in [false, true] {
@@ -3566,7 +3629,7 @@ mod tests {
                 wants: vec![false],
                 legacy: vec![false],
                 want_seq: 1,
-                cancelled: false,
+                cancelled: None,
                 notify: Arc::new(tokio::sync::Notify::new()),
                 credits: vec![VecDeque::new()],
             };
@@ -3597,7 +3660,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(source.legacy[0], refused);
-            assert_eq!(source.cancelled, !refused);
+            assert_eq!(
+                source.cancelled,
+                (!refused).then(|| format!("push demand to node 1 failed: {error}"))
+            );
             assert_eq!(source.credits[0].iter().any(|g| g.slot == slot), refused);
             for g in &source.credits[0] {
                 assert_eq!(rank.granted[&g.slot], (src, g.seq));
