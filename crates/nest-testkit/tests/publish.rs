@@ -242,9 +242,26 @@ async fn a_refused_copy_is_deleted() {
     ];
     let old = f.map(|f| ObjectKey::new(f, c.attr(4, f).unwrap().generation));
     let st = c.node(4).data.store_for(disk).unwrap();
+    // Hold node 4's metadata requests only until both generations change.
+    // A fixed delay also stalls its lease renewals and can outlast the
+    // deadline for a definite answer to the commit.
+    let (resume, paused) = tokio::sync::watch::channel(());
     for i in 1..=3 {
-        let by = Duration::from_secs(2);
-        c.node(i).rpc.filter().slow(NodeId(4), service::META, by);
+        let paused = paused.clone();
+        let prior = Arc::new(std::sync::Mutex::new(None::<Arc<dyn nest_rpc::Handler>>));
+        let mut slot = prior.lock().unwrap();
+        let inner = prior.clone();
+        let wrapped = Arc::new(move |peer, body| {
+            let next = inner.lock().unwrap().as_ref().unwrap().clone();
+            let mut paused = paused.clone();
+            Box::pin(async move {
+                if peer == NodeId(4) {
+                    let _ = paused.changed().await;
+                }
+                next.call(peer, body).await
+            }) as futures::future::BoxFuture<'static, Result<bytes::Bytes, String>>
+        });
+        *slot = c.node(i).rpc.register(service::META, wrapped);
     }
     let rewrite = async {
         c.eventually("copied", Duration::from_secs(2), |_| {
@@ -253,10 +270,13 @@ async fn a_refused_copy_is_deleted() {
         .await;
         for f in f {
             let v = &c.node(1).vfs;
-            let (fh, _) = v.open(f, oflags::WRONLY).await.unwrap();
+            // Truncate so node 1 takes ownership locally. A partial write
+            // would need the sole holder (node 4) while its RPCs are held.
+            let (fh, _) = v.open(f, oflags::WRONLY | oflags::TRUNC).await.unwrap();
             v.write(fh, 0, b"new".to_vec()).await.unwrap();
             v.release(fh, None).await;
         }
+        drop(resume);
     };
     let (r, ()) = tokio::join!(copy_both(&c, 4, f, 4096, disk), rewrite);
     assert_eq!(r, [Err(NestError::Stale), Err(NestError::Stale)]);
