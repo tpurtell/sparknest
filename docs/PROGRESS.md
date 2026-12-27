@@ -10,7 +10,8 @@ was confirmed, but an offload still went on from host to host, and a plan
 finished its step. A job now asks again right before it sends anything that
 starts or removes copies, and so does an import that spreads files. An
 eviction a host is already working on runs to its end. The result of a
-cancelled offload or plan says how many copies were removed on which host.
+cancelled offload or plan says how many copies were removed on which host, and
+where there may be more because an answer was lost.
 No data was lost by this: an offload removes copies only once the archive has
 every file, and no host removes a last copy. 0.10.3 and 0.11.0 have the fault.
 

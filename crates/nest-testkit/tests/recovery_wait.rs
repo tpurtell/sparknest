@@ -180,6 +180,7 @@ async fn read_as_a_rewrite_starts(
 
 /// Keep the worker of `owner` that would prepare a rewrite of `f` busy, with
 /// deleting another file, until the sender is dropped.
+#[cfg(debug_assertions)]
 async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc::Sender<()> {
     let v = &c.node(owner).vfs;
     while file(c, owner, "spare", b"x").await.0 % 8 != f.0 % 8 {
@@ -201,6 +202,7 @@ async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc:
 /// of its own, so it may know of the rewrite before the new generation is
 /// there. A read in between, on any host, waits for it, even where reads do
 /// not wait for restarts.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_waits_for_the_owner_to_prepare_a_rewrite() {
     let c = ready_failing_fast(3).await;
@@ -224,6 +226,7 @@ async fn a_read_waits_for_the_owner_to_prepare_a_rewrite() {
 }
 
 /// If the owner never gets there, the read fails after one lease.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_of_a_rewrite_that_never_settles_fails_after_a_lease() {
     let mut tuning = nest_testkit::fast_tuning();
@@ -244,6 +247,7 @@ async fn a_read_of_a_rewrite_that_never_settles_fails_after_a_lease() {
 
 /// Nor does it get a second lease when the owner goes away and comes back
 /// meanwhile.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_restart_does_not_extend_the_wait_for_a_rewrite() {
     let mut tuning = nest_testkit::fast_tuning();
@@ -275,6 +279,7 @@ async fn a_restart_does_not_extend_the_wait_for_a_rewrite() {
 }
 
 /// Nor does such a read keep a daemon from ending.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_waiting_for_a_rewrite_ends_with_the_daemon() {
     let mut tuning = nest_testkit::fast_tuning();

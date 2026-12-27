@@ -4,6 +4,7 @@ use nest_data::vfs::oflags;
 use nest_place::Selector;
 use nest_testkit::TestCluster;
 use nest_types::*;
+#[cfg(debug_assertions)]
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -84,6 +85,7 @@ async fn files(c: &TestCluster, on: &[&str]) -> (Vec<FileId>, u64) {
 
 /// The next walk of node 1 whose function has `name` in it waits: the first
 /// channel says that it is there, dropping or using the second lets it go on.
+#[cfg(debug_assertions)]
 fn hold(c: &TestCluster, name: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (there, is_there) = mpsc::channel();
     let (go_on, wait) = mpsc::channel();
@@ -96,6 +98,7 @@ fn hold(c: &TestCluster, name: &'static str) -> (mpsc::Receiver<()>, mpsc::Sende
     (is_there, go_on)
 }
 
+#[cfg(debug_assertions)]
 async fn held(at: mpsc::Receiver<()>) {
     tokio::task::spawn_blocking(move || at.recv_timeout(Duration::from_secs(20)).unwrap())
         .await
@@ -103,6 +106,7 @@ async fn held(at: mpsc::Receiver<()>) {
 }
 
 /// Cancel `job` while its walk waits, let it go on, and return how it ended.
+#[cfg(debug_assertions)]
 async fn cancel_held(
     c: &TestCluster,
     job: u64,
@@ -119,6 +123,7 @@ async fn cancel_held(
 }
 
 /// A cancel confirmed while the job works out which copies to start.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn nothing_is_copied_after_a_cancel_during_the_walk_before() {
     let c = ready(2).await;
@@ -139,6 +144,7 @@ async fn nothing_is_copied_after_a_cancel_during_the_walk_before() {
 
 /// A cancel confirmed when every file is in the archive, while the job works
 /// out which copies to keep.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_offload_removes_nothing_after_a_cancel_during_the_walk_before() {
     let c = ready(2).await;
@@ -196,6 +202,7 @@ async fn an_offload_stops_between_hosts_and_says_what_it_removed() {
 
 /// A cancel confirmed while a plan's step works out what rules need: neither
 /// that step nor the next removes anything.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_plan_removes_nothing_after_a_cancel_during_the_walk_before() {
     let c = ready(3).await;

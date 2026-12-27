@@ -564,6 +564,18 @@ pub const COPY_RECOVERY_WAIT: Duration = Duration::from_secs(120);
 /// failures, too.
 pub const NO_SOURCE: &str = "no source could serve it";
 
+/// Why an eviction is refused before anything is asked of the cluster.
+const LAST_COPY: &str = "last live copy";
+const UNCONFIRMED: &str = "no readable copy confirmed on";
+
+/// Whether an eviction refused with these words (`NestError` as text, also
+/// from an older host) surely left the copy. Any other may have removed it:
+/// the change can be committed and the answer lost.
+pub fn surely_kept(why: &str) -> bool {
+    why == NestError::Busy(LAST_COPY.into()).to_string()
+        || why.starts_with(&NestError::Unavailable(UNCONFIRMED.into()).to_string())
+}
+
 /// Whether a copy failed for want of a source: only then does trying again
 /// make sense, as nothing was committed.
 pub fn no_source(e: &NestError) -> bool {
@@ -4680,7 +4692,7 @@ impl Vfs {
             }
         }
         if failed.is_empty() {
-            return Err(NestError::Busy("last live copy".into()));
+            return Err(NestError::Busy(LAST_COPY.into()));
         }
         let stores = self.q(query::stores)?;
         let names = failed
@@ -4695,7 +4707,7 @@ impl Vfs {
             })
             .collect::<Vec<_>>();
         Err(NestError::Unavailable(format!(
-            "no readable copy confirmed on {}",
+            "{UNCONFIRMED} {}",
             names.join(", ")
         )))
     }
