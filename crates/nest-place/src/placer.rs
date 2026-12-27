@@ -2,7 +2,6 @@
 
 use crate::admin::{self, AdminReq, AdminResp, JobProgress, NodeInfo};
 use crate::selector::{self, Manifest};
-use crate::small::aside;
 use crate::spec::{RuleSpec, Selector};
 use nest_data::Vfs;
 use nest_meta::{Command, StoreClass, query};
@@ -142,11 +141,59 @@ pub(crate) fn ended(failed: &[String]) -> NestResult<()> {
     }
 }
 
+/// The evictions a job sent, in order: the host, and how many copies it
+/// removed; None without an answer that says so.
+type Removed = Vec<(String, Option<u64>)>;
+
+fn removed_words(removed: &Removed) -> String {
+    let mut on: std::collections::BTreeMap<&str, (u64, bool)> = Default::default();
+    for (host, n) in removed.iter().filter(|(_, n)| *n != Some(0)) {
+        let (sum, unknown) = on.entry(host).or_default();
+        *sum += n.unwrap_or(0);
+        *unknown |= n.is_none();
+    }
+    if on.is_empty() {
+        return "nothing was removed".into();
+    }
+    let on: Vec<String> = on
+        .iter()
+        .map(|(h, (n, unknown))| match (n, unknown) {
+            (n, false) => format!("{n} on {h}"),
+            (0, true) => format!("unknown on {h}, which did not say"),
+            (n, true) => format!("{n} or more on {h}"),
+        })
+        .collect();
+    format!("copies removed before it stopped: {}", on.join(", "))
+}
+
+fn stopped() -> NestError {
+    NestError::Io("cancelled".into())
+}
+
+/// End a job that removes copies. When it was cancelled, whatever else
+/// happened, its result says which copies were gone by then.
+fn end_removing(job: &Mutex<ClusterJob>, r: NestResult<()>, removed: &Removed) {
+    let mut j = job.lock();
+    j.finished = true;
+    j.finished_ms = Some(now_ms());
+    if !j.cancelled {
+        j.error = r.err().map(|e| e.to_string());
+        return;
+    }
+    let gone = removed_words(removed);
+    let why = match r {
+        Err(e) if e != stopped() => format!(" ({e})"),
+        _ => String::new(),
+    };
+    let e = format!("cancelled; files already copied stay, {gone}{why}");
+    j.error = Some(NestError::Io(e).to_string());
+}
+
+/// Asked again right before anything is sent that starts copies or removes
+/// them: a cancel may have been confirmed during any wait before.
 fn cancelled(job: &Mutex<ClusterJob>) -> NestResult<()> {
     if job.lock().cancelled {
-        return Err(NestError::Io(
-            "cancelled; files already copied stay, nothing was removed".into(),
-        ));
+        return Err(stopped());
     }
     Ok(())
 }
@@ -1796,7 +1843,8 @@ impl Placer {
     }
 
     /// Start, on `h`, the copies of `m`'s stable files it has no live copy
-    /// of; None (and its part marked finished) when it has them all.
+    /// of; None (and its part marked finished) when it has them all, or the
+    /// job was cancelled meanwhile.
     async fn start_host_part(
         &self,
         job: &Mutex<ClusterJob>,
@@ -1821,18 +1869,23 @@ impl Placer {
             })
             .await?;
         let hid = rand::random::<u64>();
-        job.lock().copy_parts[part].1 = JobProgress {
-            total_files: files.len() as u64,
-            total_bytes: files.iter().map(|f| f.1).sum(),
-            finished: files.is_empty(),
-            ..Default::default()
-        };
-        if files.is_empty() {
-            return Ok(None);
+        {
+            let mut j = job.lock();
+            let none = files.is_empty() || j.cancelled;
+            j.copy_parts[part].1 = JobProgress {
+                total_files: files.len() as u64,
+                total_bytes: files.iter().map(|f| f.1).sum(),
+                finished: none,
+                ..Default::default()
+            };
+            if none {
+                return Ok(None);
+            }
+            // Known before it starts, so a cancel reaches it whatever becomes
+            // of the answer. Under the lock that found it not cancelled: one
+            // that comes later finds it in the list.
+            j.host_jobs.push((h.node, hid));
         }
-        // Known before it starts, so a cancel reaches it whatever becomes
-        // of the answer.
-        job.lock().host_jobs.push((h.node, hid));
         let started = admin::call(
             self.rpc(),
             h.node,
@@ -1918,6 +1971,10 @@ impl Placer {
         // Each target pulls its files; wait for all.
         let mut started = Vec::new();
         for (node, files) in &to {
+            if progress.lock().cancelled {
+                progress.lock().kept_files += files.len() as u64;
+                continue;
+            }
             let hid = rand::random::<u64>();
             match admin::call(
                 self.rpc(),
@@ -1980,7 +2037,7 @@ impl Placer {
                 continue;
             }
             for (f, size) in files {
-                if failed.contains(f) || small.contains(*f, store) {
+                if failed.contains(f) || small.contains(*f, store) || progress.lock().cancelled {
                     progress.lock().kept_files += 1;
                     continue;
                 }
@@ -3442,8 +3499,9 @@ impl Placer {
     }
 
     /// Cancel a running replicate, offload, import or plan job, on whichever
-    /// node runs it: no new files start (those copying finish), and nothing
-    /// is evicted afterwards.
+    /// node runs it: no new files start (those copying finish), and no
+    /// eviction is sent afterwards. One a host is already working on runs to
+    /// its end; the job's result says what was removed.
     pub async fn cancel_job(&self, id: u64) -> NestResult<()> {
         if self.jobs.lock().contains_key(&id) {
             return self.cancel_own_job(id).await;
@@ -3673,6 +3731,7 @@ impl Placer {
         tracing::info!(job = id, selector = %sel.describe(), %store, files = m.entries.len(), bytes = m.bytes(), "offload started");
         let me = self.clone();
         tokio::spawn(async move {
+            let mut removed = Removed::new();
             let r = async {
                 let failed = me.run_replicate(&job, m.clone(), targets, parallel).await?;
                 // Never drop live copies for an offload that did not finish.
@@ -3697,21 +3756,27 @@ impl Placer {
                     .filter(|h| !h.offgrid)
                     .map(|h| h.name)
                     .collect();
-                me.evict_files(&files, &nodes).await?;
-                Ok(())
+                me.evict_files(&job, &files, &nodes, &mut removed).await
             }
             .await;
-            let mut j = job.lock();
-            j.finished = true;
-            j.finished_ms = Some(now_ms());
-            j.error = r.err().map(|e: NestError| e.to_string());
+            end_removing(&job, r, &removed);
         });
         Ok(id)
     }
 
-    async fn evict_files(self: &Arc<Self>, files: &[FileId], hosts: &[String]) -> NestResult<()> {
+    /// Remove the copies of `files` from `hosts`, one host after the other,
+    /// until `job` is cancelled. `removed`: how many went, by host.
+    async fn evict_files(
+        &self,
+        job: &Mutex<ClusterJob>,
+        files: &[FileId],
+        hosts: &[String],
+        removed: &mut Removed,
+    ) -> NestResult<()> {
         let small = self.small_kept().await?;
         for h in self.resolve_targets(hosts).await? {
+            cancelled(job)?;
+            removed.push((h.name.clone(), None));
             match admin::call(
                 self.rpc(),
                 h.node,
@@ -3727,7 +3792,13 @@ impl Placer {
             )
             .await?
             {
-                AdminResp::Evicted { refused, .. } => {
+                AdminResp::Evicted {
+                    removed: n,
+                    refused,
+                } => {
+                    if let Some(last) = removed.last_mut() {
+                        last.1 = Some(n);
+                    }
                     if let Some((file, why)) = refused.first() {
                         return Err(NestError::Io(format!(
                             "{} refused {} evictions, first file {file}: {why}",
@@ -3922,8 +3993,8 @@ impl Placer {
         goal: crate::plan::Goal,
         hub: &str,
     ) -> NestResult<crate::plan::Plan> {
-        let (me, c, hub) = (self.clone(), self.conn()?, hub.to_string());
-        let mut p = aside(async move { crate::plan::make(&me, goal).await }).await?;
+        let (c, hub) = (self.conn()?, hub.to_string());
+        let mut p = crate::plan::make(self, goal).await?;
         p = tokio::task::spawn_blocking(move || crate::plan::label(&c, &hub, &mut p).map(|_| p))
             .await
             .map_err(|e| NestError::Io(e.to_string()))??;
@@ -3982,6 +4053,7 @@ impl Placer {
         );
         let me = self.clone();
         tokio::spawn(async move {
+            let mut removed = Removed::new();
             let r: NestResult<()> = async {
                 // Copies onto hosts first, every host at once; removals and
                 // offloads after, in order (a removal checks its keeper).
@@ -4043,9 +4115,7 @@ impl Placer {
                     };
                     // Revalidate: a rule made since planning may now need
                     // some of these copies here.
-                    let at = me.clone();
-                    let required =
-                        aside(async move { crate::plan::requirements(&at).await }).await?;
+                    let required = crate::plan::requirements(&me).await?;
                     let (copies, now_required): (Vec<_>, Vec<_>) = copies
                         .iter()
                         .cloned()
@@ -4119,6 +4189,8 @@ impl Placer {
                     }
                     // The place's store, removed by its host.
                     let files = copies.iter().map(|c| (c.file, c.generation)).collect();
+                    cancelled(&job)?;
+                    removed.push((host.clone(), None));
                     match admin::call(
                         me.rpc(),
                         crate::plan::host_of(node),
@@ -4130,10 +4202,16 @@ impl Placer {
                     )
                     .await?
                     {
-                        AdminResp::Evicted { removed, refused } => {
+                        AdminResp::Evicted {
+                            removed: n,
+                            refused,
+                        } => {
+                            if let Some(last) = removed.last_mut() {
+                                last.1 = Some(n);
+                            }
                             let mut j = job.lock();
                             let p = j.plan_host(host.clone());
-                            p.done_files += removed;
+                            p.done_files += n;
                             p.total_files += copies.len() as u64;
                             failed.extend(refused.iter().map(|(_, why)| why.clone()));
                             p.failed.extend(refused);
@@ -4144,10 +4222,7 @@ impl Placer {
                 ended(&failed)
             }
             .await;
-            let mut j = job.lock();
-            j.finished = true;
-            j.finished_ms = Some(now_ms());
-            j.error = r.err().map(|e| e.to_string());
+            end_removing(&job, r, &removed);
         });
         Ok(jid)
     }
@@ -4815,4 +4890,28 @@ fn repeated_copy_destinations_keep_each_steps_progress() {
     assert!(last.hosts["host"].finished);
     assert_eq!(last.hosts["host"].total_files, 5);
     assert_eq!(last.hosts["host"].failed, p.failed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_job_says_what_was_removed() {
+        let say = |r: &[(&str, Option<u64>)]| {
+            removed_words(&r.iter().map(|(h, n)| (h.to_string(), *n)).collect())
+        };
+        assert_eq!(say(&[]), "nothing was removed");
+        assert_eq!(say(&[("n1", Some(0))]), "nothing was removed");
+        assert_eq!(
+            say(&[("n2", Some(3)), ("n1", Some(5)), ("n2", Some(1))]),
+            "copies removed before it stopped: 5 on n1, 4 on n2"
+        );
+        // A host whose answer was lost may have removed some.
+        assert_eq!(
+            say(&[("n1", Some(5)), ("n2", None), ("n3", Some(2)), ("n3", None)]),
+            "copies removed before it stopped: 5 on n1, unknown on n2, which did not say, \
+             2 or more on n3"
+        );
+    }
 }

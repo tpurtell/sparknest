@@ -44,12 +44,14 @@
 //! creates a replica (invariant 2), a person applies a plan.
 
 use crate::placer::Placer;
+use crate::small::blocking;
 use crate::spec::Selector;
 use nest_data::usage::FileUsage;
 use nest_meta::query;
 use nest_types::{FileId, GenState, Generation, NestError, NestResult, NodeId, StoreId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -299,21 +301,22 @@ fn sql(e: rusqlite::Error) -> NestError {
 
 /// Which copies the current rules require, and the first rule requiring
 /// each. Archive-store targets are not host requirements.
-pub async fn requirements(placer: &Placer) -> NestResult<HashMap<(FileId, NodeId), String>> {
+pub async fn requirements(placer: &Arc<Placer>) -> NestResult<HashMap<(FileId, NodeId), String>> {
     Ok(requirements_and_gone(placer).await?.0)
 }
 
 /// `requirements`, and the rules passed over because what they name is
 /// gone (they hold nothing; one such rule must not fail every plan).
 pub async fn requirements_and_gone(
-    placer: &Placer,
+    placer: &Arc<Placer>,
 ) -> NestResult<(HashMap<(FileId, NodeId), String>, Vec<String>)> {
     let stores: Vec<String> = placer
         .archive_stores()?
         .into_iter()
         .map(|(_, n, _)| n)
         .collect();
-    let mut required_by = HashMap::new();
+    // Each rule's hosts, and what it selects.
+    let mut wanted = Vec::new();
     let mut gone = Vec::new();
     for (rname, spec, _) in placer.rules()? {
         let hosts: Vec<String> = spec
@@ -326,25 +329,34 @@ pub async fn requirements_and_gone(
             gone.push(rname);
             continue;
         };
-        for h in placer.resolve_places(&hosts)? {
-            for e in &m.entries {
-                required_by
-                    .entry((e.file, h.node))
-                    .or_insert_with(|| rname.clone());
+        wanted.push((rname, placer.resolve_places(&hosts)?, m));
+    }
+    let me = placer.clone();
+    let required_by = blocking(move || {
+        let mut required_by = HashMap::new();
+        for (rname, hosts, m) in wanted {
+            for h in hosts {
+                for e in &m.entries {
+                    required_by
+                        .entry((e.file, h.node))
+                        .or_insert_with(|| rname.clone());
+                }
             }
         }
-    }
-    // The rule built in: small hub files stay on every fabric host.
-    let fabric = placer.fabric_hosts()?;
-    for f in placer.small_held()? {
-        for s in f.stores {
-            if s.host().is_some_and(|h| fabric.contains(&h)) {
-                required_by
-                    .entry((f.file, NodeId(s.0)))
-                    .or_insert_with(|| crate::small::RULE.to_string());
+        // The rule built in: small hub files stay on every fabric host.
+        let fabric = me.fabric_hosts()?;
+        for f in me.small_held()? {
+            for s in f.stores {
+                if s.host().is_some_and(|h| fabric.contains(&h)) {
+                    required_by
+                        .entry((f.file, NodeId(s.0)))
+                        .or_insert_with(|| crate::small::RULE.to_string());
+                }
             }
         }
-    }
+        Ok(required_by)
+    })
+    .await?;
     Ok((required_by, gone))
 }
 
@@ -373,7 +385,11 @@ struct World {
 }
 
 impl World {
-    async fn gather(placer: &Placer, archives: &[String], usage_days: u64) -> NestResult<World> {
+    async fn gather(
+        placer: &Arc<Placer>,
+        archives: &[String],
+        usage_days: u64,
+    ) -> NestResult<World> {
         let now_ms = nest_data::usage::now_ms();
         let status = placer.status().await?;
         let nodes = placer.nodes()?;
@@ -417,7 +433,8 @@ impl World {
             }
         }
         let (required_by, gone_rules) = requirements_and_gone(placer).await?;
-        let (copies_on, count, created_ms) = collect_copies(placer)?;
+        let me = placer.clone();
+        let (copies_on, count, created_ms) = blocking(move || collect_copies(&me)).await?;
         let usage = if usage_days > 0 {
             placer
                 .usage(now_ms.saturating_sub(usage_days * DAY_MS))
@@ -627,13 +644,15 @@ fn scope(placer: &Placer, names: &[String]) -> NestResult<Vec<NodeId>> {
     })
 }
 
-/// Build a plan for `goal`.
-pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
+/// Build a plan for `goal`: gather what it needs, then compute, which can
+/// take long with many files, on a blocking thread.
+pub async fn make(placer: &Arc<Placer>, goal: Goal) -> NestResult<Plan> {
+    let me = placer.clone();
     match &goal {
         Goal::Free { free, archives } => {
             let w = World::gather(placer, archives, nest_data::usage::KEEP_DAYS).await?;
             let free = free.clone();
-            make_free(placer, w, goal, &free)
+            blocking(move || make_free(&me, w, goal, &free)).await
         }
         Goal::Tidy {
             days,
@@ -643,7 +662,7 @@ pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
             let days = (*days).clamp(1, nest_data::usage::KEEP_DAYS);
             let nodes = scope(placer, hosts)?;
             let w = World::gather(placer, archives, days).await?;
-            Ok(make_tidy(w, goal.clone(), days, &nodes))
+            blocking(move || Ok(make_tidy(w, goal, days, &nodes))).await
         }
         Goal::Speedup {
             days,
@@ -655,7 +674,7 @@ pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
             let nodes = scope(placer, hosts)?;
             let w = World::gather(placer, &[], days).await?;
             let (min, keep) = (*min_remote_bytes, *keep_free);
-            make_speedup(placer, w, goal, days, &nodes, min, keep)
+            blocking(move || make_speedup(&me, w, goal, days, &nodes, min, keep)).await
         }
         Goal::Consolidate {
             selector,
@@ -666,7 +685,7 @@ pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
             let m = placer.manifest(&sel).await?;
             let w = World::gather(placer, &[], nest_data::usage::KEEP_DAYS).await?;
             let host = host.clone();
-            make_consolidate(placer, w, goal.clone(), &m, host.as_deref())
+            blocking(move || make_consolidate(&me, w, goal, &m, host.as_deref())).await
         }
         Goal::Place {
             selector,
@@ -685,7 +704,8 @@ pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
                     w.host(*n)
                 )));
             }
-            make_place(w, goal.clone(), &m, targets, *factor, *by_speed)
+            let (factor, by_speed) = (*factor, *by_speed);
+            blocking(move || make_place(w, goal, &m, targets, factor, by_speed)).await
         }
         Goal::Offgrid {
             selector,
@@ -711,7 +731,8 @@ pub async fn make(placer: &Placer, goal: Goal) -> NestResult<Plan> {
                     w.host(*n)
                 )));
             }
-            make_offgrid(w, goal.clone(), &m, picked, *spread)
+            let spread = *spread;
+            blocking(move || make_offgrid(w, goal, &m, picked, spread)).await
         }
     }
 }

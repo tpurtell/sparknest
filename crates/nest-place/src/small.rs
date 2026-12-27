@@ -105,12 +105,7 @@ impl Placer {
     /// The files the rule covers, with where their copies are.
     /// Goes over the whole hub: only from a blocking thread.
     pub(crate) fn small_held(&self) -> NestResult<Vec<HeldFile>> {
-        let limit = self.small_limit()?;
-        let c = self.conn()?;
-        match query::resolve(&c, HUB.as_bytes()).map_err(sql)? {
-            Some(hub) if limit > 0 => query::small_files(&c, hub, limit).map_err(sql),
-            _ => Ok(Vec::new()),
-        }
+        held_in(&self.conn()?, self.small_limit()?)
     }
 
     pub(crate) fn fabric_hosts(&self) -> NestResult<HashSet<NodeId>> {
@@ -122,15 +117,14 @@ impl Placer {
             .collect())
     }
 
-    pub(crate) async fn small_kept(self: &Arc<Self>) -> NestResult<Kept> {
-        let me = self.clone();
-        blocking(move || {
-            Ok(Kept {
-                files: me.small_held()?.into_iter().map(|f| f.file).collect(),
-                fabric: me.fabric_hosts()?,
-            })
-        })
-        .await
+    pub(crate) async fn small_kept(&self) -> NestResult<Kept> {
+        let (limit, fabric) = (self.small_limit()?, self.fabric_hosts()?);
+        let files = self
+            .vfs()
+            .data()
+            .walk(move |c| Ok(held_in(c, limit)?.into_iter().map(|f| f.file).collect()))
+            .await?;
+        Ok(Kept { files, fabric })
     }
 
     /// The hosts a live copy can be read through: its host, or an
@@ -530,21 +524,24 @@ fn answering(status: &[NodeStatus]) -> impl Iterator<Item = &NodeStatus> {
         .filter(|s| s.info.as_ref().is_some_and(|i| i.serving))
 }
 
+/// The files of up to `limit` bytes in the hub, with where their copies are.
+fn held_in(c: &rusqlite::Connection, limit: u64) -> NestResult<Vec<HeldFile>> {
+    match query::resolve(c, HUB.as_bytes()).map_err(sql)? {
+        Some(hub) if limit > 0 => query::small_files(c, hub, limit).map_err(sql),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Run `f`, which computes for long but waits for nothing, on a blocking
+/// thread, for the reason given at `DataNode::walk`. Never `block_on` in it:
+/// what it waits for may need a blocking thread itself, and with all of them
+/// taken neither would end.
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> NestResult<T> + Send + 'static,
 ) -> NestResult<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| NestError::Io(e.to_string()))?
-}
-
-/// Run an async function that also computes for long between its waits on a
-/// blocking thread, for the reason given at `DataNode::walk`.
-pub(crate) async fn aside<T: Send + 'static>(
-    f: impl Future<Output = NestResult<T>> + Send + 'static,
-) -> NestResult<T> {
-    let rt = tokio::runtime::Handle::current();
-    blocking(move || rt.block_on(f)).await
 }
 
 /// On the leader: after changes, and now and then, make the copies that

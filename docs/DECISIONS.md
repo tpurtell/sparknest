@@ -4524,9 +4524,16 @@ rules cost raptor its place as leader about twice a day (#1436), and
 through `DataNode::walk`: `with_reader` on a blocking thread. Selectors
 (`selector::resolve`), readiness, rules, replicate, evict, drain, adopt,
 `nest ls`, the hub's list, `nest rm` and backups use it. Plans compute for
-long between their waits, so the whole of one runs aside (`small::aside`).
+long between their waits: they wait on the runtime, and only the parts that
+compute go to a blocking thread (`small::blocking`). Nothing there calls
+`block_on`: what it waits for may need a blocking thread too, and with all of
+them taken neither would end.
 Lookups of a single path stay where they are. The summary of a rule reuses
 the manifest the listing has just made.
+
+A walk is a wait, and a cancel can be confirmed during any wait. So a job asks
+whether it was cancelled right before it sends a copy's start or an eviction,
+the start under the lock with which it enters the host's part in its list.
 
 **Consequence.** Such a request takes as long as before, but nothing waits
 for it. A request that is dropped still finishes its walk. The test

@@ -3,6 +3,17 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — A cancelled job removes nothing more (after 0.11.0; #1375, ADR-120)
+
+Fixed: a cancelled offload or plan could go on removing copies. The cancel
+was confirmed, but an offload still went on from host to host, and a plan
+finished its step. A job now asks again right before it sends anything that
+starts or removes copies, and so does an import that spreads files. An
+eviction a host is already working on runs to its end. The result of a
+cancelled offload or plan says how many copies were removed on which host.
+No data was lost by this: an offload removes copies only once the archive has
+every file, and no host removes a last copy. 0.10.3 and 0.11.0 have the fault.
+
 ## 2026-12-27 — No walk on the runtime's threads (after 0.11.0; #1436, ADR-120)
 
 Requests that go over a tree, all links or all copies no longer run on the
@@ -189,6 +200,11 @@ stays in `pre-refound-*` or `pre-join-*`.
 
 Known limits:
 
+- Cancelling an offload or a plan that already removes copies does not stop it
+  at once: an offload can still remove the copies on the remaining hosts, a
+  plan those of its current step, although the cancel was confirmed. Every
+  file stays available, but may have to be copied back. 0.10.3 has the same
+  fault; fixed in the next version.
 - After a power cut on all hosts, off-grid hosts (no vote) stay outside the
   re-founded cluster, and a restart does not help (#1422). 0.10.3 has the same
   fault. Run on a running fabric host, once for each off-grid host:

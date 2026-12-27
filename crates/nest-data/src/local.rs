@@ -146,6 +146,10 @@ pub struct DataNode {
     /// Tests: run before a lost copy is retired.
     #[cfg(debug_assertions)]
     pub before_retire: nest_store::Hook,
+    /// Tests: run by the next `walk` whose closure has this text in its type
+    /// name, on its blocking thread, before it reads anything.
+    #[cfg(debug_assertions)]
+    pub before_walk: Mutex<Option<(&'static str, nest_store::Hook)>>,
     /// Tests: how many of the next `try_writing` fail.
     #[cfg(debug_assertions)]
     pub failing_reads: AtomicU64,
@@ -274,6 +278,8 @@ impl DataNode {
             starting: Mutex::new(Some(starting)),
             #[cfg(debug_assertions)]
             before_retire: Default::default(),
+            #[cfg(debug_assertions)]
+            before_walk: Default::default(),
             #[cfg(debug_assertions)]
             failing_reads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -637,10 +643,21 @@ impl DataNode {
         f: impl FnOnce(&rusqlite::Connection) -> NestResult<T> + Send + 'static,
     ) -> NestResult<T> {
         let me = self.clone();
-        tokio::task::spawn_blocking(move || me.with_reader(|c| Ok(f(c))))
-            .await
-            .map_err(|e| NestError::Io(e.to_string()))?
-            .map_err(|e| NestError::Io(format!("metadata: {e}")))?
+        #[cfg(debug_assertions)]
+        let hook = self
+            .before_walk
+            .lock()
+            .take_if(|(name, _)| std::any::type_name_of_val(&f).contains(*name));
+        tokio::task::spawn_blocking(move || {
+            #[cfg(debug_assertions)]
+            if let Some(h) = hook.and_then(|(_, h)| h.0.lock().unwrap().take()) {
+                h();
+            }
+            me.with_reader(|c| Ok(f(c)))
+        })
+        .await
+        .map_err(|e| NestError::Io(e.to_string()))?
+        .map_err(|e| NestError::Io(format!("metadata: {e}")))?
     }
 
     /// The in-memory part of `servable`: lease held, not fenced. For
