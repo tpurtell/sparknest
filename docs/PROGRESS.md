@@ -3,6 +3,23 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — Version 0.11.1, unreleased: release notes
+
+- **Faster push from a host's own disks:** a source keeps its read buffers
+  for the whole load (#1432). 7.0 GB/s from raptor's D3 in a test without an
+  engine, 3.5 to 4.7 before.
+- **Power cuts:** off-grid hosts come back by themselves (#1422);
+  `cluster.members` in `node.toml` follows `nest cluster remove` and
+  `sync-configs`, with a warning at startup if it differs (#1429).
+- **Requests over the whole tree** no longer hold up heartbeats (#1436).
+- **Jobs:** a cancelled offload or plan removes nothing more (#1375).
+- **Reads:** a short shared ping before a read fails at once after an outage
+  (#1420).
+
+0.11.0 and 0.11.1 can run together in one cluster; the schema version stays 4.
+Until all voters run 0.11.1, a re-found seeded by a host on 0.11.0 still
+needs `nest cluster add --offgrid` for the off-grid hosts.
+
 ## 2026-12-27 — A cancelled job removes nothing more (after 0.11.0; #1375, ADR-120)
 
 Fixed: a cancelled offload or plan could go on removing copies. The cancel
