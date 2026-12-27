@@ -24,6 +24,7 @@ tempfile.workspace = true
 anyhow.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
+nix = { workspace = true, features = ["resource"] }
 
 [dev-dependencies]
 tikv-jemallocator.workspace = true
