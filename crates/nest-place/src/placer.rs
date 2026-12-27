@@ -4538,10 +4538,12 @@ impl Placer {
         )
     }
 
-    /// Current committed voters with their names, fabric addresses, and any
-    /// recorded LAN addresses (`lan@<id>`), sorted by node id.
+    /// Current committed, applied, non-joint voters with their names, fabric
+    /// addresses, and any recorded LAN addresses (`lan@<id>`), sorted by node
+    /// id. Refuses uncommitted, unapplied, or joint memberships so callers
+    /// never persist an unsettled voter set into `node.toml` (#1429).
     pub fn voters(&self) -> NestResult<Vec<admin::VoterEntry>> {
-        let m = self.vfs.data().meta().metrics();
+        let voters = self.vfs.data().meta().committed_voters()?;
         let names: HashMap<NodeId, String> = self
             .nodes()?
             .into_iter()
@@ -4558,20 +4560,16 @@ impl Placer {
                 Some((n, nest_types::LanAddr::decode(v).to_string()))
             })
             .collect();
-        let mc = m.membership_config.membership();
-        let mut out: Vec<admin::VoterEntry> = mc
-            .voter_ids()
-            .filter_map(|id| {
-                let n = mc.get_node(&id)?;
-                Some(admin::VoterEntry {
-                    id,
-                    name: names
-                        .get(&NodeId(id))
-                        .cloned()
-                        .unwrap_or_else(|| format!("node{id}")),
-                    addr: n.addr.clone(),
-                    lan: lans.get(&NodeId(id)).cloned(),
-                })
+        let mut out: Vec<admin::VoterEntry> = voters
+            .into_iter()
+            .map(|(id, addr)| admin::VoterEntry {
+                id,
+                name: names
+                    .get(&NodeId(id))
+                    .cloned()
+                    .unwrap_or_else(|| format!("node{id}")),
+                addr,
+                lan: lans.get(&NodeId(id)).cloned(),
             })
             .collect();
         out.sort_by_key(|v| v.id);

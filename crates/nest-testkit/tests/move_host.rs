@@ -685,3 +685,308 @@ fn move_host_script_sync_configs_delegates_to_nest_cli() {
     assert_eq!(stdout.trim(), "called: cluster sync-configs");
     assert!(stderr.contains("rhea"), "stderr={stderr}");
 }
+
+/// When `barrier().await` fails, `POST /v1/cluster/sync-configs` fails without
+/// touching `node.toml`, and `POST /v1/cluster/remove` (after Raft membership
+/// removal succeeds) reports that the host was removed, `node.toml` was not
+/// updated, and `nest cluster sync-configs` is needed — without touching
+/// `node.toml` (#1429).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_sync_configs_and_remove_fail_cleanly_when_barrier_fails() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.propose_deadline = Duration::from_secs(2);
+    let mut c = TestCluster::start_with_standby(4, tuning).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=4).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 4 && ns.iter().all(|h| h.name.starts_with('n')))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+
+    // Stop n4 (to be removed) and pick a surviving follower to serve the API.
+    c.stop(4).await;
+    let leader = c.wait_leader().await;
+    let follower = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("surviving follower");
+
+    let before: Vec<String> = [&cfg1, &cfg2, &cfg3]
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+
+    // Delay META RPCs from `follower` on every other surviving node so
+    // `barrier()` (`MetaReq::ReadIndex`) fails deterministically while Raft
+    // consensus (`service::RAFT`) and `change_membership` (`service::ADMIN`)
+    // stay healthy.
+    for id in [1u64, 2, 3] {
+        if id != follower {
+            c.node(id).rpc.filter().slow(
+                NodeId(follower),
+                nest_rpc::service::META,
+                Duration::from_secs(30),
+            );
+        }
+    }
+
+    // 1. `POST /v1/cluster/sync-configs` must fail without touching node.toml.
+    let (status, resp) = post_api(
+        &c.node_config(follower).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 503, "expected 503 on barrier failure, got {resp}");
+    for (p, want) in [&cfg1, &cfg2, &cfg3].iter().zip(&before) {
+        assert_eq!(
+            std::fs::read_to_string(p).unwrap(),
+            *want,
+            "{} must be untouched after sync-configs barrier failure",
+            p.display()
+        );
+    }
+
+    // 2. `POST /v1/cluster/remove` removes n4 from Raft, then hits the failing
+    // barrier: it must report that n4 was removed, node.toml was not updated,
+    // and `nest cluster sync-configs` is needed, leaving node.toml untouched.
+    let (status, resp) = post_api(
+        &c.node_config(follower).api_socket(),
+        "/v1/cluster/remove",
+        &serde_json::json!({ "host": "n4", "forget_copies": false }),
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "expected 503 on remove barrier failure, got {resp}"
+    );
+    let err = resp["error"].as_str().unwrap_or("");
+    assert!(err.contains("removed n4 from the cluster"), "{resp}");
+    assert!(err.contains("node.toml was not updated"), "{resp}");
+    assert!(err.contains("nest cluster sync-configs"), "{resp}");
+    assert_eq!(
+        voters(&c),
+        [1, 2, 3],
+        "n4 must actually be removed from Raft"
+    );
+    for (p, want) in [&cfg1, &cfg2, &cfg3].iter().zip(&before) {
+        assert_eq!(
+            std::fs::read_to_string(p).unwrap(),
+            *want,
+            "{} must be untouched after remove barrier failure",
+            p.display()
+        );
+    }
+
+    // 3. Clearing the META delay allows `nest cluster sync-configs` to finish
+    // updating every surviving node.toml cleanly.
+    for id in [1u64, 2, 3] {
+        c.node(id).rpc.filter().unblock_all();
+    }
+    let (status, resp) = post_api(
+        &c.node_config(follower).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected recovery response: {resp}");
+    for p in [&cfg1, &cfg2, &cfg3] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(p).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(
+            ids,
+            [1, 2, 3],
+            "{} should now reflect [1, 2, 3]",
+            p.display()
+        );
+    }
+}
+
+/// `Placer::voters()` and the sync path refuse both (a) a committed, applied
+/// joint membership (`get_joint_config().len() > 1`) and (b) an uncommitted /
+/// unapplied membership (`mem_log_id > last_applied`), leaving `node.toml`
+/// untouched (#1429).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn voters_and_sync_configs_refuse_joint_and_uncommitted_membership() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.propose_deadline = Duration::from_secs(2);
+    // Keep the background leadership task from auto-flattening our intentional
+    // joint membership before we assert on it.
+    tuning.handoff.check_every = Duration::from_secs(60);
+    let mut c = TestCluster::start_with_standby(3, tuning).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 3 && ns.iter().all(|h| h.name.starts_with('n')))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+    let before: Vec<String> = [&cfg1, &cfg2, &cfg3]
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+
+    let leader = c.wait_leader().await;
+    let observed = c.node(leader).meta.metrics().membership_config;
+    let existing_nodes: BTreeMap<u64, openraft::BasicNode> = observed
+        .membership()
+        .nodes()
+        .map(|(id, n)| (*id, n.clone()))
+        .collect();
+
+    // (a) Committed, applied JOINT membership [{1, 2, 3}, {1, 2}]: quorum is
+    // healthy so barrier() succeeds, yet voters() and sync-configs MUST refuse.
+    let joint = openraft::Membership::new(
+        vec![BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2])],
+        existing_nodes.clone(),
+    )
+    .unwrap();
+    let written = c
+        .node(leader)
+        .meta
+        .raft()
+        .append_membership(joint, openraft::EntryPayload::Blank, [])
+        .await
+        .unwrap();
+    c.node(leader)
+        .meta
+        .wait_applied(written.log_id.index())
+        .await
+        .unwrap();
+    let m = c.node(leader).meta.metrics();
+    assert_eq!(m.membership_config, m.committed_membership_config);
+    assert_eq!(m.membership_config.membership().get_joint_config().len(), 2);
+    assert!(
+        m.membership_config.log_id().unwrap().index() <= m.last_applied.unwrap().index(),
+        "joint membership should be applied: {m:?}"
+    );
+
+    let err = c.node(leader).placer.voters().unwrap_err();
+    assert!(matches!(err, NestError::Busy(_)), "got {err:?}");
+    assert!(err.to_string().contains("joint"), "{err}");
+
+    let (status, resp) = post_api(
+        &c.node_config(leader).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 409, "expected 409 for joint membership, got {resp}");
+    assert!(
+        resp["error"].as_str().unwrap_or("").contains("joint"),
+        "{resp}"
+    );
+    for (p, want) in [&cfg1, &cfg2, &cfg3].iter().zip(&before) {
+        assert_eq!(
+            std::fs::read_to_string(p).unwrap(),
+            *want,
+            "{} must be untouched under joint membership",
+            p.display()
+        );
+    }
+
+    // Return to uniform {1, 2, 3} before testing uncommitted uniform membership.
+    let uniform =
+        openraft::Membership::new(vec![BTreeSet::from([1, 2, 3])], existing_nodes.clone()).unwrap();
+    c.node(leader)
+        .meta
+        .raft()
+        .append_membership(uniform, openraft::EntryPayload::Blank, [])
+        .await
+        .unwrap();
+
+    // (b) Uncommitted, unapplied UNIFORM membership {1, 2, 3, 4}: add an
+    // unreachable learner 4, partition all nodes so no quorum exists and no
+    // election can supersede `leader`, then append single-step uniform
+    // {1, 2, 3, 4} to `leader`'s log.
+    let ghost = openraft::BasicNode {
+        addr: "127.0.0.1:1".into(),
+    };
+    c.node(leader)
+        .meta
+        .raft()
+        .add_learner(4, ghost.clone(), false)
+        .await
+        .unwrap();
+    let mut with_four = existing_nodes;
+    with_four.insert(4, ghost);
+    let uncommitted_uniform =
+        openraft::Membership::new(vec![BTreeSet::from([1, 2, 3, 4])], with_four).unwrap();
+
+    for a in 1..=3 {
+        for b in 1..=3 {
+            if a != b {
+                c.node(a).rpc.filter().block(NodeId(b));
+            }
+        }
+    }
+    let raft = c.node(leader).meta.raft().clone();
+    let pending = tokio::spawn(async move {
+        raft.append_membership(uncommitted_uniform, openraft::EntryPayload::Blank, [])
+            .await
+    });
+    c.eventually(
+        "uncommitted membership appended",
+        Duration::from_secs(5),
+        |c| {
+            let m = c.node(leader).meta.metrics();
+            m.membership_config.membership().voter_ids().any(|v| v == 4)
+        },
+    )
+    .await;
+
+    let m = c.node(leader).meta.metrics();
+    assert_eq!(m.membership_config.membership().get_joint_config().len(), 1);
+    assert_ne!(m.membership_config, m.committed_membership_config);
+    assert!(
+        m.membership_config.log_id().unwrap().index() > m.last_applied.unwrap().index(),
+        "expected mem_log_id > last_applied, got {m:?}"
+    );
+
+    let err = c.node(leader).placer.voters().unwrap_err();
+    assert!(matches!(err, NestError::Busy(_)), "got {err:?}");
+    let err = c.node(leader).placer.sync_voters().await.unwrap_err();
+    assert!(matches!(err, NestError::Busy(_)), "got {err:?}");
+    let (status, resp) = post_api(
+        &c.node_config(leader).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_ne!(
+        status, 200,
+        "sync-configs must refuse uncommitted membership: {resp}"
+    );
+    for (p, want) in [&cfg1, &cfg2, &cfg3].iter().zip(&before) {
+        assert_eq!(
+            std::fs::read_to_string(p).unwrap(),
+            *want,
+            "{} must be untouched under uncommitted membership",
+            p.display()
+        );
+    }
+
+    pending.abort();
+    for id in 1..=3 {
+        c.node(id).rpc.filter().unblock_all();
+    }
+}

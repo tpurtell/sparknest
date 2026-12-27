@@ -595,6 +595,13 @@ impl MetaNode {
         self.raft.metrics().borrow_watched().clone()
     }
 
+    /// Committed, applied, non-joint `(node_id, addr)` voters from this node's
+    /// current Raft metrics (#1429). Refuses uncommitted, unapplied, missing
+    /// log-id, empty, or joint configurations.
+    pub fn committed_voters(&self) -> Result<Vec<(u64, String)>, NestError> {
+        committed_voters_from_metrics(&self.metrics())
+    }
+
     pub fn leader(&self) -> Option<NodeId> {
         self.raft
             .metrics()
@@ -1021,6 +1028,58 @@ impl MetaNode {
     }
 }
 
+/// Extract committed, applied, non-joint `(node_id, addr)` voters from a
+/// Raft metrics snapshot (#1429). Refuses uncommitted, unapplied, missing
+/// log-id, empty, or joint configurations so callers never persist an
+/// unsettled voter set into `node.toml`.
+pub fn committed_voters_from_metrics(m: &Metrics) -> Result<Vec<(u64, String)>, NestError> {
+    if m.membership_config != m.committed_membership_config {
+        return Err(NestError::Busy(
+            "cluster membership change is uncommitted; retry once it settles".into(),
+        ));
+    }
+    let Some(mem_log_id) = m.membership_config.log_id() else {
+        return Err(NestError::Unavailable(
+            "cluster membership has no committed log id yet".into(),
+        ));
+    };
+    let Some(applied) = m.last_applied else {
+        return Err(NestError::Unavailable(
+            "cluster membership has not been applied locally yet".into(),
+        ));
+    };
+    if mem_log_id.index() > applied.index() {
+        return Err(NestError::Busy(format!(
+            "cluster membership at log index {} is not applied yet (last_applied {}); retry once it settles",
+            mem_log_id.index(),
+            applied.index()
+        )));
+    }
+    let membership = m.membership_config.membership();
+    let joint = membership.get_joint_config();
+    if joint.len() > 1 {
+        return Err(NestError::Busy(
+            "cluster membership is in a joint configuration; retry once the membership change finishes"
+                .into(),
+        ));
+    }
+    let Some(voters) = joint.first().filter(|vs| !vs.is_empty()) else {
+        return Err(NestError::Unavailable(
+            "cluster membership has no committed voters".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(voters.len());
+    for &id in voters {
+        let Some(node) = membership.get_node(&id) else {
+            return Err(NestError::Unavailable(format!(
+                "committed voter {id} is missing node metadata in cluster membership"
+            )));
+        };
+        out.push((id, node.addr.clone()));
+    }
+    Ok(out)
+}
+
 #[allow(dead_code)]
 fn _assert_send(n: &MetaNode) -> impl Send + '_ {
     n.propose(Command::Batch(vec![]))
@@ -1029,3 +1088,140 @@ fn _assert_send(n: &MetaNode) -> impl Send + '_ {
 pub type Membership = openraft::Membership<u64, BasicNode>;
 pub type Metrics = openraft::RaftMetrics<TypeConfig>;
 pub type TC = TypeConfig;
+
+#[cfg(test)]
+mod committed_voters_tests {
+    use super::*;
+    use openraft::alias::StoredMembershipOf;
+
+    fn log_id(term: u64, node: u64, index: u64) -> crate::LogId {
+        crate::LogId::new(*crate::Vote::new_committed(term, node).leader_id(), index)
+    }
+
+    fn nodes(ids: &[u64]) -> BTreeMap<u64, BasicNode> {
+        ids.iter()
+            .map(|&id| {
+                (
+                    id,
+                    BasicNode {
+                        addr: format!("10.55.0.{id}:7400"),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn stored(
+        id: Option<crate::LogId>,
+        configs: Vec<BTreeSet<u64>>,
+        all: &[u64],
+    ) -> Arc<StoredMembershipOf<TypeConfig>> {
+        let m = Membership::new(configs, nodes(all)).unwrap();
+        Arc::new(StoredMembershipOf::<TypeConfig>::new(id, m))
+    }
+
+    #[test]
+    fn committed_voters_accepts_committed_applied_uniform_membership() {
+        let mut m = Metrics::new_initial(1);
+        let mem = stored(
+            Some(log_id(1, 1, 5)),
+            vec![BTreeSet::from([1, 2, 3])],
+            &[1, 2, 3, 4],
+        );
+        m.membership_config = mem.clone();
+        m.committed_membership_config = mem;
+        m.last_applied = Some(log_id(1, 1, 5));
+
+        assert_eq!(
+            committed_voters_from_metrics(&m).unwrap(),
+            vec![
+                (1, "10.55.0.1:7400".into()),
+                (2, "10.55.0.2:7400".into()),
+                (3, "10.55.0.3:7400".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn committed_voters_refuses_joint_membership() {
+        let mut m = Metrics::new_initial(1);
+        let joint = stored(
+            Some(log_id(1, 1, 6)),
+            vec![BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2, 4])],
+            &[1, 2, 3, 4],
+        );
+        m.membership_config = joint.clone();
+        m.committed_membership_config = joint;
+        m.last_applied = Some(log_id(1, 1, 6));
+
+        let err = committed_voters_from_metrics(&m).unwrap_err();
+        assert!(
+            matches!(err, NestError::Busy(_)),
+            "expected Busy, got {err:?}"
+        );
+        assert!(err.to_string().contains("joint"), "{err}");
+    }
+
+    #[test]
+    fn committed_voters_refuses_uncommitted_and_unapplied_membership() {
+        // 1. Effective membership differs from committed membership.
+        let mut uncommitted = Metrics::new_initial(1);
+        uncommitted.committed_membership_config = stored(
+            Some(log_id(1, 1, 4)),
+            vec![BTreeSet::from([1, 2, 3])],
+            &[1, 2, 3],
+        );
+        uncommitted.membership_config = stored(
+            Some(log_id(1, 1, 5)),
+            vec![BTreeSet::from([1, 2, 3, 4])],
+            &[1, 2, 3, 4],
+        );
+        uncommitted.last_applied = Some(log_id(1, 1, 4));
+        let err = committed_voters_from_metrics(&uncommitted).unwrap_err();
+        assert!(matches!(err, NestError::Busy(_)), "got {err:?}");
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+
+        // 2. Membership log_id is ahead of last_applied.
+        let mut unapplied = Metrics::new_initial(1);
+        let mem = stored(
+            Some(log_id(1, 1, 8)),
+            vec![BTreeSet::from([1, 2, 3])],
+            &[1, 2, 3],
+        );
+        unapplied.membership_config = mem.clone();
+        unapplied.committed_membership_config = mem;
+        unapplied.last_applied = Some(log_id(1, 1, 7));
+        let err = committed_voters_from_metrics(&unapplied).unwrap_err();
+        assert!(matches!(err, NestError::Busy(_)), "got {err:?}");
+        assert!(err.to_string().contains("not applied"), "{err}");
+
+        // 3. last_applied is None.
+        let mut no_applied = unapplied.clone();
+        no_applied.last_applied = None;
+        let err = committed_voters_from_metrics(&no_applied).unwrap_err();
+        assert!(matches!(err, NestError::Unavailable(_)), "got {err:?}");
+        assert!(err.to_string().contains("not been applied"), "{err}");
+
+        // 4. membership_config.log_id() is None.
+        let mut no_log_id = Metrics::new_initial(1);
+        let mem = stored(None, vec![BTreeSet::from([1, 2, 3])], &[1, 2, 3]);
+        no_log_id.membership_config = mem.clone();
+        no_log_id.committed_membership_config = mem;
+        no_log_id.last_applied = Some(log_id(1, 1, 1));
+        let err = committed_voters_from_metrics(&no_log_id).unwrap_err();
+        assert!(matches!(err, NestError::Unavailable(_)), "got {err:?}");
+        assert!(err.to_string().contains("no committed log id"), "{err}");
+
+        // 5. Empty voter set.
+        let mut empty = Metrics::new_initial(1);
+        let mem = Arc::new(StoredMembershipOf::<TypeConfig>::new(
+            Some(log_id(1, 1, 1)),
+            Membership::default(),
+        ));
+        empty.membership_config = mem.clone();
+        empty.committed_membership_config = mem;
+        empty.last_applied = Some(log_id(1, 1, 1));
+        let err = committed_voters_from_metrics(&empty).unwrap_err();
+        assert!(matches!(err, NestError::Unavailable(_)), "got {err:?}");
+    }
+}

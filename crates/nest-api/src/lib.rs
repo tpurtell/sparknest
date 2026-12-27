@@ -94,6 +94,7 @@ pub(crate) fn ui_id() -> &'static str {
     })
 }
 
+#[derive(Debug)]
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl From<NestError> for ApiError {
@@ -1805,6 +1806,65 @@ fn unconfirmed_copies_prompt_recovery() {
     assert!(!message.contains("remove") && !message.contains("last copy"));
 }
 
+fn remove_sync_error(host: &str, forgot: Option<u64>, err: NestError) -> ApiError {
+    let ApiError(code, reason) = ApiError::from(err);
+    let removed = match forgot {
+        Some(n) => format!("removed {host} (forgot {n} copies) from the cluster"),
+        None => format!("removed {host} from the cluster"),
+    };
+    ApiError(
+        code,
+        format!(
+            "{removed}, but node.toml was not updated ({reason}); run `nest cluster sync-configs`"
+        ),
+    )
+}
+
+async fn finish_remove_voter_sync<B, BFut, S, SFut>(
+    host: &str,
+    forgot: Option<u64>,
+    was_voter: bool,
+    barrier: B,
+    sync_voters: S,
+) -> Result<(Vec<String>, Vec<(String, String)>), ApiError>
+where
+    B: FnOnce() -> BFut,
+    BFut: std::future::Future<Output = nest_types::NestResult<()>>,
+    S: FnOnce() -> SFut,
+    SFut:
+        std::future::Future<Output = nest_types::NestResult<(Vec<String>, Vec<(String, String)>)>>,
+{
+    if !was_voter {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if let Err(e) = barrier().await {
+        return Err(remove_sync_error(host, forgot, e));
+    }
+    sync_voters()
+        .await
+        .map_err(|e| remove_sync_error(host, forgot, e))
+}
+
+async fn run_sync_configs<B, BFut, S, SFut>(barrier: B, sync_voters: S) -> R<serde_json::Value>
+where
+    B: FnOnce() -> BFut,
+    BFut: std::future::Future<Output = nest_types::NestResult<()>>,
+    S: FnOnce() -> SFut,
+    SFut:
+        std::future::Future<Output = nest_types::NestResult<(Vec<String>, Vec<(String, String)>)>>,
+{
+    barrier().await?;
+    let (node_toml_updated, node_toml_unreachable) = sync_voters().await?;
+    let unreachable_json: Vec<serde_json::Value> = node_toml_unreachable
+        .into_iter()
+        .map(|(host, reason)| json!({ "host": host, "reason": reason }))
+        .collect();
+    Ok(Json(json!({
+        "node_toml_updated": node_toml_updated,
+        "node_toml_unreachable": unreachable_json,
+    })))
+}
+
 async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<serde_json::Value> {
     let h = api
         .placer
@@ -1817,6 +1877,7 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
         ));
     }
     let mut forgot = json!(null);
+    let mut forgot_count = None;
     if r.forget_copies {
         let (retired, kept) = api.placer.forget_copies(&h).await?;
         if let Some(first) = kept.first() {
@@ -1829,16 +1890,18 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
             return Err(bad(kept_copies_message(kept.len(), &label)));
         }
         forgot = json!(retired);
+        forgot_count = Some(retired);
     }
-    let was_voter = api
-        .vfs
-        .data()
-        .meta()
-        .metrics()
+    let m = api.vfs.data().meta().metrics();
+    let was_voter = m
         .membership_config
         .membership()
         .voter_ids()
-        .any(|v| v == h.node.0);
+        .any(|v| v == h.node.0)
+        || m.committed_membership_config
+            .membership()
+            .voter_ids()
+            .any(|v| v == h.node.0);
     api.placer
         .change_membership(nest_place::admin::MembershipChange::Remove { node: h.node })
         .await?;
@@ -1846,15 +1909,14 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
     if recorded_lan(&api, h.node)?.is_some() {
         record_lan(&api, h.node, None).await?;
     }
-    let (node_toml_updated, node_toml_unreachable) = if was_voter {
-        let _ = api.vfs.data().meta().barrier().await;
-        match api.placer.sync_voters().await {
-            Ok((u, r)) => (u, r),
-            Err(e) => (Vec::new(), vec![(api.host.clone(), e.to_string())]),
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (node_toml_updated, node_toml_unreachable) = finish_remove_voter_sync(
+        &h.name,
+        forgot_count,
+        was_voter,
+        || api.vfs.data().meta().barrier(),
+        || api.placer.sync_voters(),
+    )
+    .await?;
     let unreachable_json: Vec<serde_json::Value> = node_toml_unreachable
         .into_iter()
         .map(|(host, reason)| json!({ "host": host, "reason": reason }))
@@ -1868,16 +1930,132 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
 }
 
 async fn cluster_sync_configs(State(api): State<Api>) -> R<serde_json::Value> {
-    let _ = api.vfs.data().meta().barrier().await;
-    let (node_toml_updated, node_toml_unreachable) = api.placer.sync_voters().await?;
-    let unreachable_json: Vec<serde_json::Value> = node_toml_unreachable
-        .into_iter()
-        .map(|(host, reason)| json!({ "host": host, "reason": reason }))
-        .collect();
-    Ok(Json(json!({
-        "node_toml_updated": node_toml_updated,
-        "node_toml_unreachable": unreachable_json,
-    })))
+    run_sync_configs(
+        || api.vfs.data().meta().barrier(),
+        || api.placer.sync_voters(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod voter_sync_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn sync_configs_propagates_barrier_failure_without_syncing_voters() {
+        let synced = AtomicBool::new(false);
+        let err = run_sync_configs(
+            || async { Err(NestError::NoQuorum) },
+            || async {
+                synced.store(true, Ordering::SeqCst);
+                Ok((vec!["raptor".into()], vec![]))
+            },
+        )
+        .await
+        .expect_err("barrier failure must fail sync-configs");
+        assert!(
+            !synced.load(Ordering::SeqCst),
+            "must not sync after barrier failure"
+        );
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.1.contains("no metadata quorum"), "{}", err.1);
+    }
+
+    #[tokio::test]
+    async fn remove_reports_removed_and_sync_configs_needed_when_barrier_fails() {
+        let synced = AtomicBool::new(false);
+        let err = finish_remove_voter_sync(
+            "dodo",
+            None,
+            true,
+            || async { Err(NestError::NoQuorum) },
+            || async {
+                synced.store(true, Ordering::SeqCst);
+                Ok((vec!["raptor".into()], vec![]))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !synced.load(Ordering::SeqCst),
+            "must not sync after barrier failure"
+        );
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.1.contains("removed dodo from the cluster"), "{}", err.1);
+        assert!(err.1.contains("node.toml was not updated"), "{}", err.1);
+        assert!(err.1.contains("nest cluster sync-configs"), "{}", err.1);
+        assert!(err.1.contains("no metadata quorum"), "{}", err.1);
+
+        let err_forgot = finish_remove_voter_sync(
+            "dodo",
+            Some(3),
+            true,
+            || async { Err(NestError::Unavailable("leader timed out".into())) },
+            || async { Ok((vec![], vec![])) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_forgot.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err_forgot
+                .1
+                .contains("removed dodo (forgot 3 copies) from the cluster"),
+            "{}",
+            err_forgot.1
+        );
+        assert!(
+            err_forgot.1.contains("nest cluster sync-configs"),
+            "{}",
+            err_forgot.1
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reports_removed_and_sync_configs_needed_when_sync_voters_fails() {
+        let err = finish_remove_voter_sync(
+            "emu",
+            None,
+            true,
+            || async { Ok(()) },
+            || async {
+                Err(NestError::Busy(
+                    "cluster membership is in a joint configuration; retry once the membership change finishes".into(),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("removed emu from the cluster"), "{}", err.1);
+        assert!(err.1.contains("node.toml was not updated"), "{}", err.1);
+        assert!(err.1.contains("joint configuration"), "{}", err.1);
+        assert!(err.1.contains("nest cluster sync-configs"), "{}", err.1);
+    }
+
+    #[tokio::test]
+    async fn remove_of_non_voter_skips_barrier_and_voter_sync() {
+        let barrier_called = AtomicBool::new(false);
+        let synced = AtomicBool::new(false);
+        let res = finish_remove_voter_sync(
+            "kakapo",
+            None,
+            false,
+            || async {
+                barrier_called.store(true, Ordering::SeqCst);
+                Err(NestError::NoQuorum)
+            },
+            || async {
+                synced.store(true, Ordering::SeqCst);
+                Ok((vec![], vec![]))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, (Vec::new(), Vec::new()));
+        assert!(!barrier_called.load(Ordering::SeqCst));
+        assert!(!synced.load(Ordering::SeqCst));
+    }
 }
 
 #[derive(Deserialize)]

@@ -523,12 +523,35 @@ pub fn sync_voters_text(text: &str, voters: &[nest_place::admin::VoterEntry]) ->
     Ok(updated)
 }
 
+/// Process-wide lock serializing read-modify-write-rename updates to
+/// `node.toml` so overlapping syncs in one daemon cannot race or lose updates.
+static SYNC_VOTERS_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static SYNC_VOTERS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Removes the temporary file on drop unless disarmed after a successful
+/// `rename` onto the destination path.
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Atomically rewrite `cluster.members` in `path` to match `voters`, leaving
-/// the file untouched if unchanged or invalid (#1429). Syncs the temp file
-/// before renaming and syncs the parent directory after so a power cut cannot
+/// the file untouched if unchanged or invalid (#1429). Serializes overlapping
+/// syncs with a process-wide mutex, creates a unique temp file per call with
+/// `O_CREAT | O_EXCL`, syncs the temp file before renaming, and syncs the
+/// parent directory after so neither concurrent syncs nor a power cut can
 /// leave an empty or torn `node.toml`.
 pub fn sync_voters_file(path: &Path, voters: &[nest_place::admin::VoterEntry]) -> Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let _guard = SYNC_VOTERS_LOCK.lock();
     let current =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let updated = sync_voters_text(&current, voters)?;
@@ -544,23 +567,53 @@ pub fn sync_voters_file(path: &Path, voters: &[nest_place::admin::VoterEntry]) -
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("node.toml");
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let pid = std::process::id();
+
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = SYNC_VOTERS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce: u64 = rand::random();
+        let candidate = parent.join(format!(".{name}.tmp.{pid}.{seq}.{nonce:016x}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(ref p) = perms {
+            opts.mode(p.mode());
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                opened = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temp file for {}", path.display()));
+            }
+        }
+    }
+    let (tmp_path, mut f) = opened.ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to create unique temp file for {} after 64 attempts",
+            path.display()
+        )
+    })?;
+    let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
+
     let write_and_rename = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
         if let Some(p) = perms {
             f.set_permissions(p)?;
         }
         f.write_all(updated.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(&tmp_path, path)?;
+        // Temp file now lives at `path`; disarm cleanup before syncing `parent`.
+        tmp_guard.0 = None;
         std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     };
-    if let Err(e) = write_and_rename() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", path.display()));
-    }
+    write_and_rename().with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -911,5 +964,156 @@ members = [\n\
             },
         ];
         assert!(sync_voters_text(og_in, &no_lan).is_err());
+    }
+
+    #[test]
+    fn sync_voters_file_handles_overlapping_concurrent_syncs_without_corruption() {
+        use nest_place::admin::VoterEntry;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let initial = "# Header comment\n\
+[node]\n\
+id = 1\n\
+name = \"raptor\"\n\
+state_dir = \"/tmp/x\"\n\
+listen = \"0.0.0.0:7400\"\n\
+\n\
+[cluster]\n\
+name = \"sparknest\"\n\
+secret_file = \"/tmp/s\"\n\
+members = [\n\
+  { id = 1, name = \"raptor\", addr = \"10.55.0.22:7400\", lan = \"172.22.2.12:7400\" },\n\
+  { id = 2, name = \"ostrich\", addr = \"10.55.0.1:7400\", lanes = \"10.55.0.1:7402\", lan = \"172.22.2.1:7400\" },\n\
+  { id = 3, name = \"dodo\", addr = \"10.55.0.2:7400\", lan = \"172.22.2.2:7400\" },\n\
+]\n\
+\n\
+[fabric]\n\
+mode = \"auto\"\n";
+
+        let set_a = Arc::new(vec![
+            VoterEntry {
+                id: 1,
+                name: "raptor".into(),
+                addr: "10.55.0.22:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 2,
+                name: "ostrich".into(),
+                addr: "10.55.0.1:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 3,
+                name: "dodo".into(),
+                addr: "10.55.0.2:7400".into(),
+                lan: Some("172.22.2.2:7400".into()),
+            },
+        ]);
+        let set_b = Arc::new(vec![
+            VoterEntry {
+                id: 1,
+                name: "raptor".into(),
+                addr: "10.55.0.22:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 2,
+                name: "ostrich".into(),
+                addr: "10.55.0.1:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 8,
+                name: "kakapo".into(),
+                addr: "10.55.0.8:7400".into(),
+                lan: Some("172.22.2.7:7400".into()),
+            },
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("node.toml"));
+        std::fs::write(path.as_ref(), initial).unwrap();
+
+        let writers = 8usize;
+        let readers = 2usize;
+        let iters = 30usize;
+        let start = Arc::new(Barrier::new(writers + readers));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut writer_handles = Vec::with_capacity(writers);
+        for tid in 0..writers {
+            let p = path.clone();
+            let a = set_a.clone();
+            let b = set_b.clone();
+            let start = start.clone();
+            writer_handles.push(std::thread::spawn(move || {
+                start.wait();
+                for iter in 0..iters {
+                    let voters = if (tid + iter) % 2 == 0 { &a } else { &b };
+                    sync_voters_file(&p, voters)
+                        .unwrap_or_else(|e| panic!("writer {tid} iter {iter} failed: {e:#}"));
+                    // Every completed call leaves valid, non-truncated TOML on disk.
+                    let text = std::fs::read_to_string(&*p).unwrap();
+                    let cfg: Config = toml::from_str(&text)
+                        .unwrap_or_else(|e| panic!("corrupt node.toml after write: {e}\n{text}"));
+                    cfg.validate().unwrap();
+                    let ids: Vec<u64> = cfg.cluster.members.iter().map(|m| m.id.0).collect();
+                    assert!(
+                        ids == [1, 2, 3] || ids == [1, 2, 8],
+                        "unexpected member ids: {ids:?}"
+                    );
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::with_capacity(readers);
+        for _ in 0..readers {
+            let p = path.clone();
+            let start = start.clone();
+            let done = done.clone();
+            reader_handles.push(std::thread::spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    let text = std::fs::read_to_string(&*p).unwrap();
+                    let cfg: Config = toml::from_str(&text)
+                        .unwrap_or_else(|e| panic!("corrupt node.toml during read: {e}\n{text}"));
+                    cfg.validate().unwrap();
+                    assert!(text.starts_with("# Header comment\n"), "{text}");
+                    assert!(text.contains("[fabric]\nmode = \"auto\"\n"), "{text}");
+                    let ids: Vec<u64> = cfg.cluster.members.iter().map(|m| m.id.0).collect();
+                    assert!(
+                        ids == [1, 2, 3] || ids == [1, 2, 8],
+                        "unexpected concurrent member ids: {ids:?}"
+                    );
+                }
+            }));
+        }
+
+        for h in writer_handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for h in reader_handles {
+            h.join().unwrap();
+        }
+
+        // Final deterministic write converges cleanly and leaves zero temp files.
+        sync_voters_file(&path, &set_b).unwrap();
+        let final_cfg = Config::load(&path).unwrap();
+        let final_ids: Vec<u64> = final_cfg.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(final_ids, [1, 2, 8]);
+        assert_eq!(
+            final_cfg.cluster.members[1].lanes,
+            Some("10.55.0.1:7402".parse().unwrap())
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
     }
 }
