@@ -358,8 +358,8 @@ pub struct Coordinator {
 
 impl Coordinator {
     const OLD_DAEMON_FILES_NOTE: &str = "after the manifest went in Files batches \
-        (>128 KiB manifest requires sparknestd 0.11.2+; sparknestd 0.11.1 and earlier \
-        cannot decode Files requests)";
+        (if this host runs sparknestd 0.11.1 or earlier, it cannot read a file list \
+        over 128 KiB; install 0.11.2)";
 
     /// `timeout` bounds every call on the group's socket from the first
     /// send on (see [`Conn::set_timeout`]); [`Coordinator::set_timeout`]
@@ -448,7 +448,6 @@ impl Coordinator {
                 // before closing the socket, sending this Failed event first.
                 Event::Failed { reason, .. } => {
                     reason.starts_with("the coordinator closed its socket")
-                        || reason.starts_with("bad push request:")
                 }
                 Event::Refused(m) => {
                     let low = m.to_ascii_lowercase();
@@ -969,7 +968,7 @@ mod tests {
             })();
             let e = r.unwrap_err().to_string();
             assert!(
-                e.contains("Files") && e.contains("128 KiB") && e.contains("0.11.2+"),
+                e.contains("Files") && e.contains("128 KiB") && e.contains("0.11.2"),
                 "{tag}: {e}"
             );
             assert!(
@@ -999,10 +998,14 @@ mod tests {
                 reason: "rank 0 closed its socket".into(),
                 missing: Vec::new(),
             },
+            Event::Failed {
+                reason: "bad push request: bad frame".into(),
+                missing: Vec::new(),
+            },
         ] {
             a.send_event(&ev).unwrap();
             let err = g.start().unwrap_err().to_string();
-            assert!(!err.contains("0.11.2+"), "{err}");
+            assert!(!err.contains("0.11.2"), "{err}");
             assert!(!err.contains("Files batches"), "{err}");
             assert!(matches!(
                 a.next_request().unwrap(),

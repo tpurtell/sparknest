@@ -4565,10 +4565,13 @@ file ids continuing from `Create`'s, and is refused once the group has
 started (including when pipelined immediately behind `Start`). The client
 sends a manifest whose `Create` fits within `MAX_MSG` (128 KiB) unchanged,
 so older hubs keep working; a larger one goes as an empty `Create`
-followed by `Files` batches under `MAX_MSG`. When talking to sparknestd
-0.11.1 or earlier, which cannot decode `Files` and fails/closes the
-socket, the client surfaces an error naming `Files` batches, the >128 KiB
-manifest, and the sparknestd 0.11.2+ requirement.
+followed by `Files` batches under `MAX_MSG`. When the socket fails or closes after `Files`,
+the client appends a conditional note that if the host runs sparknestd
+0.11.1 or earlier it cannot read a file list over 128 KiB and should
+install 0.11.2. On the source side, `Vfs::push_open` opens live-store
+files directly rather than caching them in `serve_files` (which held up
+to 4,096 open descriptors for 2 s and hit `EMFILE` on 1,600-file
+manifests under default `RLIMIT_NOFILE = 1024`).
 
 **Alternatives.** Several hub groups per rank (each rank joins several
 groups with a ring each: every engine's copy loop multiplexes rings);
