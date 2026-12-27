@@ -572,6 +572,11 @@ async fn a_replication_survives_its_target_restarting() {
     })
     .await;
     let sel = Selector::parse("/data", "/hub").unwrap();
+    // 96 files one after the other, each 50 ms late: far from done when n3
+    // has stopped, on a busy machine too.
+    let late = Duration::from_millis(50);
+    let filter = n1.rpc.filter();
+    filter.slow(NodeId(3), nest_rpc::service::DATA, late);
     let job = n1
         .placer
         .replicate(sel, vec!["n3".into()], 1)

@@ -575,9 +575,16 @@ async fn a_lost_start_ends_no_other_part_and_the_next_pass_works() {
     let id = p.repair_small_files();
     tokio::time::sleep(Duration::from_millis(700)).await;
     slow(4, 11_000);
-    let j = wait_job(&c, id, Duration::from_secs(60)).await;
+    // Then n4 answers again: after three checks missed the pass would end for
+    // everyone, and on a busy machine the copies take longer than that.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    slow(4, 0);
+    let j = wait_job(&c, id, Duration::from_secs(120)).await;
     let why = j.error.clone().unwrap();
-    assert!(why.contains("n4"), "{why}");
+    assert!(
+        why.contains("n4") && !why.contains("stopped answering"),
+        "{why}"
+    );
     for n in ["n2", "n3"] {
         assert_eq!(j.hosts[n].done_files, 3000, "{:?}", j.hosts);
     }

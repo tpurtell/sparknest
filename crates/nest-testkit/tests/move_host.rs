@@ -326,8 +326,10 @@ async fn post_api(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(&payload).await.unwrap();
+    // In one write: an endpoint that takes no body answers and closes without
+    // reading it, and one that came later would reset the connection.
+    let all = [req.as_bytes(), &payload].concat();
+    s.write_all(&all).await.unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).await.unwrap();
     let text = String::from_utf8(raw).unwrap();
