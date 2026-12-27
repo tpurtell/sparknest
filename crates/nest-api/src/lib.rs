@@ -1063,6 +1063,12 @@ struct HfImportReq {
 }
 
 async fn hf_import(State(api): State<Api>, Json(r): Json<HfImportReq>) -> R<serde_json::Value> {
+    if r.r#move {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            nest_place::hfimport::MOVE_DISABLED_MSG.into(),
+        ));
+    }
     let mount_hub = api
         .mountpoint
         .as_ref()

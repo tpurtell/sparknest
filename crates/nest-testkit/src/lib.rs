@@ -1020,6 +1020,33 @@ pub fn unmount_sparknest_mounts_under(root: &Path) -> bool {
     sparknest_mounts_under(root).is_ok_and(|m| m.is_empty())
 }
 
+/// The next walk of node 1 whose closure type name contains `name` pauses:
+/// `is_there` fires when it arrives; dropping or sending on `go_on` lets it
+/// continue.
+#[cfg(debug_assertions)]
+pub fn hold_walk(
+    c: &TestCluster,
+    name: &'static str,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (there, is_there) = std::sync::mpsc::channel();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let hook = nest_store::Hook::default();
+    *hook.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = there.send(());
+        let _ = wait.recv();
+    }));
+    *c.node(1).data.before_walk.lock() = Some((name, hook));
+    (is_there, go_on)
+}
+
+/// Wait for a channel returned by [`hold_walk`] (or a test hook) to fire.
+#[cfg(debug_assertions)]
+pub async fn wait_held(at: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || at.recv_timeout(Duration::from_secs(20)).unwrap())
+        .await
+        .unwrap();
+}
+
 /// Bind without listening so early dials cannot connect to a placeholder.
 struct PortPair(tokio::net::TcpSocket, tokio::net::TcpSocket);
 

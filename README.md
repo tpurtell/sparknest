@@ -138,13 +138,9 @@ nest hf import ~/.cache/huggingface --wait
 export HF_HOME=/mnt/sparknest/hf-home      # try the models from sparknest
 ```
 
-**3. Make it permanent.** The same import with `--move`: already-imported
-blobs are recognized, everything is verified again, and each cache is
-replaced by a symlink into sparknest's hub:
-
-```sh
-nest hf import ~/.cache/huggingface --move --wait
-```
+**3. Make it permanent.** Verify the imported models under
+`/mnt/sparknest/hf-home`, then remove the old cache directory manually
+(`--move` is disabled in 0.11.2 for safety, `#1512`).
 
 **4. One copy of each model.** The hosts' caches overlapped, so most models
 now had several copies. A free-space target above what any host can reach

@@ -3,6 +3,8 @@
 use nest_data::vfs::oflags;
 use nest_place::Selector;
 use nest_testkit::TestCluster;
+#[cfg(debug_assertions)]
+use nest_testkit::{hold_walk, wait_held};
 use nest_types::*;
 #[cfg(debug_assertions)]
 use std::sync::mpsc;
@@ -83,28 +85,6 @@ async fn files(c: &TestCluster, on: &[&str]) -> (Vec<FileId>, u64) {
     (out, p.archive_stores().unwrap()[0].0.0)
 }
 
-/// The next walk of node 1 whose function has `name` in it waits: the first
-/// channel says that it is there, dropping or using the second lets it go on.
-#[cfg(debug_assertions)]
-fn hold(c: &TestCluster, name: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (there, is_there) = mpsc::channel();
-    let (go_on, wait) = mpsc::channel();
-    let hook = nest_store::Hook::default();
-    *hook.0.lock().unwrap() = Some(Box::new(move || {
-        there.send(()).unwrap();
-        let _ = wait.recv();
-    }));
-    *c.node(1).data.before_walk.lock() = Some((name, hook));
-    (is_there, go_on)
-}
-
-#[cfg(debug_assertions)]
-async fn held(at: mpsc::Receiver<()>) {
-    tokio::task::spawn_blocking(move || at.recv_timeout(Duration::from_secs(20)).unwrap())
-        .await
-        .unwrap();
-}
-
 /// Cancel `job` while its walk waits, let it go on, and return how it ended.
 #[cfg(debug_assertions)]
 async fn cancel_held(
@@ -112,7 +92,7 @@ async fn cancel_held(
     job: u64,
     (at, go_on): (mpsc::Receiver<()>, mpsc::Sender<()>),
 ) -> nest_place::placer::ClusterJob {
-    held(at).await;
+    wait_held(at).await;
     c.node(1).placer.cancel_job(job).await.unwrap();
     drop(go_on);
     let j = wait_job(c, job).await;
@@ -128,7 +108,7 @@ async fn cancel_held(
 async fn nothing_is_copied_after_a_cancel_during_the_walk_before() {
     let c = ready(2).await;
     let (f, _) = files(&c, &[]).await;
-    let h = hold(&c, "start_host_part");
+    let h = hold_walk(&c, "start_host_part");
     let id = c
         .node(1)
         .placer
@@ -149,7 +129,7 @@ async fn nothing_is_copied_after_a_cancel_during_the_walk_before() {
 async fn an_offload_removes_nothing_after_a_cancel_during_the_walk_before() {
     let c = ready(2).await;
     let (f, nas) = files(&c, &["n2"]).await;
-    let h = hold(&c, "small_kept");
+    let h = hold_walk(&c, "small_kept");
     let id = c
         .node(1)
         .placer
@@ -222,7 +202,7 @@ async fn a_plan_removes_nothing_after_a_cancel_during_the_walk_before() {
     };
     let plan = p.plan(goal).await.unwrap();
     assert_eq!(plan.steps.len(), 2, "{plan:?}");
-    let h = hold(&c, "selector::resolve");
+    let h = hold_walk(&c, "selector::resolve");
     let id = p.apply_plan(plan.id).await.unwrap();
     let j = cancel_held(&c, id, h).await;
     let e = j.error.unwrap();
@@ -340,7 +320,7 @@ async fn a_cancelled_download_settle_moves_nothing_after_the_walk() {
         assert_eq!(stores_of(&c, *f), [2]);
     }
 
-    let h = hold(&c, "settle_onto");
+    let h = hold_walk(&c, "settle_onto");
     let id = p.settle_onto_job(
         NodeId(2),
         "/hub/models--o--m/snapshots/abc".into(),
@@ -448,7 +428,7 @@ async fn a_cancelled_download_settle_cancels_an_in_flight_move_via_host_jobs() {
         ],
         s2,
     );
-    held(is_there).await;
+    wait_held(is_there).await;
 
     // While MoveLocal is active on n2, it must be tracked in host_jobs.
     let active = p.job(id).unwrap();
@@ -560,7 +540,7 @@ async fn cancelling_a_multi_file_move_aborts_in_flight_copies_and_allows_retry()
         names.clone(),
         s2,
     );
-    held(is_there).await;
+    wait_held(is_there).await;
     assert_eq!(p.job(id).unwrap().host_jobs().len(), 1);
 
     // Cancel while `after_rename` is still blocked: `move_between_until` must

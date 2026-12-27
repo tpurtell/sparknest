@@ -380,12 +380,14 @@ Examples:
   From a NAS mount, copying, and deleting the source afterwards:
     nest import /mnt/nas/corpus corpora --copy --move --wait";
 
+const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually.";
+
 const HF_IMPORT_EXAMPLES: &str = "\
 Examples:
   The default cache, leaving it in place:
     nest hf import ~/.cache/huggingface --wait
-  Another disk's cache, moved (the old directory becomes a link):
-    nest hf import /mnt/scratch/hf_cache --move --wait
+  Spread a cache larger than this host's disk across the cluster:
+    nest hf import /mnt/scratch/hf_cache --spread --wait
   One model, without asking the Hub:
     nest hf import ~/hf/hub/models--Qwen--Qwen3-8B --offline
   Into the archive store `scratch` (on one of its gateways; hard links when
@@ -458,7 +460,8 @@ enum HfCmd {
     /// copied and every file is verified. Last, each repo's blobs move into
     /// the hub's shared store, as `nest hf share` does (not into an
     /// archive; a repo whose files hf cannot name, offline and without
-    /// trees/, keeps them). The source is left alone unless --move.
+    /// trees/, keeps them). The source is always left alone (--move is
+    /// disabled in 0.11.2 for safety, #1512).
     ///
     /// SRC is a hub cache (models--* inside), an HF_HOME (hub/ inside), or
     /// one models--org--name directory.
@@ -466,9 +469,8 @@ enum HfCmd {
     Import {
         /// A hub cache, an HF_HOME, or one models--org--name directory.
         src: PathBuf,
-        /// After verifying, remove the source and leave a symlink to
-        /// sparknest's hub in its place (the whole cache when every repo
-        /// made it, else each repo that did).
+        /// Disabled in 0.11.2 for safety (#1512): run without --move, verify
+        /// under the SparkNest mount, then remove the old cache manually.
         #[arg(long = "move")]
         mv: bool,
         /// Do not ask the Hub: mirror the source's snapshots exactly.
@@ -1336,6 +1338,12 @@ fn print_listing_status(v: &Value) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Hf {
+        cmd: HfCmd::Import { mv, .. },
+    } = &cli.cmd
+    {
+        reject_hf_import_move(*mv)?;
+    }
     let c = Client {
         sock: find_socket(&cli)?,
     };
@@ -2866,6 +2874,7 @@ async fn main() -> Result<()> {
                     wait,
                 },
         } => {
+            reject_hf_import_move(*mv)?;
             let src = std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
             let hf = if *offline {
                 None
@@ -3385,9 +3394,31 @@ fn print_cluster_remove(v: &serde_json::Value) {
     }
 }
 
+fn reject_hf_import_move(mv: bool) -> Result<()> {
+    if mv {
+        bail!("{HF_IMPORT_MOVE_DISABLED_MSG}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hf_import_move_parses_and_is_refused_with_clear_message() {
+        let cli = Cli::try_parse_from(["nest", "hf", "import", "/tmp/hf-cache", "--move"]).unwrap();
+        let Cmd::Hf {
+            cmd: HfCmd::Import { mv, .. },
+        } = cli.cmd
+        else {
+            panic!("expected hf import");
+        };
+        assert!(mv);
+        let err = reject_hf_import_move(mv).unwrap_err().to_string();
+        assert_eq!(err, HF_IMPORT_MOVE_DISABLED_MSG);
+        assert!(reject_hf_import_move(false).is_ok());
+    }
 
     #[test]
     fn format_cluster_remove_and_sync_report_updated_and_unreachable() {

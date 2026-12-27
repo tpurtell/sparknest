@@ -115,7 +115,7 @@ at it:
 
 ```sh
 mkdir -p /mnt/sparknest/hf-home/hub && nest policy /hf-home/hub incomplete
-nest hf import --wait ~/.cache/huggingface       # add --move to swap in a link
+nest hf import --wait ~/.cache/huggingface       # leaves source untouched (--move disabled in 0.11.2, #1512)
 export HF_HOME=/mnt/sparknest/hf-home            # e.g. in ~/.profile
 export HF_TOKEN_PATH=~/.cache/huggingface/token  # keep your token to yourself
 ```

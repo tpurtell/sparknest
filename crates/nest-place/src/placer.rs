@@ -327,6 +327,9 @@ pub struct Placer {
     pub(crate) small_pass: tokio::sync::Mutex<()>,
     /// Small files the leader leaves alone for a while.
     pub(crate) small_failed: Mutex<crate::small::Failures>,
+    /// Tests: run right before `hfimport::run` awaits the final spread handoff.
+    #[cfg(debug_assertions)]
+    pub before_final_handoff: nest_store::Hook,
 }
 
 /// The leader has metadata backups written this often (ADR-090).
@@ -479,6 +482,8 @@ impl Placer {
             small_dirty: Arc::new(tokio::sync::Notify::new()),
             small_pass: tokio::sync::Mutex::new(()),
             small_failed: Mutex::default(),
+            #[cfg(debug_assertions)]
+            before_final_handoff: nest_store::Hook::default(),
         });
         // Automatic rules: any settled content marks them dirty; the leader
         // reconciles after writes go quiet (debounced per pass, not per file).

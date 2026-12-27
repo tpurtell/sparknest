@@ -47,36 +47,36 @@ The cache and `/srv/sparknest` share raptor's root filesystem, so import
 hard-links: nothing is copied and no space is needed.
 
 ```sh
-nest hf import --move --wait ~/.cache/huggingface
+nest hf import --wait ~/.cache/huggingface
 ```
 
 Each repo's blobs are hard-linked where huggingface_hub looks, `hf
-download` finishes each snapshot, and every file is verified. With `--move`,
-once every repo verified, `~/.cache/huggingface/hub` becomes a link to
-`/mnt/sparknest/hf-home/hub` (repos that did not verify stay, each listed in
-the job's notes). Then point jobs at the cluster's home:
+download` finishes each snapshot, and every file is verified; the source
+cache is left untouched (`--move` is disabled in 0.11.2 for safety, `#1512`).
+Point jobs at the cluster's home:
 
 ```sh
 export HF_HOME=/mnt/sparknest/hf-home
 export HF_TOKEN_PATH=~/.cache/huggingface/token   # the token stays yours
 ```
 
-Resume jobs, and check that a model loads from the new path.
+Resume jobs, check that models load from `/mnt/sparknest/hf-home`, and then
+remove `~/.cache/huggingface/hub` manually once verified.
 
 ## 3. Adopt each Spark's cache (1.1 to 1.7 TB each)
 
 On each Spark in turn, the same command:
 
 ```sh
-nest hf import --move --wait ~/.cache/huggingface
+nest hf import --wait ~/.cache/huggingface
 ```
 
 Blobs the namespace already has, from raptor or an earlier Spark, are
 **adopted**: the Spark's own file becomes its copy of that blob, with no
 transfer and no extra space. New repos and blobs are imported. A blob whose
 size differs from the cluster's is reported and left in place for review.
-A repo's `refs/` stay as the first import wrote them. With `--move`, the
-Spark's cache becomes a link to the cluster's hub as in step 2.
+A repo's `refs/` stay as the first import wrote them. Verify under
+`/mnt/sparknest/hf-home` and remove the old cache directory manually.
 
 When all six are done, `nest where hf:<org>/<model>` shows which hosts
 hold a complete copy of each model.

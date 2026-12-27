@@ -1,15 +1,19 @@
 //! `nest hf import`: Hugging Face caches in either layout land in the hub
-//! as huggingface_hub would write them, verified, sources kept unless moved.
+//! as huggingface_hub would write them, verified, sources left untouched
+//! (`--move` is disabled in 0.11.2 for safety, #1512).
 
 use nest_place::Selector;
-use nest_place::hfimport::HfImportOptions;
+use nest_place::hfimport::{HfImportOptions, MOVE_DISABLED_MSG};
 use nest_testkit::TestCluster;
+#[cfg(debug_assertions)]
+use nest_testkit::{hold_walk, wait_held};
 use nest_types::*;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 #[cfg(debug_assertions)]
 use std::sync::mpsc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn ready(n: u64) -> TestCluster {
     let c = TestCluster::start(n).await;
@@ -119,7 +123,7 @@ fn opts(src: PathBuf, mv: bool, mount_hub: Option<PathBuf>) -> HfImportOptions {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn both_layouts_import_verified_and_move_leaves_a_link() {
+async fn both_layouts_import_verified_and_sources_stay_untouched() {
     let c = ready(2).await;
     let p = c.node(1).placer.clone();
     // Beside the state directory: the same filesystem, so blobs hard-link.
@@ -187,36 +191,165 @@ async fn both_layouts_import_verified_and_move_leaves_a_link() {
         "source untouched"
     );
 
-    // Again with --move: nothing new to place, and the cache becomes a link.
+    // Retrying with --move is cleanly refused in 0.11.2 (#1512), leaving
+    // every source directory and file completely untouched.
     let mount_hub = PathBuf::from("/mnt/sparknest/hub");
     let job = wait_job(
         &c,
         p.hf_import(opts(src.clone(), true, Some(mount_hub.clone()))),
     )
     .await;
-    assert!(job.error.is_none(), "{job:?}");
     assert!(
-        job.notes.iter().all(|n| n.contains("moved")),
-        "{:?}",
-        job.notes
+        job.error
+            .as_deref()
+            .is_some_and(|e| e.contains(MOVE_DISABLED_MSG)),
+        "{job:?}"
     );
     let hub = src.join("hub");
-    assert_eq!(std::fs::read_link(&hub).unwrap(), mount_hub);
-    let leftovers: Vec<_> = std::fs::read_dir(&src)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    assert_eq!(
-        leftovers,
-        [std::ffi::OsString::from("hub")],
-        "old tree removed"
+    assert!(hub.symlink_metadata().unwrap().is_dir());
+    assert!(
+        hub.join("models--org--old")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
     );
-    // The data lives on in the store (the import held its own link).
+    assert!(
+        hub.join("models--org--old/blobs/etag-weights")
+            .symlink_metadata()
+            .unwrap()
+            .is_file()
+    );
+    assert!(
+        hub.join("datasets--org--new")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert!(
+        hub.join("blobs/ab/abcdef")
+            .symlink_metadata()
+            .unwrap()
+            .is_file()
+    );
+    // The data lives on in the store.
     assert_eq!(
         read_path(&c, "/hub/models--org--old/snapshots/c1/model.bin").await,
         vec![3u8; 3 << 20]
     );
+}
+
+async fn post_unix(sock: &Path, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let payload = body.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+/// `--move` is refused fail-closed in 0.11.2 (#1512) at BOTH the HTTP API
+/// (`POST /v1/hf/import` returning 400 Bad Request before creating any job)
+/// and `hfimport::run`, leaving source caches and mount hub directories
+/// completely untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_is_refused_at_http_api_and_run_without_creating_job_or_touching_sources() {
+    let c = ready(1).await;
+    let n = c.node(1);
+    let root = c.state_dir(1).parent().unwrap().join("hf-move-refused");
+    let src = fake_cache(&root);
+    let fake_mnt = c.state_dir(1).parent().unwrap().join("fake-mnt");
+    let mount_hub = fake_mnt.join("hub");
+    write(&mount_hub.join("sentinel.txt"), b"keep-me");
+
+    let api = nest_api::Api {
+        vfs: n.vfs.clone(),
+        push: None,
+        placer: n.placer.clone(),
+        mountpoint: Some(fake_mnt.to_string_lossy().into_owned()),
+        hub: "/hub".into(),
+        web_token: String::new(),
+        web_addr: None,
+        host: "node1".into(),
+        events: Default::default(),
+        refs_cache: Default::default(),
+    };
+    let sock = c.state_dir(1).join("hf-import-api.sock");
+    tokio::spawn(nest_api::serve_unix(api, sock.clone()));
+    c.eventually("api up", Duration::from_secs(5), |_| sock.exists())
+        .await;
+
+    let (status, resp) = post_unix(
+        &sock,
+        "/v1/hf/import",
+        serde_json::json!({
+            "src": src,
+            "move": true,
+            "hf": null,
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{resp}");
+    assert_eq!(resp["error"].as_str(), Some(MOVE_DISABLED_MSG), "{resp}");
+    assert!(
+        n.placer.jobs().is_empty(),
+        "HTTP 400 refusal must not create a job: {:?}",
+        n.placer.jobs()
+    );
+
+    // Calling `placer.hf_import` (which invokes `hfimport::run` directly,
+    // bypassing the HTTP API) also refuses fail-closed with the exact message.
+    let job = wait_job(
+        &c,
+        n.placer
+            .hf_import(opts(src.clone(), true, Some(mount_hub.clone()))),
+    )
+    .await;
+    assert!(
+        job.error
+            .as_deref()
+            .is_some_and(|e| e.contains(MOVE_DISABLED_MSG)),
+        "{job:?}"
+    );
+    assert!(job.notes.is_empty(), "{job:?}");
+
+    // Source files, source hub, and mount hub are completely untouched.
+    assert!(src.join("hub").symlink_metadata().unwrap().is_dir());
+    assert!(
+        src.join("hub/models--org--old")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(
+        std::fs::read(src.join("hub/models--org--old/blobs/etag-config")).unwrap(),
+        b"{\"a\":1}"
+    );
+    assert_eq!(
+        std::fs::read(src.join("hub/blobs/ab/abcdef")).unwrap(),
+        vec![5u8; 1 << 20]
+    );
+    assert!(mount_hub.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(mount_hub.join("sentinel.txt")).unwrap(),
+        b"keep-me"
+    );
+    // Nothing was imported into the cluster namespace either.
+    assert!(lookup(&c, "/hub/models--org--old").is_none());
 }
 
 /// From another filesystem the blobs are copied into the store.
@@ -768,35 +901,12 @@ async fn one_file_of_three_that_cannot_be_placed_fails_the_job() {
     assert_eq!(job.error, None, "{job:?}");
 }
 
-/// The next walk of node 1 whose closure type name contains `name` pauses:
-/// `is_there` fires when it arrives; dropping `go_on` lets it continue.
-#[cfg(debug_assertions)]
-fn hold_walk(c: &TestCluster, name: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (there, is_there) = mpsc::channel();
-    let (go_on, wait) = mpsc::channel();
-    let hook = nest_store::Hook::default();
-    *hook.0.lock().unwrap() = Some(Box::new(move || {
-        there.send(()).unwrap();
-        let _ = wait.recv();
-    }));
-    *c.node(1).data.before_walk.lock() = Some((name, hook));
-    (is_there, go_on)
-}
-
-#[cfg(debug_assertions)]
-async fn wait_held(at: mpsc::Receiver<()>) {
-    tokio::task::spawn_blocking(move || at.recv_timeout(Duration::from_secs(20)).unwrap())
-        .await
-        .unwrap();
-}
-
-/// A cancel arriving while `hf import --spread --move` waits for the last
-/// handoff (#1456): `swap_in_links` must not run, all source files remain
-/// regular files (not symlinks), and the job reports cancelled with sources
-/// untouched. Re-running without cancel still swaps the cache to a link.
+/// A cancel arriving while `hf import --spread` waits for the last handoff
+/// (#1456): the job stops cleanly, all source files remain untouched regular
+/// files, and re-running without cancel completes cleanly.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_cancelled_spread_move_during_the_last_handoff_leaves_sources_untouched() {
+async fn a_cancelled_spread_import_during_the_last_handoff_leaves_sources_untouched() {
     let c = ready(3).await;
     let p = c.node(1).placer.clone();
     let root = c.state_dir(1).parent().unwrap().join("hf-spread-cancel");
@@ -815,30 +925,23 @@ async fn a_cancelled_spread_move_during_the_last_handoff_leaves_sources_untouche
     }
     write(&m.join("refs/main"), b"c1");
 
-    // Pause the last handoff (`Placer::spread`) inside its `small_kept` walk,
-    // after remote copies finish and while `hfimport::run` awaits the handoff.
-    let (at, go_on) = hold_walk(&c, "small_kept");
-    let mount_hub = PathBuf::from("/mnt/sparknest/hub");
-    let mut o = opts(root.clone(), true, Some(mount_hub.clone()));
+    // Pause `Placer::spread` inside `small_kept` and synchronize via
+    // `before_final_handoff` right when `hfimport::run` has finished verifying
+    // the repo and is entering `finish_handoff`, avoiding any wall-clock race.
+    let (at_spread, go_spread) = hold_walk(&c, "small_kept");
+    let (handoff_tx, at_handoff) = mpsc::channel();
+    *p.before_final_handoff.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = handoff_tx.send(());
+    }));
+    let mut o = opts(root.clone(), false, None);
     o.spread = true;
     let id = p.hf_import(o.clone());
 
-    wait_held(at).await;
-    // Wait until the single repo's refs have settled (its verification + loop
-    // finish in a few milliseconds while `spread` waited >= 500 ms before
-    // `small_kept`).
-    c.eventually(
-        "refs settled before handoff wait",
-        Duration::from_secs(10),
-        |c| {
-            lookup(c, "/hub/models--org--big/refs/main")
-                .is_some_and(|a| a.gen_state == GenState::Stable)
-        },
-    )
-    .await;
+    wait_held(at_handoff).await;
+    wait_held(at_spread).await;
 
     p.cancel_job(id).await.unwrap();
-    drop(go_on);
+    drop(go_spread);
 
     let job = wait_job(&c, id).await;
     assert!(job.cancelled, "{job:?}");
@@ -847,17 +950,15 @@ async fn a_cancelled_spread_move_during_the_last_handoff_leaves_sources_untouche
         err.contains("cancelled") && err.contains("sources untouched"),
         "{job:?}"
     );
-    // The repo verified before the handoff finished, yet must not be moved.
     assert!(
         job.notes
             .iter()
             .any(|n| n.contains("org/big") && !n.contains("moved")),
-        "expected verified unmoved repo in notes: {:?}",
+        "expected verified repo in notes: {:?}",
         job.notes
     );
 
-    // Sources must remain regular directories and regular files — no symlinks,
-    // no `.sparknest-moved-*` leftovers.
+    // Sources must remain regular directories and regular files.
     let hub = root.join("hub");
     let hub_md = std::fs::symlink_metadata(&hub).unwrap();
     assert!(hub_md.is_dir() && !hub_md.file_type().is_symlink());
@@ -885,34 +986,33 @@ async fn a_cancelled_spread_move_during_the_last_handoff_leaves_sources_untouche
         vec![0u8; 1 << 20]
     );
 
-    // Normal non-cancelled `--spread --move` on the same source swaps cleanly.
+    // Normal non-cancelled `--spread` on the same source completes cleanly.
     let job2 = wait_job(&c, p.hf_import(o)).await;
     assert_eq!(job2.error, None, "{job2:?}");
     assert!(
         job2.notes
             .iter()
-            .all(|n| n.contains("org/big") && n.contains("moved")),
+            .all(|n| n.contains("org/big") && !n.contains("moved")),
         "{:?}",
         job2.notes
     );
-    assert_eq!(std::fs::read_link(&hub).unwrap(), mount_hub);
+    assert!(hub.symlink_metadata().unwrap().is_dir());
 }
 
-/// A cancel arriving between repos of a multi-repo `hf import --move`:
-/// already-verified repos stay in the cluster, but `swap_in_links` does not
-/// run and all sources stay regular directories/files.
+/// A cancel arriving between repos of a multi-repo `hf import`:
+/// already-verified repos stay in the cluster, later repos are skipped, and
+/// all sources stay untouched regular directories/files.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_cancelled_multi_repo_move_between_repos_leaves_all_sources_untouched() {
+async fn a_cancelled_multi_repo_import_between_repos_leaves_all_sources_untouched() {
     let c = ready(2).await;
     let p = c.node(1).placer.clone();
     let root = c.state_dir(1).parent().unwrap().join("hf-multi-cancel");
     let src = fake_cache(&root);
-    let mount_hub = PathBuf::from("/mnt/sparknest/hub");
 
     // Pause during repo 1's post-verification `fill_small_files` walk.
     let (at, go_on) = hold_walk(&c, "fill_small_files");
-    let id = p.hf_import(opts(src.clone(), true, Some(mount_hub)));
+    let id = p.hf_import(opts(src.clone(), false, None));
     wait_held(at).await;
     p.cancel_job(id).await.unwrap();
     drop(go_on);
@@ -925,13 +1025,15 @@ async fn a_cancelled_multi_repo_move_between_repos_leaves_all_sources_untouched(
         "{job:?}"
     );
     // Repo 1 (`datasets--org--new`, sorted before `models--org--old`) verified
-    // before the cancel, repo 2 was skipped, and neither was moved.
+    // before the cancel, and repo 2 was skipped.
     assert_eq!(job.notes.len(), 1, "{:?}", job.notes);
     assert!(
         job.notes[0].contains("org/new") && !job.notes[0].contains("moved"),
         "{:?}",
         job.notes
     );
+    assert!(lookup(&c, "/hub/datasets--org--new/refs/main").is_some());
+    assert!(lookup(&c, "/hub/models--org--old").is_none());
     assert!(src.join("hub").symlink_metadata().unwrap().is_dir());
     assert!(
         src.join("hub/datasets--org--new")
@@ -959,14 +1061,13 @@ async fn a_cancelled_multi_repo_move_between_repos_leaves_all_sources_untouched(
     );
 }
 
-/// Non-cancelled `--move` when one of two repos fails: only the verified repo
-/// is replaced by a link (not the whole cache, not the failed repo), and the
-/// job notes report moved accurately per repo.
+/// Non-cancelled import when one of two repos fails: the verified repo lands
+/// cleanly, the failed repo fails the job, and all sources remain untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn partial_move_when_one_repo_fails_only_swaps_verified_repo_and_reports_it() {
+async fn partial_import_when_one_repo_fails_reports_it_and_leaves_sources_untouched() {
     let c = ready(1).await;
     let p = c.node(1).placer.clone();
-    let root = c.state_dir(1).parent().unwrap().join("hf-partial-move");
+    let root = c.state_dir(1).parent().unwrap().join("hf-partial-import");
     let hub = root.join("hub");
 
     // Pre-seed a broken blob symlink in the hub for `models--org--m` so that
@@ -982,12 +1083,7 @@ async fn partial_move_when_one_repo_fails_only_swaps_verified_repo_and_reports_i
     symlink("../../blobs/etag-good", good.join("snapshots/c2/data.bin")).unwrap();
     write(&good.join("refs/main"), b"c2");
 
-    let mount_hub = PathBuf::from("/mnt/sparknest/hub");
-    let job = wait_job(
-        &c,
-        p.hf_import(opts(root.clone(), true, Some(mount_hub.clone()))),
-    )
-    .await;
+    let job = wait_job(&c, p.hf_import(opts(root.clone(), false, None))).await;
     assert!(
         job.error.is_some(),
         "failed repo must fail the job: {job:?}"
@@ -996,7 +1092,7 @@ async fn partial_move_when_one_repo_fails_only_swaps_verified_repo_and_reports_i
     assert!(
         job.notes
             .iter()
-            .any(|n| n.contains("org/good") && n.contains("moved")),
+            .any(|n| n.contains("org/good") && !n.contains("failed") && !n.contains("moved")),
         "{:?}",
         job.notes
     );
@@ -1009,10 +1105,7 @@ async fn partial_move_when_one_repo_fails_only_swaps_verified_repo_and_reports_i
     );
 
     assert!(hub.symlink_metadata().unwrap().is_dir());
-    assert_eq!(
-        std::fs::read_link(&good).unwrap(),
-        mount_hub.join("datasets--org--good")
-    );
+    assert!(good.symlink_metadata().unwrap().is_dir());
     let bad_dir = hub.join("models--org--m");
     assert!(bad_dir.symlink_metadata().unwrap().is_dir());
     assert!(

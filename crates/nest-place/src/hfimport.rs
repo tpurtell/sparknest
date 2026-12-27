@@ -18,10 +18,9 @@
 //!    destination already has them.
 //! 3. **Verify.** Every file of every source snapshot must resolve in
 //!    sparknest to a settled file of the same size.
-//! 4. **Move** (only when asked): verified repos leave the source. If every
-//!    repo verified, the whole cache directory becomes a symlink to
-//!    sparknest's hub, so tools still pointed at it keep working; otherwise
-//!    each verified repo directory is replaced by such a link.
+//!
+//! Sources are never modified or deleted (`--move` is disabled in 0.11.2 for
+//! safety, #1512).
 //!
 //! **Into an archive** (`archive`, ADR-055): this host is a gateway of the
 //! archive store and the blobs go into it, never into a host's store:
@@ -38,6 +37,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Refusal message returned whenever `hf import --move` is requested (#1512).
+pub const MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HfImportOptions {
     /// A hub cache directory (holds `models--*`), an `HF_HOME` (holds
@@ -45,11 +47,11 @@ pub struct HfImportOptions {
     pub src: PathBuf,
     /// Namespace hub directory, e.g. `/hub`.
     pub hub: String,
-    /// The same hub on disk through this node's mount (for hf, and for the
-    /// symlinks a move leaves behind).
+    /// The same hub on disk through this node's mount (for hf).
     pub mount_hub: Option<PathBuf>,
     /// The `hf` program; `None` mirrors snapshots without asking the Hub.
     pub hf: Option<PathBuf>,
+    /// Disabled in 0.11.2 for safety (#1512); refused fail-closed if true.
     #[serde(default)]
     pub r#move: bool,
     /// Copy blobs that are on another filesystem (else they are errors).
@@ -93,7 +95,6 @@ enum SnapFile {
 
 #[derive(Clone, Debug)]
 struct SrcRepo {
-    dir: PathBuf,
     /// `models--org--name`
     name: String,
     repo_id: String,
@@ -116,12 +117,11 @@ fn repo_meta(name: &str) -> Option<(String, &'static str)> {
     Some((rest.replacen("--", "/", 1), t))
 }
 
-/// `(cache, repos, single)`: `single` when `src` is one repo directory.
-fn find_repos(src: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>, bool)> {
+/// Repo directories under `src` (or `src` itself if it is one repo directory).
+fn find_repos(src: &Path) -> std::io::Result<Vec<PathBuf>> {
     let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if repo_meta(name).is_some() {
-        let cache = src.parent().unwrap_or(src).to_path_buf();
-        return Ok((cache, vec![src.to_path_buf()], true));
+        return Ok(vec![src.to_path_buf()]);
     }
     let cache = if src.join("hub").is_dir() && !has_repos(src) {
         src.join("hub")
@@ -135,7 +135,7 @@ fn find_repos(src: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>, bool)> {
         .map(|e| e.path())
         .collect();
     repos.sort();
-    Ok((cache, repos, false))
+    Ok(repos)
 }
 
 fn has_repos(d: &Path) -> bool {
@@ -231,7 +231,6 @@ fn scan_repo(dir: &Path) -> std::io::Result<SrcRepo> {
         }
     }
     Ok(SrcRepo {
-        dir: dir.to_path_buf(),
         name,
         repo_id,
         repo_type,
@@ -404,6 +403,9 @@ pub async fn run(
     outcomes: Arc<Mutex<Vec<RepoOutcome>>>,
     spread: Option<Arc<crate::placer::Placer>>,
 ) -> NestResult<()> {
+    if opts.r#move {
+        return Err(NestError::Invalid(MOVE_DISABLED_MSG.into()));
+    }
     let archive = match &opts.archive {
         Some(name) => Some(archive_here(&vfs, name)?),
         None => None,
@@ -416,17 +418,11 @@ pub async fn run(
     // A spread import's handing-out of the previous batch, running while
     // the next batch copies.
     let mut handing: Option<tokio::task::JoinHandle<NestResult<()>>> = None;
-    if opts.r#move && opts.mount_hub.is_none() {
-        return Err(NestError::Invalid(
-            "--move leaves a link to sparknest's hub behind, so this node must have its mount"
-                .into(),
-        ));
-    }
     let src = opts.src.clone();
-    let (cache, repos, single) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-        let (cache, dirs, single) = find_repos(&src)?;
+    let repos = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let dirs = find_repos(&src)?;
         let repos: Vec<SrcRepo> = dirs.iter().filter_map(|d| scan_repo(d).ok()).collect();
-        Ok((cache, repos, single))
+        Ok(repos)
     })
     .await
     .expect("blocking task")
@@ -446,14 +442,11 @@ pub async fn run(
         }
     }
     let hub = opts.hub.trim_end_matches('/').to_string();
-    let mut all_verified = true;
-    let mut verified_dirs: Vec<(usize, PathBuf)> = Vec::new();
     // Verified repos whose blobs are on hosts: converted to the shared
     // store at the end (`share`).
     let mut shared_names = Vec::new();
     for r in &repos {
         if progress.lock().cancelled {
-            all_verified = false;
             break;
         }
         let base = format!("{hub}/{}", r.name);
@@ -497,19 +490,16 @@ pub async fn run(
                 .lock()
                 .errors
                 .push(format!("{}: {}", out.repo, out.note));
-            all_verified = false;
             outcomes.lock().push(out);
             continue;
         }
         if progress.lock().errors.len() > errs_before {
             out.status = "failed".into();
             out.note = "some blobs could not be placed (see errors)".into();
-            all_verified = false;
             outcomes.lock().push(out);
             continue;
         }
         if progress.lock().cancelled {
-            all_verified = false;
             break;
         }
         // 2. Snapshots: hf where possible, else the source's links.
@@ -537,7 +527,6 @@ pub async fn run(
             }
         }
         if progress.lock().cancelled {
-            all_verified = false;
             break;
         }
         for (name, commit) in &r.refs {
@@ -552,7 +541,6 @@ pub async fn run(
             }
         }
         if progress.lock().cancelled {
-            all_verified = false;
             break;
         }
         // 3. Verify every source snapshot file.
@@ -584,17 +572,11 @@ pub async fn run(
             if archive.is_some() && out.status == "mirrored" && out.note.is_empty() {
                 out.status = "done".into();
             }
-            let idx = {
-                let mut o = outcomes.lock();
-                o.push(out);
-                o.len() - 1
-            };
-            verified_dirs.push((idx, r.dir.clone()));
+            outcomes.lock().push(out);
             if archive.is_none() {
                 shared_names.push(r.name.clone());
             }
         } else {
-            all_verified = false;
             out.status = "failed".into();
             // A step before failed (its note says why): keep that note.
             if !bad.is_empty() {
@@ -611,29 +593,17 @@ pub async fn run(
             outcomes.lock().push(out);
         }
     }
-    finish_handoff(&mut handing, &progress).await;
-    // 4. Move: swap in links to sparknest's hub. Ask again right before
-    // touching any source: a cancel may have arrived while waiting for the
-    // last handoff above, or between repos (#1456).
-    let mut swapped = SwapResult::default();
-    if opts.r#move
-        && !verified_dirs.is_empty()
-        && !progress.lock().cancelled
-        && let Some(mh) = &opts.mount_hub
+    #[cfg(debug_assertions)]
     {
-        let whole = all_verified && !single;
-        let dirs: Vec<PathBuf> = verified_dirs.iter().map(|(_, d)| d.clone()).collect();
-        let mh = mh.clone();
-        let cache2 = cache.clone();
-        let prog = progress.clone();
-        swapped = tokio::task::spawn_blocking(move || {
-            swap_in_links(&cache2, &dirs, &mh, whole, || prog.lock().cancelled)
-        })
-        .await
-        .expect("blocking task");
-        record_swap(&outcomes, &verified_dirs, &swapped, &progress);
+        let hook = spread
+            .as_ref()
+            .and_then(|p| p.before_final_handoff.0.lock().unwrap().take());
+        if let Some(h) = hook {
+            tokio::task::spawn_blocking(h).await.expect("hook");
+        }
     }
-    // 5. Share: the blobs land in each repo's own blobs/ (the layout before
+    finish_handoff(&mut handing, &progress).await;
+    // 4. Share: the blobs land in each repo's own blobs/ (the layout before
     // huggingface_hub 1.32); convert them to the hub's shared store, as an
     // hf ≥ 1.32 download would have left them. Renames on the mount: no
     // data moves. Needs this node's mount and hf; a repo hf cannot convert
@@ -648,7 +618,9 @@ pub async fn run(
         .await;
     }
     if progress.lock().cancelled {
-        return Err(NestError::Io(cancelled_message(&swapped, repos.len())));
+        return Err(NestError::Io(
+            "cancelled; repos already imported stay, sources untouched".into(),
+        ));
     }
     Ok(())
 }
@@ -734,183 +706,6 @@ fn plain_count(r: &SrcRepo) -> u64 {
         .flat_map(|(_, f)| f.iter())
         .filter(|(_, f)| matches!(f, SnapFile::Plain(_)))
         .count() as u64
-}
-
-/// What `swap_in_links` actually changed at the source directories.
-#[derive(Debug, Default)]
-struct SwapResult {
-    /// The whole cache directory itself was replaced by a symlink.
-    whole_cache: bool,
-    /// Source repo directories now replaced by symlinks (directly, or because
-    /// the whole cache was replaced).
-    moved: Vec<PathBuf>,
-    /// Set only when creating the replacement symlink failed and renaming the
-    /// original directory back from its `.sparknest-moved-*` staging name also
-    /// failed.
-    aside_left: Option<PathBuf>,
-    /// First I/O error encountered while swapping or removing the old tree.
-    error: Option<std::io::Error>,
-}
-
-/// Replace `dir` with a symlink to `target`. The old tree is renamed aside
-/// first and removed only after the link is in place.
-///
-/// Returns `(swapped, aside_left, error)`: `swapped` is true as soon as `dir`
-/// is a symlink to `target` (even if removing the renamed-aside old tree then
-/// fails); `aside_left` is set only if `symlink` failed and restoring `aside`
-/// back to `dir` also failed.
-fn swap_one(
-    dir: &Path,
-    target: &Path,
-    stamp: u64,
-) -> (bool, Option<PathBuf>, Option<std::io::Error>) {
-    let aside = dir.with_file_name(format!(
-        ".{}.sparknest-moved-{stamp}",
-        dir.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    if let Err(e) = std::fs::rename(dir, &aside) {
-        return (false, None, Some(e));
-    }
-    if let Err(e) = std::os::unix::fs::symlink(target, dir) {
-        // Put it back rather than leave nothing behind.
-        if let Err(restore) = std::fs::rename(&aside, dir) {
-            return (
-                false,
-                Some(aside.clone()),
-                Some(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{e} (could not restore {} from {}: {restore})",
-                        dir.display(),
-                        aside.display()
-                    ),
-                )),
-            );
-        }
-        return (false, None, Some(e));
-    }
-    (true, None, std::fs::remove_dir_all(&aside).err())
-}
-
-/// Replace verified sources with links into sparknest's hub: the whole
-/// cache when `whole`, else each repo. Stops before swapping anything (or
-/// before the next repo) once `cancelled` is true, and always reports every
-/// source that was already replaced, even on cancellation or error.
-fn swap_in_links(
-    cache: &Path,
-    repos: &[PathBuf],
-    mount_hub: &Path,
-    whole: bool,
-    mut cancelled: impl FnMut() -> bool,
-) -> SwapResult {
-    if repos.is_empty() || cancelled() {
-        return SwapResult::default();
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if whole {
-        let (swapped, aside_left, error) = swap_one(cache, mount_hub, stamp);
-        return SwapResult {
-            whole_cache: swapped,
-            moved: if swapped { repos.to_vec() } else { Vec::new() },
-            aside_left,
-            error,
-        };
-    }
-    let mut moved = Vec::new();
-    let mut aside_left = None;
-    let mut error = None;
-    for d in repos {
-        if cancelled() {
-            break;
-        }
-        let name = d.file_name().unwrap_or_default();
-        let (swapped, left, err) = swap_one(d, &mount_hub.join(name), stamp);
-        if swapped {
-            moved.push(d.clone());
-        }
-        if let Some(p) = left {
-            aside_left = Some(p);
-        }
-        if let Some(e) = err {
-            error = Some(e);
-            break;
-        }
-    }
-    SwapResult {
-        whole_cache: false,
-        moved,
-        aside_left,
-        error,
-    }
-}
-
-/// Mark every actually-swapped repo in `outcomes` and record any move error.
-fn record_swap(
-    outcomes: &Mutex<Vec<RepoOutcome>>,
-    verified_dirs: &[(usize, PathBuf)],
-    swapped: &SwapResult,
-    progress: &Mutex<ImportProgress>,
-) {
-    if !swapped.moved.is_empty() {
-        let mut o = outcomes.lock();
-        for d in &swapped.moved {
-            for (idx, vd) in verified_dirs {
-                if vd == d
-                    && let Some(x) = o.get_mut(*idx)
-                {
-                    x.moved = true;
-                }
-            }
-        }
-    }
-    if let Some(e) = &swapped.error {
-        progress.lock().errors.push(format!("moving: {e}"));
-    }
-}
-
-/// Cancellation summary reflecting what really happened at the sources.
-fn cancelled_message(swapped: &SwapResult, total_repos: usize) -> String {
-    let mut msg = if swapped.whole_cache {
-        "cancelled; repos already imported stay, source cache replaced by a link".to_string()
-    } else if !swapped.moved.is_empty() {
-        let names: Vec<String> = swapped
-            .moved
-            .iter()
-            .map(|d| {
-                let name = d
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                repo_meta(&name).map_or(name, |(id, _)| id)
-            })
-            .collect();
-        if swapped.moved.len() < total_repos && swapped.aside_left.is_none() {
-            format!(
-                "cancelled; repos already imported stay, sources replaced by links before it stopped: {} (the rest left alone)",
-                names.join(", ")
-            )
-        } else {
-            format!(
-                "cancelled; repos already imported stay, sources replaced by links before it stopped: {}",
-                names.join(", ")
-            )
-        }
-    } else if let Some(aside) = &swapped.aside_left {
-        format!(
-            "cancelled; repos already imported stay, source moved aside at {}",
-            aside.display()
-        )
-    } else {
-        "cancelled; repos already imported stay, sources untouched".to_string()
-    };
-    if let Some(e) = &swapped.error {
-        msg.push_str(&format!(" (moving: {e})"));
-    }
-    msg
 }
 
 async fn finish_handoff(
@@ -2958,230 +2753,21 @@ mod fetch_tests {
 }
 
 #[cfg(test)]
-mod move_cancel_tests {
+mod move_disabled_tests {
     use super::*;
 
-    fn make_repo(cache: &Path, name: &str, body: &[u8]) -> PathBuf {
-        let d = cache.join(name);
-        std::fs::create_dir_all(d.join("blobs")).unwrap();
-        std::fs::write(d.join("blobs/etag-1"), body).unwrap();
-        d
-    }
-
     #[test]
-    fn swap_in_links_does_nothing_when_cancelled_before_start() {
-        for whole in [true, false] {
-            let t = tempfile::tempdir().unwrap();
-            let cache = t.path().join("hub");
-            let mount_hub = t.path().join("mnt/hub");
-            let r1 = make_repo(&cache, "models--org--a", b"weights-a");
-            let r2 = make_repo(&cache, "datasets--org--b", b"weights-b");
-
-            let res = swap_in_links(&cache, &[r1.clone(), r2.clone()], &mount_hub, whole, || {
-                true
-            });
-            assert!(!res.whole_cache);
-            assert!(res.moved.is_empty());
-            assert!(res.aside_left.is_none());
-            assert!(res.error.is_none());
-
-            assert!(cache.symlink_metadata().unwrap().is_dir());
-            assert!(r1.symlink_metadata().unwrap().is_dir());
-            assert!(r2.symlink_metadata().unwrap().is_dir());
-            assert!(
-                r1.join("blobs/etag-1")
-                    .symlink_metadata()
-                    .unwrap()
-                    .is_file()
-            );
-            assert!(
-                r2.join("blobs/etag-1")
-                    .symlink_metadata()
-                    .unwrap()
-                    .is_file()
-            );
-            assert_eq!(
-                cancelled_message(&res, 2),
-                "cancelled; repos already imported stay, sources untouched"
-            );
-        }
-    }
-
-    #[test]
-    fn swap_in_links_stops_between_repos_on_cancel_and_reports_partial_swap() {
-        let t = tempfile::tempdir().unwrap();
-        let cache = t.path().join("hub");
-        let mount_hub = t.path().join("mnt/hub");
-        // Same repo_id across model and dataset to verify exact path matching
-        // in record_swap as well.
-        let r1 = make_repo(&cache, "models--org--shared", b"model-weights");
-        let r2 = make_repo(&cache, "datasets--org--shared", b"dataset-weights");
-
-        // Cancel becomes true right after the first repo is replaced by a link.
-        let res = swap_in_links(&cache, &[r1.clone(), r2.clone()], &mount_hub, false, || {
-            r1.symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-        });
-        assert!(!res.whole_cache);
-        assert_eq!(res.moved, vec![r1.clone()]);
-        assert!(res.error.is_none());
-
-        assert!(cache.symlink_metadata().unwrap().is_dir());
+    fn move_option_still_deserializes_and_refusal_message_is_clear() {
+        let opts: HfImportOptions = serde_json::from_value(serde_json::json!({
+            "src": "/tmp/hf",
+            "hub": "/hub",
+            "move": true,
+        }))
+        .unwrap();
+        assert!(opts.r#move);
         assert_eq!(
-            std::fs::read_link(&r1).unwrap(),
-            mount_hub.join("models--org--shared")
-        );
-        assert!(r2.symlink_metadata().unwrap().is_dir());
-        assert!(
-            r2.join("blobs/etag-1")
-                .symlink_metadata()
-                .unwrap()
-                .is_file()
-        );
-        assert_eq!(
-            std::fs::read(r2.join("blobs/etag-1")).unwrap(),
-            b"dataset-weights"
-        );
-
-        let outcomes = Mutex::new(vec![
-            RepoOutcome {
-                repo: "org/shared".into(),
-                status: "mirrored".into(),
-                ..Default::default()
-            },
-            RepoOutcome {
-                repo: "org/shared".into(),
-                status: "mirrored".into(),
-                ..Default::default()
-            },
-        ]);
-        let verified = vec![(0, r1.clone()), (1, r2.clone())];
-        let progress = Mutex::new(ImportProgress::default());
-        record_swap(&outcomes, &verified, &res, &progress);
-        let o = outcomes.lock();
-        assert!(o[0].moved, "swapped repo must be marked moved");
-        assert!(
-            !o[1].moved,
-            "unswapped sibling with same repo_id must stay unmoved"
-        );
-        assert!(progress.lock().errors.is_empty());
-
-        let msg = cancelled_message(&res, 2);
-        assert!(!msg.contains("sources untouched"), "{msg}");
-        assert!(
-            msg.contains("org/shared") && msg.contains("the rest left alone"),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn swap_in_links_retains_moved_repos_when_a_later_repo_fails() {
-        let t = tempfile::tempdir().unwrap();
-        let cache = t.path().join("hub");
-        let mount_hub = t.path().join("mnt/hub");
-        let r1 = make_repo(&cache, "models--org--first", b"first");
-        let r2 = cache.join("models--org--missing"); // does not exist: rename fails
-
-        let res = swap_in_links(&cache, &[r1.clone(), r2.clone()], &mount_hub, false, || {
-            false
-        });
-        assert!(!res.whole_cache);
-        assert_eq!(res.moved, vec![r1.clone()]);
-        assert!(res.error.is_some());
-        assert_eq!(
-            std::fs::read_link(&r1).unwrap(),
-            mount_hub.join("models--org--first")
-        );
-
-        let outcomes = Mutex::new(vec![
-            RepoOutcome {
-                repo: "org/first".into(),
-                status: "mirrored".into(),
-                ..Default::default()
-            },
-            RepoOutcome {
-                repo: "org/missing".into(),
-                status: "mirrored".into(),
-                ..Default::default()
-            },
-        ]);
-        let verified = vec![(0, r1.clone()), (1, r2.clone())];
-        let progress = Mutex::new(ImportProgress::default());
-        record_swap(&outcomes, &verified, &res, &progress);
-        assert!(outcomes.lock()[0].moved);
-        assert!(!outcomes.lock()[1].moved);
-        assert_eq!(progress.lock().errors.len(), 1);
-        assert!(progress.lock().errors[0].starts_with("moving: "));
-
-        let msg = cancelled_message(&res, 2);
-        assert!(!msg.contains("sources untouched"), "{msg}");
-        assert!(
-            msg.contains("org/first") && msg.contains("(moving: "),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn swap_in_links_swaps_whole_cache_or_verified_repos_when_not_cancelled() {
-        // Whole cache swap.
-        let t = tempfile::tempdir().unwrap();
-        let cache = t.path().join("hub");
-        let mount_hub = t.path().join("mnt/hub");
-        let r1 = make_repo(&cache, "models--org--a", b"a");
-        let r2 = make_repo(&cache, "datasets--org--b", b"b");
-        let res = swap_in_links(&cache, &[r1.clone(), r2.clone()], &mount_hub, true, || {
-            false
-        });
-        assert!(res.whole_cache);
-        assert_eq!(res.moved, vec![r1.clone(), r2.clone()]);
-        assert!(res.error.is_none());
-        assert_eq!(std::fs::read_link(&cache).unwrap(), mount_hub);
-
-        // If a cancel arrives after whole-cache swap (e.g. during share_imported),
-        // the summary must say the source cache was replaced, never untouched.
-        let msg = cancelled_message(&res, 2);
-        assert!(!msg.contains("sources untouched"), "{msg}");
-        assert!(msg.contains("source cache replaced by a link"), "{msg}");
-
-        // Per-repo swap (e.g. single repo or partial verification).
-        let t2 = tempfile::tempdir().unwrap();
-        let cache2 = t2.path().join("hub");
-        let r3 = make_repo(&cache2, "models--org--only", b"only");
-        let res2 = swap_in_links(
-            &cache2,
-            std::slice::from_ref(&r3),
-            &mount_hub,
-            false,
-            || false,
-        );
-        assert!(!res2.whole_cache);
-        assert_eq!(res2.moved, vec![r3.clone()]);
-        assert!(res2.error.is_none());
-        assert!(cache2.symlink_metadata().unwrap().is_dir());
-        assert_eq!(
-            std::fs::read_link(&r3).unwrap(),
-            mount_hub.join("models--org--only")
-        );
-
-        let msg2 = cancelled_message(&res2, 1);
-        assert!(!msg2.contains("sources untouched"), "{msg2}");
-        assert!(!msg2.contains("the rest left alone"), "{msg2}");
-        assert!(msg2.contains("org/only"), "{msg2}");
-    }
-
-    #[test]
-    fn cancelled_message_handles_unrestored_aside_directory() {
-        let res = SwapResult {
-            whole_cache: false,
-            moved: Vec::new(),
-            aside_left: Some(PathBuf::from("/tmp/.hub.sparknest-moved-1")),
-            error: Some(std::io::Error::other("symlink failed")),
-        };
-        let msg = cancelled_message(&res, 1);
-        assert!(!msg.contains("sources untouched"), "{msg}");
-        assert!(
-            msg.contains("/tmp/.hub.sparknest-moved-1") && msg.contains("(moving: symlink failed)"),
-            "{msg}"
+            MOVE_DISABLED_MSG,
+            "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually."
         );
     }
 }
