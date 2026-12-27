@@ -2915,43 +2915,42 @@ impl Placer {
         names: Vec<String>,
         to: StoreId,
     ) -> Vec<String> {
-        let mut files = Vec::new();
-        let mut unmoved = Vec::new();
-        match self.conn() {
-            Ok(c) => {
+        let (dir, wanted) = (dir.to_string(), names.clone());
+        let found = self.vfs.data().walk(move |c| {
+            let mut unmoved = Vec::new();
+            // By the store of the host's that holds each now; those on `to`
+            // already stay.
+            let mut by_from: BTreeMap<StoreId, Vec<(FileId, u64)>> = BTreeMap::new();
+            for n in wanted {
                 // A snapshot entry is a link into blobs/: the blob moves.
-                for n in names {
-                    match selector::resolve_tree(&c, &format!("{dir}/{n}")) {
-                        Ok(m) if !m.entries.is_empty() => {
-                            files.extend(m.entries.iter().map(|e| (e.file, e.size)))
-                        }
-                        _ => unmoved.push(n),
+                let m = match selector::resolve_tree(c, &format!("{dir}/{n}")) {
+                    Ok(m) if !m.entries.is_empty() => m,
+                    _ => {
+                        unmoved.push(n);
+                        continue;
+                    }
+                };
+                for e in m.entries {
+                    let at = query::replicas(c, e.file)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| r.state == nest_types::ReplicaState::Live)
+                        .map(|r| r.store)
+                        .filter(|s| s.host() == Some(node))
+                        .collect::<Vec<_>>();
+                    if !at.contains(&to) {
+                        by_from
+                            .entry(at.first().copied().unwrap_or(node.live_store()))
+                            .or_default()
+                            .push((e.file, e.size));
                     }
                 }
             }
-            Err(_) => return names,
-        }
-        // By the store of the host's that holds each now; those on `to`
-        // already stay.
-        let mut by_from: BTreeMap<StoreId, Vec<(FileId, u64)>> = BTreeMap::new();
-        if let Ok(c) = self.conn() {
-            for (f, size) in files {
-                let at = query::replicas(&c, f)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| r.state == nest_types::ReplicaState::Live)
-                    .map(|r| r.store)
-                    .filter(|s| s.host() == Some(node))
-                    .collect::<Vec<_>>();
-                if at.contains(&to) {
-                    continue;
-                }
-                by_from
-                    .entry(at.first().copied().unwrap_or(node.live_store()))
-                    .or_default()
-                    .push((f, size));
-            }
-        }
+            Ok((by_from, unmoved))
+        });
+        let Ok((by_from, mut unmoved)) = found.await else {
+            return names;
+        };
         for (from, files) in by_from {
             unmoved.extend(self.move_on(node, files, from, to).await);
         }

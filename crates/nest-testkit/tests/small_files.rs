@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 async fn ready(n: u64) -> TestCluster {
     let c = TestCluster::start(n).await;
     settled(&c, n).await;
+    // Nearly full hosts get no automatic copies, so nothing here would work.
+    let disk = c.node(1).data.store().capacity().unwrap();
+    assert!(
+        disk.free > (80 << 30) && disk.free > disk.total / 20,
+        "the disk under TMPDIR is nearly full for these tests: {} of {} GiB free, 5 % and 80 GiB needed",
+        disk.free >> 30,
+        disk.total >> 30
+    );
     c
 }
 
@@ -561,24 +569,15 @@ async fn a_lost_start_ends_no_other_part_and_the_next_pass_works() {
     hub(&c).await;
     import_many(&c, 3000).await;
     let admin = nest_rpc::service::ADMIN;
-    let slow = |n: u64, ms| {
-        let filter = c.node(n).rpc.filter().clone();
-        filter.slow(NodeId(1), admin, Duration::from_millis(ms));
-    };
-    // Every host answers the first question after 1.5 s; the start then
-    // reaches n4 only after its caller gave up.
-    for n in [1, 2, 3, 4] {
-        slow(n, 1500);
-    }
     c.small_files(None).await;
+    // n4 answers the first question, whether it is there. The second is the
+    // start: it gets to it only after its caller gave up. Then it is quick
+    // again, or the pass would end for everyone after three checks missed.
+    let turns = [Duration::ZERO, Duration::from_secs(11)];
+    let filter = c.node(4).rpc.filter().clone();
+    filter.slow_in_turn(NodeId(1), admin, turns);
     let p = &c.node(1).placer;
     let id = p.repair_small_files();
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    slow(4, 11_000);
-    // Then n4 answers again: after three checks missed the pass would end for
-    // everyone, and on a busy machine the copies take longer than that.
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    slow(4, 0);
     let j = wait_job(&c, id, Duration::from_secs(120)).await;
     let why = j.error.clone().unwrap();
     assert!(
@@ -589,9 +588,6 @@ async fn a_lost_start_ends_no_other_part_and_the_next_pass_works() {
         assert_eq!(j.hosts[n].done_files, 3000, "{:?}", j.hosts);
     }
     // The next pass, while n4 may be at the part nobody watches.
-    for n in [1, 2, 3, 4] {
-        slow(n, 0);
-    }
     let j = repair(&c).await;
     assert!(j.error.is_none(), "{j:?}");
     let r = p.small_files(0).await.unwrap();

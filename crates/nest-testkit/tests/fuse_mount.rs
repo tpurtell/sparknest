@@ -580,6 +580,11 @@ async fn placement_attributes_are_readable_and_never_listed() {
     // A second copy, on node 2.
     c.converge().await;
     assert!(c.node(2).vfs.replicate_here(id).await.unwrap() > 0);
+    // A copy is listed once its host has registered its name.
+    c.eventually("both copies", std::time::Duration::from_secs(8), |c| {
+        c.node(1).vfs.copies(id).unwrap().1.len() == 2
+    })
+    .await;
     let (_, copies) = c.node(1).vfs.copies(id).unwrap();
     let names: Vec<String> = copies.iter().map(|x| x.store.clone()).collect();
     let mp2 = mp.clone();
