@@ -3588,6 +3588,13 @@ fn write_events(conn: &Conn, mut events: tokio::sync::mpsc::UnboundedReceiver<Ev
     }
 }
 
+fn out_of_resources(e: &std::io::Error) -> bool {
+    use nix::errno::Errno::{EMFILE, ENFILE, ENOBUFS, ENOMEM};
+    e.raw_os_error().is_some_and(|n| {
+        [EMFILE, ENFILE, ENOBUFS, ENOMEM].contains(&nix::errno::Errno::from_raw(n))
+    })
+}
+
 /// Listen for engines on `path` (`@name`: abstract) until the process
 /// ends. Only this process's uid and root may connect (ADR-063 §8).
 pub fn listen(push: Arc<Push>, path: &str) -> std::io::Result<()> {
@@ -3601,6 +3608,13 @@ pub fn listen(push: Arc<Push>, path: &str) -> std::io::Result<()> {
             loop {
                 let conn = match l.accept() {
                     Ok(c) => c,
+                    // No memory or file descriptors just then: the waiting
+                    // engine and later ones still need this listener.
+                    Err(e) if out_of_resources(&e) => {
+                        tracing::warn!(error = %e, "push socket accept failed; trying again");
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "push socket accept failed");
                         return;
@@ -3677,6 +3691,16 @@ mod tests {
         write_events(&daemon, rx);
         assert!(daemon.next_request().unwrap().is_none());
         drop(engine);
+    }
+
+    #[test]
+    fn accept_goes_on_only_after_a_lack_of_memory_or_descriptors() {
+        let e = std::io::Error::from_raw_os_error;
+        for n in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(out_of_resources(&e(n)));
+        }
+        assert!(!out_of_resources(&e(libc::EBADF)));
+        assert!(!out_of_resources(&std::io::Error::other("x")));
     }
 
     /// An event the socket refuses closes it on both sides, after the
