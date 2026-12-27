@@ -4509,6 +4509,13 @@ impl Vfs {
         claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<()> {
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         let key = ObjectKey::new(a.id, a.generation);
         let src = self
             .local_source(a)
@@ -4516,15 +4523,29 @@ impl Vfs {
         let dest = dest.clone();
         let size = a.size;
         let (claim, copied) = (claim.cloned(), copied.clone());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = CancelOnDrop(cancelled.clone());
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::os::unix::fs::FileExt;
             const CHUNK: usize = 4 << 20;
+            let check_cancelled = || {
+                if cancelled.load(Ordering::Relaxed) {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
+            check_cancelled()?;
             let from = src.open_read(key)?;
             let st = dest.begin_staging(key)?;
             st.presize(size)?;
             let mut off = 0u64;
             let mut since_drop = 0usize;
             while off < size {
+                check_cancelled()?;
                 let want = ((size - off) as usize).min(CHUNK);
                 let mut buf = nest_store::uring::AlignedBuf::new(want);
                 let mut got = 0;
@@ -4549,7 +4570,9 @@ impl Vfs {
                 }
             }
             nest_store::drop_cached(&from);
+            check_cancelled()?;
             st.flushed_blocking()?;
+            check_cancelled()?;
             st.file().set_len(size)?;
             dest.commit_staging(st)?;
             if let Some(c) = claim {
@@ -4803,16 +4826,79 @@ impl Vfs {
         from: nest_types::StoreId,
         to: nest_types::StoreId,
     ) -> NestResult<u64> {
+        self.move_between_until(file, from, to, || false)
+            .await
+            .map(|n| n.unwrap_or(0))
+    }
+
+    /// `replicate_into`, aborting promptly if `stop()` becomes true while
+    /// copying or before publication. Dropping an in-flight copy unlinks its
+    /// partial staging file and removes any uncommitted local object via
+    /// `Claim::drop`. Returns `Ok(None)` when stopped.
+    async fn replicate_into_until(
+        &self,
+        file: FileId,
+        target: nest_types::StoreId,
+        stop: &impl Fn() -> bool,
+    ) -> NestResult<Option<u64>> {
+        let dest = self.dest(target)?;
+        let a = self.copyable(file, None)?;
+        let key = ObjectKey::new(file, a.generation);
+        let wait_stop = || async {
+            while !stop() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let staged = tokio::select! {
+            r = async {
+                let claim = self.d.claim(target, &dest, key).await;
+                let copied = Arc::default();
+                self.stage_copy(&a, claim, target, &copied, true).await
+            } => r?,
+            _ = wait_stop() => return Ok(None),
+        };
+        if stop() {
+            return Ok(None);
+        }
+        match staged {
+            Some(staged) => tokio::select! {
+                mut r = self.publish(vec![staged]) => r.pop().expect("one").map(Some),
+                _ = wait_stop() => Ok(None),
+            },
+            None => Ok(Some(0)),
+        }
+    }
+
+    /// `move_between`, aborting an in-flight copy and stopping without
+    /// removing `from`'s copy if `stop()` becomes true before eviction starts.
+    /// Returns `Ok(None)` when stopped.
+    pub async fn move_between_until(
+        &self,
+        file: FileId,
+        from: nest_types::StoreId,
+        to: nest_types::StoreId,
+        stop: impl Fn() -> bool,
+    ) -> NestResult<Option<u64>> {
         if from.host() != Some(self.me()) || to.host() != Some(self.me()) {
             return Err(NestError::Invalid("both stores must be this host's".into()));
         }
         let a = self.raw_attr(file)?;
         if !self.q(|c| query::has_live_replica(c, file, a.generation, from))? {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        let n = self.replicate_into(file, to).await?;
+        if stop() {
+            return Ok(None);
+        }
+        let Some(n) = self.replicate_into_until(file, to, &stop).await? else {
+            return Ok(None);
+        };
+        if stop() {
+            return Ok(None);
+        }
+        // Never cancel mid-eviction: once the destination copy is published,
+        // `evict_generation` either starts or runs to completion.
         self.evict_generation(file, a.generation, from).await?;
-        Ok(n)
+        Ok(Some(n))
     }
 
     // ------------------------------------------------------------ misc

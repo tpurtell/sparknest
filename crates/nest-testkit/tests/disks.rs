@@ -347,6 +347,7 @@ async fn a_download_for_a_disk_moves_onto_it() {
     }
     let unmoved = p
         .settle_onto(
+            None,
             NodeId(2),
             "/hub/models--o--m/snapshots/abc",
             vec![
@@ -356,7 +357,8 @@ async fn a_download_for_a_disk_moves_onto_it() {
             ],
             s,
         )
-        .await;
+        .await
+        .unwrap();
     // The one that is not there is reported; the others are on the disk only.
     assert_eq!(unmoved, vec!["gone".to_string()]);
     c.converge().await;
@@ -371,21 +373,25 @@ async fn a_download_for_a_disk_moves_onto_it() {
     // (ADR-077) ends on the primary; one already there is left alone.
     let unmoved = p
         .settle_onto(
+            None,
             NodeId(2),
             "/hub/models--o--m/snapshots/abc",
             vec!["a.safetensors".into(), "b.safetensors".into()],
             StoreId(2),
         )
-        .await;
+        .await
+        .unwrap();
     assert!(unmoved.is_empty(), "{unmoved:?}");
     let again = p
         .settle_onto(
+            None,
             NodeId(2),
             "/hub/models--o--m/snapshots/abc",
             vec!["a.safetensors".into()],
             StoreId(2),
         )
-        .await;
+        .await
+        .unwrap();
     assert!(again.is_empty(), "{again:?}");
     c.converge().await;
     for (i, f) in files.iter().enumerate() {
