@@ -19,10 +19,18 @@ pub const SOCKET: &str = "@sparknest-push";
 /// Largest message. A SEQPACKET message must fit the sender's socket
 /// buffer, which an unprivileged process cannot raise past
 /// `net.core.wmem_max` (often 212,992 bytes), so this stays below the
-/// default. The client splits `Patterns` and `Entries` into batches under
-/// it; one pattern larger than this (an index list of ~25,000 entries) is
-/// refused.
+/// default. The client splits `Patterns` and `Entries` into batches of at
+/// most `BATCH_MSG`; one pattern larger than this (an index list of ~25,000
+/// entries) is refused.
 pub const MAX_MSG: usize = 128 << 10;
+/// Largest batch of several `Patterns`, `Entries` or `Files` items the
+/// client builds; `Create` with its files, and one item larger than this,
+/// may go up to `MAX_MSG`. Linux puts up to 17 pages of a message
+/// in single pages and the rest in one contiguous block: 16 KiB for a
+/// message of up to 85,696 bytes (4 KiB pages), but 64 KiB from 102,081 on.
+/// The kernel does not insist on blocks over 32 KiB: with fragmented memory
+/// it refuses the message with ENOBUFS.
+pub const BATCH_MSG: usize = 64 << 10;
 /// Protocol version spoken on the socket.
 pub const VERSION: u32 = 1;
 
