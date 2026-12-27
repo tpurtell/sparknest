@@ -726,18 +726,16 @@ impl TestCluster {
 
     /// Wait until every running node has applied everything any of them has.
     pub async fn converge(&self) {
-        let target = self
-            .nodes
-            .values()
-            .map(|n| n.meta.applied_index())
-            .max()
-            .unwrap_or(0);
+        // From the databases: a change can be read there a moment before
+        // Raft's metrics count it.
+        let applied = |id: &u64| {
+            let db = self.state_dir(*id).join("meta.sqlite");
+            let at = nest_raft::seed::applied_of(&db).unwrap();
+            at.map_or(0, |(_, index)| index)
+        };
+        let target = self.nodes.keys().map(applied).max().unwrap_or(0);
         for _ in 0..400 {
-            if self
-                .nodes
-                .values()
-                .all(|n| n.meta.applied_index() >= target)
-            {
+            if self.nodes.keys().all(|n| applied(n) >= target) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

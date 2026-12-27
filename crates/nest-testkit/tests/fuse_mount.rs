@@ -578,10 +578,7 @@ async fn placement_attributes_are_readable_and_never_listed() {
     })
     .await;
     // A second copy, on node 2.
-    c.eventually("node 2 sees it", std::time::Duration::from_secs(5), |c| {
-        c.attr(2, id).is_some()
-    })
-    .await;
+    c.converge().await;
     assert!(c.node(2).vfs.replicate_here(id).await.unwrap() > 0);
     let (_, copies) = c.node(1).vfs.copies(id).unwrap();
     let names: Vec<String> = copies.iter().map(|x| x.store.clone()).collect();
