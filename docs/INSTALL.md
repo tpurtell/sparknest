@@ -192,6 +192,18 @@ surviving metadata when a majority is back.
 Nothing that might be the only copy of data is deleted: objects the
 metadata no longer knows go to `/.lost+found/<date-time>/<host>/<path>`.
 
+### Keeping `node.toml` voters aligned after moves or removals
+
+A full-outage re-found takes voting members from the seed host's
+`node.toml` (`cluster.members`). Both `scripts/move-host.sh` and
+`nest cluster remove` update `node.toml` on all reachable hosts and name
+any hosts they could not reach. When a daemon starts against a running
+cluster, it compares its `node.toml` voters with committed Raft membership
+and logs a warning if they differ (covering hosts that were offline during
+a move or removal). Update any stale `node.toml` (or run
+`scripts/move-host.sh sync-configs`) so a future full power cut uses the
+current voters.
+
 ### Off-grid hosts after a power cut on all hosts
 
 From the release after 0.11.0 onward (#1422, ADR-118), a re-found seeded by

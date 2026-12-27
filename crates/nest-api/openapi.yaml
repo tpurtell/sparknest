@@ -2532,6 +2532,22 @@ paths:
                     type: integer
                     nullable: true
                     description: Copy records dropped, when `forget_copies` was asked.
+                  node_toml_updated:
+                    type: array
+                    items:
+                      type: string
+                    description: Hosts whose `node.toml` `cluster.members` was updated after removing a voter.
+                  node_toml_unreachable:
+                    type: array
+                    items:
+                      type: object
+                      required: [host, reason]
+                      properties:
+                        host:
+                          type: string
+                        reason:
+                          type: string
+                    description: Hosts whose `node.toml` could not be updated automatically and need manual updating.
         default:
           $ref: "#/components/responses/Error"
 

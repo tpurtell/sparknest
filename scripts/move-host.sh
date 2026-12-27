@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Move a host between off-grid and the RDMA fabric (ADR-050, ADR-097), from
-# raptor. No other host's node.toml changes: off-grid hosts keep reaching it
-# at its recorded LAN address, fabric hosts at its fabric address.
+# raptor. Cutover installs the moved host's new node.toml, changes its role,
+# restarts it, and updates cluster.members in node.toml on all other reachable
+# hosts (naming any offline hosts whose node.toml still needs updating, #1429).
 #
-#   scripts/move-host.sh check   HOST fabric --addr 10.55.0.7   ready to move?
-#   scripts/move-host.sh render  HOST fabric --addr 10.55.0.7   print it, write nothing
-#   scripts/move-host.sh prepare HOST fabric --addr 10.55.0.7   write node.toml.fabric
-#   scripts/move-host.sh cutover HOST fabric --addr 10.55.0.7 --cleared
-#   scripts/move-host.sh verify  HOST fabric
+#   scripts/move-host.sh check        HOST fabric --addr 10.55.0.7   ready to move?
+#   scripts/move-host.sh render       HOST fabric --addr 10.55.0.7   print it, write nothing
+#   scripts/move-host.sh prepare      HOST fabric --addr 10.55.0.7   write node.toml.fabric
+#   scripts/move-host.sh cutover      HOST fabric --addr 10.55.0.7 --cleared
+#   scripts/move-host.sh verify       HOST fabric
+#   scripts/move-host.sh sync-configs [SKIP_HOST]                    sync node.toml voters on reachable hosts
 #
 # and the same with `offgrid` (no --addr: its LAN address from cluster.env)
 # to go back. Onto the fabric: cable it, set its fabric addresses, boot; it
@@ -15,40 +17,54 @@
 # CuteAFD has cleared the restart (containers binding the mount must be
 # recreated after it): cutover installs the new node.toml (the old one kept
 # as node.toml.<old role>), changes the role (the LAN address is recorded
-# first), restarts the daemon and verifies. A host can stay up on either
-# config for as long as it takes between steps.
+# first), restarts the daemon, updates node.toml on all other reachable hosts,
+# and verifies. A host can stay up on either config for as long as it takes
+# between steps.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source scripts/cluster.env
+source "${SPARKNEST_ENV:-scripts/cluster.env}"
 
-CLUSTER=sparknest
-STATE=/srv/sparknest
-MOUNT=/mnt/sparknest
-PORT=7400
-BIN=/home/linuxbrew/.linuxbrew/opt/sparknest/bin
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+CLUSTER=${SPARKNEST_CLUSTER_NAME:-sparknest}
+STATE=${SPARKNEST_STATE:-/srv/sparknest}
+MOUNT=${SPARKNEST_MOUNT_PATH:-/mnt/sparknest}
+PORT=${SPARKNEST_PORT_NUM:-7400}
+BIN=${SPARKNEST_BIN:-/home/linuxbrew/.linuxbrew/opt/sparknest/bin}
+if [ -n "${SPARKNEST_SSH:-}" ]; then
+  read -r -a SSH <<<"$SPARKNEST_SSH"
+else
+  SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+fi
 NEED=0.10.0
 
-usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+usage() { sed -n '2,22p' "$0" >&2; exit 2; }
 
-cmd=${1:-}; host=${2:-}; role=${3:-}
-[ -n "$cmd" ] && [ -n "$host" ] && [ -n "$role" ] || usage
-shift 3
-addr="" cleared=0
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --addr) addr=${2:?--addr needs the fabric IP}; shift 2 ;;
-    --cleared) cleared=1; shift ;;
-    *) usage ;;
-  esac
-done
-case "$role" in fabric|offgrid) ;; *) usage ;; esac
-[ "$role" = fabric ] && [ "$cmd" != verify ] && [ -z "$addr" ] && { echo "fabric needs --addr (its rail 0 fabric IP)" >&2; exit 2; }
-addr=${addr%%:*}
+cmd=${1:-}
+[ -n "$cmd" ] || usage
+host="" role="" addr="" cleared=0 skip_host=""
+if [ "$cmd" = sync-configs ]; then
+  skip_host=${2:-}
+else
+  host=${2:-}; role=${3:-}
+  [ -n "$host" ] && [ -n "$role" ] || usage
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --addr) addr=${2:?--addr needs the fabric IP}; shift 2 ;;
+      --cleared) cleared=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  case "$role" in fabric|offgrid) ;; *) usage ;; esac
+  [ "$role" = fabric ] && [ "$cmd" != verify ] && [ -z "$addr" ] && { echo "fabric needs --addr (its rail 0 fabric IP)" >&2; exit 2; }
+  addr=${addr%%:*}
+fi
 
 lan_ip() { printf '%s\n' "${SPARKNEST_LAN[@]}" | sed -n "s/^$1://p"; }
-LAN=$(lan_ip "$host")
-[ -n "$LAN" ] || { echo "$host has no entry in SPARKNEST_LAN (scripts/cluster.env)" >&2; exit 2; }
+LAN=""
+if [ -n "$host" ]; then
+  LAN=$(lan_ip "$host")
+  [ -n "$LAN" ] || { echo "$host has no entry in SPARKNEST_LAN (scripts/cluster.env)" >&2; exit 2; }
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -236,6 +252,103 @@ print(f"scripts/cluster.env: {host} listed as {role}; commit it")
 EOF
 }
 
+# Update cluster.members in node.toml on every reachable peer host (both
+# fabric and off-grid) so a full-outage re-found uses the current voters,
+# and clearly name any hosts that could not be reached (#1429).
+sync_other_configs() {
+  local skip=${1:-} c lans="" peer
+  c=$(cluster_json)
+  for e in "${SPARKNEST_LAN[@]}"; do lans+="$e,"; done
+  local peers=()
+  while IFS= read -r peer; do
+    [ -n "$peer" ] && [ "$peer" != "$skip" ] && peers+=("$peer")
+  done < <(
+    {
+      python3 -I - "$c" <<'EOF'
+import json, sys
+for n in json.load(open(sys.argv[1])).get("nodes", []):
+    if n.get("name"):
+        print(n["name"])
+EOF
+      for e in "${SPARKNEST_HOSTS[@]}"; do printf '%s\n' "${e%%:*}"; done
+      for e in "${SPARKNEST_OFFGRID[@]}"; do printf '%s\n' "${e%%:*}"; done
+    } | sort -u
+  )
+  local updated=() unchanged=() unreachable=()
+  for peer in "${peers[@]}"; do
+    if ! "${SSH[@]}" "$peer" "cat $STATE/node.toml" > "$TMP/peer-$peer.toml" 2>"$TMP/peer-$peer.err"; then
+      local why
+      why=$(head -1 "$TMP/peer-$peer.err" | tr '\r\n' ' ')
+      unreachable+=("$peer (${why:-unreachable via ssh})")
+      continue
+    fi
+    if ! python3 -I - "$PORT" "$lans" "$TMP/peer-$peer.toml" "$c" > "$TMP/peer-$peer.new" 2>"$TMP/peer-$peer.err" <<'EOF'
+import json, re, sys, tomllib
+port, lans = sys.argv[1:3]
+lan = dict(e.split(":") for e in lans.split(",") if e)
+cur = open(sys.argv[3]).read()
+c = json.load(open(sys.argv[4]))
+voters = sorted((n for n in c["nodes"] if n["voter"]), key=lambda n: n["id"])
+if not voters:
+    sys.exit("no voters in cluster membership")
+offgrid = tomllib.loads(cur).get("node", {}).get("role") == "offgrid"
+def lan_of(n):
+    if n["name"] in lan:
+        return f'{lan[n["name"]]}:{port}'
+    if n.get("lan"):
+        return n["lan"]
+    return None
+lines = ["members = ["]
+for n in voters:
+    l = lan_of(n)
+    if offgrid:
+        if not l:
+            sys.exit(f'no LAN address for voter {n["name"]}')
+        lines.append(f'  {{ id = {n["id"]}, name = "{n["name"]}", addr = "{l}" }},')
+    else:
+        lan_part = f', lan = "{l}"' if l else ""
+        lines.append(f'  {{ id = {n["id"]}, name = "{n["name"]}", addr = "{n["addr"]}"{lan_part} }},')
+lines.append("]")
+members = "\n".join(lines)
+out, count = re.subn(r'(?ms)^members\s*=\s*\[.*?^\]', members, cur, count=1)
+if count != 1:
+    sys.exit("no members = [...] block found in node.toml")
+sys.stdout.write(out)
+EOF
+    then
+      local why
+      why=$(head -1 "$TMP/peer-$peer.err" | tr '\r\n' ' ')
+      unreachable+=("$peer (${why:-render failed})")
+      continue
+    fi
+    if cmp -s "$TMP/peer-$peer.toml" "$TMP/peer-$peer.new"; then
+      unchanged+=("$peer")
+      continue
+    fi
+    if "${SSH[@]}" "$peer" "cat > $STATE/node.toml.new && $BIN/sparknestd --config $STATE/node.toml.new --check >/dev/null && mv -f $STATE/node.toml.new $STATE/node.toml" < "$TMP/peer-$peer.new" 2>"$TMP/peer-$peer.err"; then
+      updated+=("$peer")
+    else
+      "${SSH[@]}" "$peer" "rm -f $STATE/node.toml.new" >/dev/null 2>&1 || true
+      local why
+      why=$(head -1 "$TMP/peer-$peer.err" | tr '\r\n' ' ')
+      unreachable+=("$peer (${why:-config check or write failed})")
+    fi
+  done
+  if [ ${#updated[@]} -gt 0 ]; then
+    echo "updated node.toml on ${#updated[@]} hosts: ${updated[*]}"
+  fi
+  if [ ${#unchanged[@]} -gt 0 ]; then
+    echo "node.toml already current on ${#unchanged[@]} hosts: ${unchanged[*]}"
+  fi
+  if [ ${#unreachable[@]} -gt 0 ]; then
+    echo "WARNING: could not update node.toml on ${#unreachable[@]} hosts:" >&2
+    for u in "${unreachable[@]}"; do
+      echo "  - $u" >&2
+    done
+    echo "Update cluster.members in $STATE/node.toml on those hosts when they return (or run \`scripts/move-host.sh sync-configs\`)." >&2
+  fi
+}
+
 verify() {
   echo "verify $host as $role:"
   local c s n
@@ -301,8 +414,10 @@ case "$cmd" in
     "${SSH[@]}" "$host" "sudo -n systemctl restart sparknestd@$CLUSTER && $BIN/nest wait-ready" \
       || { echo "$host: restart or wait-ready failed; it keeps its new role: check it, or cutover back"; exit 1; }
     update_cluster_env
+    sync_other_configs "$host"
     sleep 5; verify
     [ $fail = 0 ] && echo "$host moved to $role" || { echo "moved, but verify found problems (above)"; exit 1; } ;;
+  sync-configs) sync_other_configs "$skip_host" ;;
   verify) verify; [ $fail = 0 ] || exit 1 ;;
   *) usage ;;
 esac
