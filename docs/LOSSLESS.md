@@ -72,6 +72,19 @@ original is treated as untuned and overwritten at the next run, use
 `rollback` rather than editing individual fields back by hand when you
 want to undo the tuning.
 
+**Missing or down saved ports.** Both `boot` and `check` compare the saved
+state files in `/var/lib/sparknest/fabric-qos/` against active RoCE fabric
+ports. If a saved port is missing or down, `boot` still tunes every present
+port, names the missing port(s), and exits non-zero so
+`sparknest-fabric-qos.service` fails visibly; `check` lists them as
+`MISSING (...) => NOT tuned` and exits non-zero whenever any port is
+untuned or missing (run `check` as root when `/var/lib/sparknest/fabric-qos/`
+is `0700`). Once the port is back up, rerun `boot` (or
+`systemctl restart sparknest-fabric-qos`) to tune it. If a port is
+permanently retired, remove only its saved state file
+(`rm /var/lib/sparknest/fabric-qos/<iface>.json`); do not use `rollback`,
+which undoes every saved port on the host.
+
 ```sh
 T=tools/fabric-qos/sparknest-fabric-qos
 $T check                       # what each fabric NIC has now

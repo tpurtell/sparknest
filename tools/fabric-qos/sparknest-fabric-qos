@@ -31,8 +31,12 @@ original (handling dual-function ports that share PFC, receive buffer, and
 pause registers across PCIe functions, such as enP2p1s0f0np0 and enp1s0f0np0,
 as well as reruns after an interrupted apply), and otherwise refuses (and
 fails the unit) rather than overwrite a foreign state it does not know.
+If a port with saved state is missing or down, `boot` still tunes every
+present port, names the missing port(s), and exits non-zero; `check` also
+reports them as MISSING => NOT tuned and exits non-zero.
 Reverting an individual field back to its saved original will be overwritten
-at the next run; use `rollback` to undo.
+at the next run; use `rollback` to undo all saved ports. For a retired port,
+delete only /var/lib/sparknest/fabric-qos/<iface>.json.
 Needs mlnx_qos (mlnx-tools), dcb (iproute2) and ethtool. Run it as root
 (agent-sudo) only with no load running: changing a NIC's buffers drops the
 link for a moment.
@@ -78,7 +82,7 @@ def run(*argv):
     return subprocess.check_output(argv, text=True, timeout=30).strip()
 
 
-def fabric_ports():
+def fabric_ports(allow_empty=False):
     """(netdev, rdma device) for each active Ethernet RDMA port on the fabric."""
     out = []
     for port in sorted(Path("/sys/class/infiniband").glob("*/ports/*")):
@@ -99,7 +103,7 @@ def fabric_ports():
                 out.append((netdev, port.parent.parent.name))
                 break
     out = sorted(set(out))
-    if not out:
+    if not out and not allow_empty:
         raise SystemExit("no active RoCE port with a 10.55.0.x/10.55.1.x address")
     return out
 
@@ -281,6 +285,20 @@ def validate_saved(saved, netdev):
     dscp_prio(saved)
 
 
+def saved_ports(allow_unreadable=False):
+    """Interface names with active saved state in STATE (ignoring .restored.)."""
+    try:
+        entries = sorted(STATE.iterdir())
+    except FileNotFoundError:
+        return []
+    except PermissionError:
+        if allow_unreadable:
+            return None
+        raise
+    return [p.stem for p in entries
+            if p.suffix == ".json" and ".restored." not in p.name]
+
+
 def other_owner():
     """Saved state of the engine's own NIC tuning, if it holds any."""
     try:
@@ -289,10 +307,18 @@ def other_owner():
         return None
 
 
-def check(ports):
+def check(ports, require=None):
+    saved = saved_ports(allow_unreadable=True)
+    if not ports and not saved:
+        if saved is None:
+            print(f"(not root: cannot read {STATE} to check for missing/down saved ports)")
+        raise SystemExit("no active RoCE port with a 10.55.0.x/10.55.1.x address")
+    ok = True
     for netdev, dev in ports:
         s = state(netdev)
         good = tuned(s)
+        if not good and (require is None or netdev in require):
+            ok = False
         try:
             mapped = dscp_prio(s)
         except ValueError as e:
@@ -304,6 +330,15 @@ def check(ports):
               f"{dscp_info} "
               f"global-pause rx={s['pause']['rx']} tx={s['pause']['tx']} "
               f"=> {'tuned' if good else 'NOT tuned'}")
+    if saved is None:
+        print(f"(not root: cannot read {STATE} to check for missing/down saved ports)")
+    else:
+        discovered = {netdev for netdev, _ in ports}
+        for netdev in saved:
+            if netdev not in discovered:
+                ok = False
+                print(f"{netdev}: MISSING (saved state, missing or down) => NOT tuned")
+    return ok
 
 
 def apply(ports, dry):
@@ -395,9 +430,29 @@ def boot(ports):
             detail = "; ".join(f"{k}={v}" for k, v in foreign.items())
             print(f"{netdev}: neither tuned nor its saved original ({detail}); not changing it")
             refused.append(netdev)
+    problems = []
     if refused:
-        raise SystemExit(f"unknown NIC state on {', '.join(refused)}: inspect, then rollback or apply by hand")
-    check(ports)
+        problems.append(f"unknown NIC state on {', '.join(refused)}: inspect, then rollback or apply by hand")
+    try:
+        saved_names = saved_ports()
+    except OSError as e:
+        problems.append(f"cannot list {STATE}: {e}")
+        saved_names = []
+    if not ports and not saved_names and not problems:
+        raise SystemExit("no active RoCE port with a 10.55.0.x/10.55.1.x address")
+    discovered = {netdev for netdev, _ in ports}
+    missing_saved = [n for n in saved_names if n not in discovered]
+    for netdev in missing_saved:
+        print(f"{netdev}: saved state present, but port is missing or down; not tuned")
+    if missing_saved:
+        problems.append(
+            f"saved port(s) missing or down ({', '.join(missing_saved)}): "
+            f"rerun boot once up, or rm {STATE}/<iface>.json if retired"
+        )
+    if problems:
+        raise SystemExit("; ".join(problems))
+    if not check(ports, require=set(saved_names)):
+        raise SystemExit("saved port(s) still not tuned after boot")
 
 
 def persist():
@@ -444,13 +499,14 @@ def rollback(dry):
             path.rename(path.with_name(f"{netdev}.restored.{time.time_ns()}.json"))
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", choices=("check", "apply", "rollback", "persist", "boot"))
     ap.add_argument("--dry-run", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.action == "check":
-        check(fabric_ports())
+        if not check(fabric_ports(allow_empty=True)):
+            raise SystemExit(1)
     elif a.action == "apply":
         apply(fabric_ports(), a.dry_run)
     elif a.action == "rollback":
@@ -458,7 +514,7 @@ def main():
     elif a.action == "persist":
         persist()
     else:
-        boot(fabric_ports())
+        boot(fabric_ports(allow_empty=True))
 
 
 if __name__ == "__main__":

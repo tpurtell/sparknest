@@ -270,6 +270,29 @@ class FabricQosBootTest(unittest.TestCase):
                     exc = e
         return exc, out.getvalue(), mutated
 
+    def run_check(self, ports, states_by_port, saved_files, via_main=False):
+        """Run check() or main(['check']) against mocked STATE and state()."""
+        out = io.StringIO()
+        exc = None
+        result = None
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            for name, content in saved_files.items():
+                p = state_dir / name
+                p.write_text(content if isinstance(content, str) else json.dumps(content))
+            with mock.patch.object(self.tool, "STATE", state_dir), \
+                    mock.patch.object(self.tool, "state", side_effect=lambda n: copy.deepcopy(states_by_port[n])), \
+                    mock.patch.object(self.tool, "fabric_ports", return_value=list(ports)), \
+                    mock.patch("sys.stdout", out):
+                try:
+                    if via_main:
+                        self.tool.main(["check"])
+                    else:
+                        result = self.tool.check(ports)
+                except SystemExit as e:
+                    exc = e
+        return exc, result, out.getvalue()
+
     # --- Real shared-register two-function sequence & abort/rerun recovery ---
 
     def test_shared_register_sorted_boot_reapplies_both_functions(self):
@@ -302,12 +325,18 @@ class FabricQosBootTest(unittest.TestCase):
         self.assertIn("enp1s0f0np0: tuned", out2)
 
     def test_shared_register_late_second_function_recovers_on_next_boot(self):
-        """First run sees only enP2p1s0f0np0; second run sees both functions."""
+        """First run sees only enP2p1s0f0np0 (tunes it, reports missing
+        enp1s0f0np0 and exits non-zero); second run sees both functions and
+        exits 0."""
         nic = SharedPortNic()
         saved = {p: nic.snapshot(p) for p in nic.ports}
 
-        exc1, _ = self.run_boot_with_nic(nic, saved, port_names=["enP2p1s0f0np0"])
-        self.assertIsNone(exc1)
+        exc1, out1 = self.run_boot_with_nic(nic, saved, port_names=["enP2p1s0f0np0"])
+        self.assertIsInstance(exc1, SystemExit)
+        self.assertIn("enp1s0f0np0", str(exc1))
+        self.assertIn("rm ", str(exc1))
+        self.assertNotIn("rollback", str(exc1))
+        self.assertIn("enp1s0f0np0: saved state present, but port is missing or down; not tuned", out1)
         self.assertTrue(self.tool.tuned(nic.snapshot("enP2p1s0f0np0")))
         self.assertFalse(self.tool.tuned(nic.snapshot("enp1s0f0np0")))
         self.assertEqual(nic.snapshot("enp1s0f0np0"), dodo_dec27_second_fn("enp1s0f0np0"))
@@ -716,6 +745,194 @@ class FabricQosBootTest(unittest.TestCase):
         self.assertFalse(self.tool.tuned(spark_tuned(pause={"autoneg": "on", "rx": "off", "tx": "off"})))
         self.assertFalse(self.tool.tuned(spark_tuned(app={"dscp_prio": [[10, 1], [18, 2], [26, 3], [48, 6]]})))
         self.assertFalse(self.tool.tuned(spark_tuned(app={"dscp_prio": [[18, 2], [18, 5], [26, 3], [48, 6]]})))
+
+    # --- Missing/down saved ports (#1513) ---
+
+    def test_boot_missing_saved_port_tunes_present_port_and_names_file_deletion(self):
+        """boot() tunes present ports first, names missing saved port(s) and
+        exits non-zero advising state-file removal (not rollback), and reports
+        refused + missing ports together."""
+        exc, out, mutated = self.run_boot(
+            [("enP2p1s0f0np0", "roceP2p1s0f0")],
+            {"enP2p1s0f0np0": spark_original("enP2p1s0f0np0")},
+            {
+                "enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0"),
+                "enp1s0f0np0.json": spark_original("enp1s0f0np0"),
+            },
+            post_apply_states={"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0")},
+        )
+        self.assertIsInstance(exc, SystemExit)
+        self.assertIn("enp1s0f0np0", str(exc))
+        self.assertNotIn("enP2p1s0f0np0", str(exc))
+        self.assertIn("/<iface>.json", str(exc))
+        self.assertNotIn("rollback", str(exc))
+        self.assertEqual(len(mutated), 7)
+        self.assertTrue(all("enP2p1s0f0np0" in cmd for cmd in mutated))
+        self.assertIn("enp1s0f0np0: saved state present, but port is missing or down; not tuned", out)
+
+        exc2, _, mutated2 = self.run_boot(
+            [("enP2p1s0f0np0", "roceP2p1s0f0"), ("enp1s0f0np0", "rocep1s0f0")],
+            {
+                "enP2p1s0f0np0": dodo_dec27_second_fn("enP2p1s0f0np0", pfc=["0", "0", "0", "1", "0", "0", "0", "0"]),
+                "enp1s0f0np0": spark_original("enp1s0f0np0"),
+            },
+            {
+                "enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0"),
+                "enp1s0f0np0.json": spark_original("enp1s0f0np0"),
+                "enp2s0f0np0.json": spark_original("enp2s0f0np0"),
+            },
+            post_apply_states={"enp1s0f0np0": spark_tuned("enp1s0f0np0")},
+        )
+        self.assertIsInstance(exc2, SystemExit)
+        self.assertIn("enP2p1s0f0np0", str(exc2))
+        self.assertIn("enp2s0f0np0", str(exc2))
+        self.assertNotIn("enp1s0f0np0", str(exc2))
+        self.assertEqual(len(mutated2), 7)
+        self.assertTrue(all("enp1s0f0np0" in cmd for cmd in mutated2))
+
+    def test_boot_scans_state_after_tuning_and_checks_post_boot_status(self):
+        """A STATE listing error runs after present ports are tuned; boot()
+        also fails if a saved port remains untuned after reapplying, while
+        ignoring unapplied ports without saved state."""
+        with mock.patch.object(self.tool, "saved_ports", side_effect=OSError("dir unreadable")):
+            exc, _, mutated = self.run_boot(
+                [("enP2p1s0f0np0", "roceP2p1s0f0")],
+                {"enP2p1s0f0np0": spark_original("enP2p1s0f0np0")},
+                {"enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0")},
+                post_apply_states={"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0")},
+            )
+        self.assertIsInstance(exc, SystemExit)
+        self.assertIn("cannot list", str(exc))
+        self.assertEqual(len(mutated), 7)
+
+        # Saved port still untuned after set_policy -> boot() fails on check().
+        exc2, out2, mutated2 = self.run_boot(
+            [("enp1s0f0np0", "rocep1s0f0")],
+            {"enp1s0f0np0": spark_original("enp1s0f0np0")},
+            {"enp1s0f0np0.json": spark_original("enp1s0f0np0")},
+        )
+        self.assertIsInstance(exc2, SystemExit)
+        self.assertEqual(len(mutated2), 7)
+        self.assertIn("=> NOT tuned", out2)
+
+        # Saved port tuned + unapplied port untuned -> boot() succeeds.
+        exc3, out3, _ = self.run_boot(
+            [("enP2p1s0f0np0", "roceP2p1s0f0"), ("enp1s0f0np0", "rocep1s0f0")],
+            {"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0"), "enp1s0f0np0": spark_original("enp1s0f0np0")},
+            {"enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0")},
+        )
+        self.assertIsNone(exc3, out3)
+
+    def test_boot_all_saved_ports_missing_and_empty_state(self):
+        exc, out, mutated = self.run_boot(
+            [],
+            {},
+            {
+                "enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0"),
+                "enp1s0f0np0.json": spark_original("enp1s0f0np0"),
+            },
+        )
+        self.assertIsInstance(exc, SystemExit)
+        self.assertIn("enP2p1s0f0np0", str(exc))
+        self.assertIn("enp1s0f0np0", str(exc))
+        self.assertEqual(mutated, [])
+        self.assertEqual(out.count("missing or down; not tuned"), 2)
+
+        exc_empty, _, _ = self.run_boot([], {}, {})
+        self.assertIsInstance(exc_empty, SystemExit)
+        self.assertIn("no active RoCE port", str(exc_empty))
+
+    def test_boot_and_check_ignore_restored_archives_and_non_json(self):
+        saved_files = {
+            "enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0"),
+            "enp1s0f0np0.restored.1735300000000.json": spark_original("enp1s0f0np0"),
+            "README.txt": "note",
+        }
+        exc, out, mutated = self.run_boot(
+            [("enP2p1s0f0np0", "roceP2p1s0f0")],
+            {"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0")},
+            saved_files,
+        )
+        self.assertIsNone(exc, out)
+        self.assertEqual(mutated, [])
+
+        exc_chk, _, out_chk = self.run_check(
+            [("enP2p1s0f0np0", "roceP2p1s0f0")],
+            {"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0")},
+            saved_files,
+            via_main=True,
+        )
+        self.assertIsNone(exc_chk, out_chk)
+        self.assertNotIn("MISSING", out_chk)
+
+    def test_check_reports_missing_and_untuned_ports_and_exits_nonzero(self):
+        saved_both = {
+            "enP2p1s0f0np0.json": spark_original("enP2p1s0f0np0"),
+            "enp1s0f0np0.json": spark_original("enp1s0f0np0"),
+        }
+        tuned_states = {
+            "enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0"),
+            "enp1s0f0np0": spark_tuned("enp1s0f0np0"),
+        }
+
+        # Missing saved port -> MISSING => NOT tuned and exit 1.
+        exc, _, out = self.run_check(
+            [("enP2p1s0f0np0", "roceP2p1s0f0")], tuned_states, saved_both, via_main=True
+        )
+        self.assertIsInstance(exc, SystemExit)
+        self.assertEqual(exc.code, 1)
+        self.assertIn("enP2p1s0f0np0 (roceP2p1s0f0):", out)
+        self.assertIn("enp1s0f0np0: MISSING (saved state, missing or down) => NOT tuned", out)
+
+        # All saved ports missing -> both listed MISSING and exit 1.
+        exc_all, _, out_all = self.run_check([], {}, saved_both, via_main=True)
+        self.assertIsInstance(exc_all, SystemExit)
+        self.assertEqual(exc_all.code, 1)
+        self.assertIn("enP2p1s0f0np0: MISSING", out_all)
+        self.assertIn("enp1s0f0np0: MISSING", out_all)
+
+        # Discovered port untuned -> check() returns False and CLI exits 1.
+        exc_u, ok_u, out_u = self.run_check(
+            [("enP2p1s0f0np0", "roceP2p1s0f0"), ("enp1s0f0np0", "rocep1s0f0")],
+            {"enP2p1s0f0np0": spark_tuned("enP2p1s0f0np0"), "enp1s0f0np0": dodo_dec27_second_fn("enp1s0f0np0")},
+            saved_both,
+        )
+        self.assertIsNone(exc_u)
+        self.assertFalse(ok_u)
+        self.assertIn("=> NOT tuned", out_u)
+
+        # All ports present and tuned -> exit 0.
+        exc_ok, _, out_ok = self.run_check(
+            [("enP2p1s0f0np0", "roceP2p1s0f0"), ("enp1s0f0np0", "rocep1s0f0")],
+            tuned_states,
+            saved_both,
+            via_main=True,
+        )
+        self.assertIsNone(exc_ok, out_ok)
+        self.assertEqual(out_ok.count("=> tuned"), 2)
+        self.assertNotIn("NOT tuned", out_ok)
+
+    def test_check_handles_unreadable_state_dir_for_non_root(self):
+        fake_state = mock.MagicMock()
+        fake_state.__str__.return_value = "/var/lib/sparknest/fabric-qos"
+        fake_state.iterdir.side_effect = PermissionError("permission denied")
+
+        with mock.patch.object(self.tool, "STATE", fake_state), \
+                mock.patch.object(self.tool, "fabric_ports", return_value=[("enp1s0f0np0", "rocep1s0f0")]):
+            out = io.StringIO()
+            with mock.patch.object(self.tool, "state", return_value=spark_tuned("enp1s0f0np0")), \
+                    mock.patch("sys.stdout", out):
+                self.tool.main(["check"])
+            self.assertIn("=> tuned", out.getvalue())
+            self.assertIn("not root: cannot read", out.getvalue())
+
+            out2 = io.StringIO()
+            with mock.patch.object(self.tool, "state", return_value=spark_original("enp1s0f0np0")), \
+                    mock.patch("sys.stdout", out2):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.tool.main(["check"])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("=> NOT tuned", out2.getvalue())
 
 
 if __name__ == "__main__":
