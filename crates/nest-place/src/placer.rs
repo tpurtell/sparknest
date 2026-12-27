@@ -2,6 +2,7 @@
 
 use crate::admin::{self, AdminReq, AdminResp, JobProgress, NodeInfo};
 use crate::selector::{self, Manifest};
+use crate::small::aside;
 use crate::spec::{RuleSpec, Selector};
 use nest_data::Vfs;
 use nest_meta::{Command, StoreClass, query};
@@ -863,32 +864,32 @@ impl Placer {
             .into_iter()
             .map(|t| t.store)
             .collect();
-        let c = self.conn()?;
-        for e in m.entries.iter().filter(|e| e.stable) {
-            for s in &places {
-                if !query::has_live_replica(&c, e.file, e.generation, *s).map_err(sql)? {
-                    return Ok(false);
+        self.vfs
+            .data()
+            .walk(move |c| {
+                for e in m.entries.iter().filter(|e| e.stable) {
+                    for s in &places {
+                        if !query::has_live_replica(c, e.file, e.generation, *s).map_err(sql)? {
+                            return Ok(false);
+                        }
+                    }
                 }
-            }
-        }
-        Ok(true)
+                Ok(true)
+            })
+            .await
     }
 
     pub async fn manifest(&self, sel: &Selector) -> NestResult<Manifest> {
         let vfs = self.vfs.clone();
-        selector::resolve(
-            || self.conn(),
-            sel,
-            |f| {
-                let vfs = vfs.clone();
-                async move {
-                    let (fh, _) = vfs.open(f, 0).await?;
-                    let r = vfs.read(fh, 0, 4096).await;
-                    vfs.release(fh, None).await;
-                    r
-                }
-            },
-        )
+        selector::resolve(self.vfs.data(), sel, |f| {
+            let vfs = vfs.clone();
+            async move {
+                let (fh, _) = vfs.open(f, 0).await?;
+                let r = vfs.read(fh, 0, 4096).await;
+                vfs.release(fh, None).await;
+                r
+            }
+        })
         .await
     }
 
@@ -917,7 +918,9 @@ impl Placer {
         let nodes = self.nodes()?;
         let infos = futures::future::join_all(nodes.iter().map(|h| async move {
             if h.node == self.vfs.data().id() {
-                return (h.clone(), Ok(self.admin.info()));
+                let a = self.admin.clone();
+                let i = tokio::task::spawn_blocking(move || a.info()).await;
+                return (h.clone(), i.map_err(|e| NestError::Io(e.to_string())));
             }
             let r = admin::call(self.rpc(), h.node, &AdminReq::Info, within).await;
             (
@@ -1241,22 +1244,38 @@ impl Placer {
         if dest == id {
             return Err(NestError::Invalid("drain it onto another disk".into()));
         }
-        let c = self.conn()?;
-        let files: Vec<(FileId, u64)> = query::store_inventory(&c, id)
-            .map_err(sql)?
+        let files: Vec<(FileId, u64)> = self
+            .current_in(id)
+            .await?
             .into_iter()
-            .filter_map(|(f, g)| {
-                let a = query::getattr(&c, f).ok()??;
-                (a.generation == g).then_some((f, a.size))
-            })
+            .map(|(f, _, size)| (f, size))
             .collect();
-        drop(c);
         let hname = self
             .nodes()?
             .into_iter()
             .find(|h| h.node == host)
             .map_or_else(|| format!("node{host}"), |h| h.name);
         self.move_local_job(format!("drain {dname}"), hname, host, files, id, vec![dest])
+            .await
+    }
+
+    /// The current copies `store` holds, with their sizes.
+    async fn current_in(
+        &self,
+        store: StoreId,
+    ) -> NestResult<Vec<(FileId, nest_types::Generation, u64)>> {
+        self.vfs
+            .data()
+            .walk(move |c| {
+                Ok(query::store_inventory(c, store)
+                    .map_err(sql)?
+                    .into_iter()
+                    .filter_map(|(f, g)| {
+                        let a = query::getattr(c, f).ok()??;
+                        (a.generation == g).then_some((f, g, a.size))
+                    })
+                    .collect())
+            })
             .await
     }
 
@@ -1284,16 +1303,7 @@ impl Placer {
         // its objects: the archive's marker is there.
         let identity = self.vfs.data().store_identity(src, &sname);
         self.adopt_here(host, src, dest, &identity, false).await?;
-        let c = self.conn()?;
-        let files: Vec<(FileId, nest_types::Generation, u64)> = query::store_inventory(&c, src)
-            .map_err(sql)?
-            .into_iter()
-            .filter_map(|(f, g)| {
-                let a = query::getattr(&c, f).ok()??;
-                (a.generation == g).then_some((f, g, a.size))
-            })
-            .collect();
-        drop(c);
+        let files = self.current_in(src).await?;
         // The first gateway that answers checks the folder.
         let me = self.vfs.data().id();
         let mut last = NestError::Unavailable(format!("no gateway of {sname} answered"));
@@ -1487,7 +1497,11 @@ impl Placer {
         let (id, _, _) = self.find_disk(name)?;
         let mut forgot = 0;
         if forget_copies {
-            let copies = query::store_inventory(&self.conn()?, id).map_err(sql)?;
+            let copies = self
+                .vfs
+                .data()
+                .walk(move |c| query::store_inventory(c, id).map_err(sql))
+                .await?;
             for (file, generation) in copies {
                 match self.vfs.evict_generation(file, generation, id).await {
                     Ok(()) => forgot += 1,
@@ -1592,29 +1606,33 @@ impl Placer {
             );
             t
         };
-        let c = self.conn()?;
-        let mut out = Vec::new();
-        for h in hosts {
-            let mut r = Readiness {
-                host: h.name.clone(),
-                files: m.entries.len() as u64,
-                bytes: m.bytes(),
-                missing_files: 0,
-                missing_bytes: 0,
-                ready: false,
-            };
-            for e in &m.entries {
-                let held =
-                    query::has_live_replica(&c, e.file, e.generation, h.store).map_err(sql)?;
-                if !(e.stable && held) {
-                    r.missing_files += 1;
-                    r.missing_bytes += e.size;
+        self.vfs
+            .data()
+            .walk(move |c| {
+                let mut out = Vec::new();
+                for h in hosts {
+                    let mut r = Readiness {
+                        host: h.name.clone(),
+                        files: m.entries.len() as u64,
+                        bytes: m.bytes(),
+                        missing_files: 0,
+                        missing_bytes: 0,
+                        ready: false,
+                    };
+                    for e in &m.entries {
+                        let held = query::has_live_replica(c, e.file, e.generation, h.store)
+                            .map_err(sql)?;
+                        if !(e.stable && held) {
+                            r.missing_files += 1;
+                            r.missing_bytes += e.size;
+                        }
+                    }
+                    r.ready = r.missing_files == 0;
+                    out.push(r);
                 }
-            }
-            r.ready = r.missing_files == 0;
-            out.push(r);
-        }
-        Ok((m, out))
+                Ok((m, out))
+            })
+            .await
     }
 
     /// Make every host hold a complete copy of the selection. Returns a job
@@ -1674,6 +1692,7 @@ impl Placer {
         parallel: usize,
     ) -> NestResult<Vec<String>> {
         job.lock().pending = m.entries.iter().filter(|e| !e.stable).count() as u64;
+        let m = Arc::new(m);
         // Drain every destination even when another cannot start. Keep
         // transport errors distinct from file failures so a move cannot
         // proceed to its removal phase after an uncertain start.
@@ -1715,7 +1734,7 @@ impl Placer {
     async fn run_host_part(
         &self,
         job: &Mutex<ClusterJob>,
-        m: &Manifest,
+        m: &Arc<Manifest>,
         h: &Target,
         parallel: usize,
         part: usize,
@@ -1775,22 +1794,26 @@ impl Placer {
     async fn start_host_part(
         &self,
         job: &Mutex<ClusterJob>,
-        m: &Manifest,
+        m: &Arc<Manifest>,
         h: &Target,
         parallel: usize,
         part: usize,
     ) -> NestResult<Option<u64>> {
-        let files: Vec<(FileId, u64)> = {
-            let c = self.conn()?;
-            m.entries
-                .iter()
-                .filter(|e| e.stable)
-                .filter(|e| {
-                    !query::has_live_replica(&c, e.file, e.generation, h.store).unwrap_or(false)
-                })
-                .map(|e| (e.file, e.size))
-                .collect()
-        };
+        let (m, store) = (m.clone(), h.store);
+        let files: Vec<(FileId, u64)> = self
+            .vfs
+            .data()
+            .walk(move |c| {
+                Ok(m.entries
+                    .iter()
+                    .filter(|e| e.stable)
+                    .filter(|e| {
+                        !query::has_live_replica(c, e.file, e.generation, store).unwrap_or(false)
+                    })
+                    .map(|e| (e.file, e.size))
+                    .collect())
+            })
+            .await?;
         let hid = rand::random::<u64>();
         job.lock().copy_parts[part].1 = JobProgress {
             total_files: files.len() as u64,
@@ -1945,7 +1968,7 @@ impl Placer {
         }
         // This node's staging copies of files now held elsewhere go.
         let store = me.live_store();
-        let small = self.small_kept()?;
+        let small = self.small_kept().await?;
         for (node, files) in &to {
             if !started.iter().any(|(n, _)| n == node) {
                 continue;
@@ -2071,38 +2094,36 @@ impl Placer {
                 revision.clone(),
             );
             let store = here.live_store();
-            let held = |m: &Manifest| -> (u64, u64) {
-                let Ok(c) = me.conn() else { return (0, 0) };
-                m.entries
-                    .iter()
-                    .filter(|e| {
-                        e.stable
-                            && store.host().is_some_and(|n| {
-                                query::host_holds(&c, e.file, e.generation, n).unwrap_or(false)
-                            })
-                    })
-                    .fold((0, 0), |(n, b), e| (n + 1, b + e.size))
+            let held = async || -> Option<(u64, u64)> {
+                let m = me.manifest(&sel).await.ok()?;
+                let r = me.vfs.data().walk(move |c| {
+                    Ok(m.entries
+                        .iter()
+                        .filter(|e| {
+                            e.stable
+                                && store.host().is_some_and(|n| {
+                                    query::host_holds(c, e.file, e.generation, n).unwrap_or(false)
+                                })
+                        })
+                        .fold((0, 0), |(n, b), e| (n + 1, b + e.size)))
+                });
+                Some(r.await.unwrap_or((0, 0)))
             };
-            let (n0, b0) = match me.manifest(&sel).await {
-                Ok(m) => held(&m),
-                Err(_) => (0, 0),
-            };
+            let (n0, b0) = held().await.unwrap_or((0, 0));
             let dl = tokio::spawn(async move {
                 crate::hfimport::download(&h, &m, &r, &k, v.as_deref(), || prog.lock().cancelled)
                     .await
             });
             while !dl.is_finished() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Ok(m) = me.manifest(&sel).await {
-                    let (n, b) = held(&m);
+                if let Some((n, b)) = held().await {
                     let mut p = progress.lock();
                     p.files = n.saturating_sub(n0);
                     p.copied_bytes = b.saturating_sub(b0);
                 }
             }
             let r = dl.await.map_err(|e| NestError::Io(e.to_string()))?;
-            if let Ok(m) = me.manifest(&sel).await {
-                let (n, b) = held(&m);
+            if let Some((n, b)) = held().await {
                 let mut p = progress.lock();
                 p.files = n.saturating_sub(n0);
                 p.copied_bytes = b.saturating_sub(b0);
@@ -3570,11 +3591,15 @@ impl Placer {
     }
 
     /// Remove copies of the selection from `hosts` (never the last live copy).
-    pub async fn evict(&self, sel: &Selector, hosts: &[String]) -> NestResult<Vec<EvictReport>> {
+    pub async fn evict(
+        self: &Arc<Self>,
+        sel: &Selector,
+        hosts: &[String],
+    ) -> NestResult<Vec<EvictReport>> {
         let m = self.manifest(sel).await?;
         tracing::info!(selector = %sel.describe(), from = ?hosts, files = m.entries.len(), "evict");
         let files: Vec<FileId> = m.entries.iter().map(|e| e.file).collect();
-        let small = self.small_kept()?;
+        let small = self.small_kept().await?;
         let mut out = Vec::new();
         for h in self.resolve_targets(hosts).await? {
             let (kept, files): (Vec<FileId>, Vec<FileId>) =
@@ -3679,8 +3704,8 @@ impl Placer {
         Ok(id)
     }
 
-    async fn evict_files(&self, files: &[FileId], hosts: &[String]) -> NestResult<()> {
-        let small = self.small_kept()?;
+    async fn evict_files(self: &Arc<Self>, files: &[FileId], hosts: &[String]) -> NestResult<()> {
+        let small = self.small_kept().await?;
         for h in self.resolve_targets(hosts).await? {
             match admin::call(
                 self.rpc(),
@@ -3882,19 +3907,18 @@ impl Placer {
     /// Propose a plan to reach `free` bytes free on each named host/@group,
     /// offloading sole copies only into the `archives` named (none: only
     /// redundant copies are removed).
-    pub async fn plan(&self, goal: crate::plan::Goal) -> NestResult<crate::plan::Plan> {
+    pub async fn plan(self: &Arc<Self>, goal: crate::plan::Goal) -> NestResult<crate::plan::Plan> {
         self.plan_in(goal, "").await
     }
 
     /// `plan`, with copies named after the Hugging Face repos under `hub`.
     pub async fn plan_in(
-        &self,
+        self: &Arc<Self>,
         goal: crate::plan::Goal,
         hub: &str,
     ) -> NestResult<crate::plan::Plan> {
-        let mut p = crate::plan::make(self, goal).await?;
-        let c = self.conn()?;
-        let hub = hub.to_string();
+        let (me, c, hub) = (self.clone(), self.conn()?, hub.to_string());
+        let mut p = aside(async move { crate::plan::make(&me, goal).await }).await?;
         p = tokio::task::spawn_blocking(move || crate::plan::label(&c, &hub, &mut p).map(|_| p))
             .await
             .map_err(|e| NestError::Io(e.to_string()))??;
@@ -4014,7 +4038,9 @@ impl Placer {
                     };
                     // Revalidate: a rule made since planning may now need
                     // some of these copies here.
-                    let required = crate::plan::requirements(&me).await?;
+                    let at = me.clone();
+                    let required =
+                        aside(async move { crate::plan::requirements(&at).await }).await?;
                     let (copies, now_required): (Vec<_>, Vec<_>) = copies
                         .iter()
                         .cloned()
@@ -4055,18 +4081,19 @@ impl Placer {
                     }
                     // Moving: only what the keeping host now holds.
                     let copies: Vec<_> = if copies.iter().any(|x| x.keeper.or(requires).is_some()) {
-                        let c = me.conn()?;
-                        let (keep, skip): (Vec<_>, Vec<_>) = copies.into_iter().partition(|x| {
-                            x.keeper.or(requires).is_none_or(|k| {
-                                query::has_live_replica(
-                                    &c,
-                                    x.file,
-                                    x.generation,
-                                    crate::plan::store_of(k),
-                                )
-                                .unwrap_or(false)
+                        let (keep, skip): (Vec<_>, Vec<_>) = me
+                            .vfs
+                            .data()
+                            .walk(move |c| {
+                                Ok(copies.into_iter().partition(|x| {
+                                    x.keeper.or(requires).is_none_or(|k| {
+                                        let k = crate::plan::store_of(k);
+                                        query::has_live_replica(c, x.file, x.generation, k)
+                                            .unwrap_or(false)
+                                    })
+                                }))
                             })
-                        });
+                            .await?;
                         if !skip.is_empty() {
                             let mut j = job.lock();
                             let p = j.plan_host(host.clone());
@@ -4451,22 +4478,28 @@ impl Placer {
             )));
         }
         // Its live store and every disk it had (ADR-073).
-        let c = self.conn()?;
-        let mut copies = Vec::new();
-        for st in query::stores(&c).map_err(sql)? {
-            if st.id.host() == Some(host.node) {
-                for (f, g) in query::store_inventory(&c, st.id).map_err(sql)? {
-                    copies.push((f, g, st.id));
+        let node = host.node;
+        let copies = self
+            .vfs
+            .data()
+            .walk(move |c| {
+                let mut copies = Vec::new();
+                for st in query::stores(c).map_err(sql)? {
+                    if st.id.host() == Some(node) {
+                        for (f, g) in query::store_inventory(c, st.id).map_err(sql)? {
+                            copies.push((f, g, st.id));
+                        }
+                    }
                 }
-            }
-        }
-        let live = host.node.live_store();
-        if !copies.iter().any(|(_, _, s)| *s == live) {
-            for (f, g) in query::store_inventory(&c, live).map_err(sql)? {
-                copies.push((f, g, live));
-            }
-        }
-        drop(c);
+                let live = node.live_store();
+                if !copies.iter().any(|(_, _, s)| *s == live) {
+                    for (f, g) in query::store_inventory(c, live).map_err(sql)? {
+                        copies.push((f, g, live));
+                    }
+                }
+                Ok(copies)
+            })
+            .await?;
         tracing::warn!(host = %host.name, copies = copies.len(), "forgetting a lost host's copies");
         let (mut retired, mut kept) = (0, Vec::new());
         for (file, generation, store) in copies {

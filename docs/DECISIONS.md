@@ -4510,3 +4510,26 @@ other readers.
 from the disk all the same. On raptor that costs nothing: loads of cached
 files got 4.1 to 6.4 GB/s with the old code, less than either disk gives
 now. A host with a slow disk and the file in memory loses by it.
+
+## ADR-120 — No walk on the runtime's threads (2026-12-27)
+
+**Context.** The API and the placer read the metadata where they were
+called: on a thread of the async runtime. For one file that takes
+microseconds. For a tree, all links or all copies of a store it takes up to
+seconds, and the same threads answer heartbeats and hand out I/O: listing the
+rules cost raptor its place as leader about twice a day (#1436), and
+`nest where /hf-home/hub` held a thread for 2.4 s.
+
+**Decision.** What grows with the tree, the links or the number of files goes
+through `DataNode::walk`: `with_reader` on a blocking thread. Selectors
+(`selector::resolve`), readiness, rules, replicate, evict, drain, adopt,
+`nest ls`, the hub's list, `nest rm` and backups use it. Plans compute for
+long between their waits, so the whole of one runs aside (`small::aside`).
+Lookups of a single path stay where they are. The summary of a rule reuses
+the manifest the listing has just made.
+
+**Consequence.** Such a request takes as long as before, but nothing waits
+for it. A request that is dropped still finishes its walk. The test
+`requests_over_many_files_do_not_hold_up_the_daemon` runs the API on one
+thread with a probe beside it: 51 ms at most in a debug build, over 3 s
+before. A new endpoint that walks belongs in that test.

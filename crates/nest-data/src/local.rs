@@ -2,7 +2,7 @@ use crate::claim::{Claim, Claims, Removal};
 use nest_meta::{Effect, query};
 use nest_raft::{EffectHandler, MetaNode, SmEvent};
 use nest_store::{ObjectKey, ObjectStore};
-use nest_types::{FileId, Generation, NodeId, SessionId, StoreId};
+use nest_types::{FileId, Generation, NestError, NestResult, NodeId, SessionId, StoreId};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -626,6 +626,21 @@ impl DataNode {
             pool.push(c);
         }
         r
+    }
+
+    /// `with_reader` on a blocking thread, for reads that grow with the tree,
+    /// the links or the number of files. The runtime's own threads also
+    /// answer heartbeats: one held up for seconds costs the host its peers,
+    /// and a leader its place (#1436).
+    pub async fn walk<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&rusqlite::Connection) -> NestResult<T> + Send + 'static,
+    ) -> NestResult<T> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.with_reader(|c| Ok(f(c))))
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?
+            .map_err(|e| NestError::Io(format!("metadata: {e}")))?
     }
 
     /// The in-memory part of `servable`: lease held, not fenced. For

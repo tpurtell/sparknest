@@ -3,6 +3,14 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — No walk on the runtime's threads (after 0.11.0; #1436, ADR-120)
+
+Requests that go over a tree, all links or all copies no longer run on the
+threads that answer heartbeats: `nest where`, `nest ls`, `nest hf ls`,
+`nest rm`, plans, rules, replicate, evict, drain and backups. In a debug
+build over 43,000 names, the longest a request holds such a thread went from
+3.2 s to 51 ms; the requests take as long as before.
+
 ## 2026-12-27 — A push source reuses its buffers (after 0.11.0; #1432, ADR-119)
 
 A push source's direct reads went through the page cache, because they read

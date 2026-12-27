@@ -391,8 +391,6 @@ struct LsEntry {
 
 async fn ls(State(api): State<Api>, Query(q): Query<PathQ>) -> R<serde_json::Value> {
     let path = api.ns(&q.path);
-    let c = api.conn()?;
-    let (id, _) = selector::resolve_path(&c, &path)?;
     // Store ids to names: nodes' live stores and archive stores.
     let mut names: HashMap<u64, String> = api
         .placer
@@ -406,10 +404,24 @@ async fn ls(State(api): State<Api>, Query(q): Query<PathQ>) -> R<serde_json::Val
             .into_iter()
             .map(|(id, name, _)| (id.0, name)),
     );
+    let at = path.clone();
+    let list = move |c: &rusqlite::Connection| list(c, &at, &names);
+    let entries = api.vfs.data().walk(list).await?;
+    Ok(Json(json!({ "path": path, "entries": entries })))
+}
+
+/// The entries of the directory at `path`, or the file there.
+fn list(
+    c: &rusqlite::Connection,
+    path: &str,
+    names: &HashMap<u64, String>,
+) -> nest_types::NestResult<Vec<LsEntry>> {
+    let sql = |e: rusqlite::Error| NestError::Io(e.to_string());
+    let (id, _) = selector::resolve_path(c, path)?;
     let host = |n: u64| names.get(&n).cloned().unwrap_or_else(|| format!("node{n}"));
-    let entry = |name: String, a: nest_types::FileAttr| -> Result<LsEntry, ApiError> {
-        let hosts = query::replicas(&c, a.id)
-            .map_err(|e| bad(e.to_string()))?
+    let entry = |name: String, a: nest_types::FileAttr| -> nest_types::NestResult<LsEntry> {
+        let hosts = query::replicas(c, a.id)
+            .map_err(sql)?
             .into_iter()
             .filter(|r| r.generation == a.generation)
             .map(|r| host(r.store.0))
@@ -422,26 +434,26 @@ async fn ls(State(api): State<Api>, Query(q): Query<PathQ>) -> R<serde_json::Val
             writing_on: (a.gen_state == GenState::Owned)
                 .then(|| host(a.owner.map(|o| o.0).unwrap_or(0))),
             hosts,
-            target: query::readlink(&c, a.id)
+            target: query::readlink(c, a.id)
                 .ok()
                 .flatten()
                 .map(|t| String::from_utf8_lossy(&t).into_owned()),
         })
     };
-    let a = query::getattr(&c, id)
-        .map_err(|e| bad(e.to_string()))?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, path.clone()))?;
+    let a = query::getattr(c, id)
+        .map_err(sql)?
+        .ok_or(NestError::NotFound)?;
     let mut out = Vec::new();
     if a.kind == FileKind::Directory {
         let mut after = 0;
         loop {
-            let batch = query::readdir(&c, id, after, 1024).map_err(|e| bad(e.to_string()))?;
+            let batch = query::readdir(c, id, after, 1024).map_err(sql)?;
             if batch.is_empty() {
                 break;
             }
             for (cookie, e) in batch {
                 after = cookie;
-                if let Some(ea) = query::getattr(&c, e.id).map_err(|e| bad(e.to_string()))? {
+                if let Some(ea) = query::getattr(c, e.id).map_err(sql)? {
                     out.push(entry(String::from_utf8_lossy(&e.name).into_owned(), ea)?);
                 }
             }
@@ -449,7 +461,7 @@ async fn ls(State(api): State<Api>, Query(q): Query<PathQ>) -> R<serde_json::Val
     } else {
         out.push(entry(path.rsplit('/').next().unwrap_or("").to_string(), a)?);
     }
-    Ok(Json(json!({ "path": path, "entries": out })))
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -588,7 +600,9 @@ fn yes() -> bool {
 async fn seal(State(api): State<Api>, Json(r): Json<SealReq>) -> R<serde_json::Value> {
     let path = api.ns(&r.path);
     let m: Manifest = if r.recursive {
-        selector::resolve_tree(&api.conn()?, &path)?
+        let at = path.clone();
+        let tree = move |c: &rusqlite::Connection| selector::resolve_tree(c, &at);
+        api.vfs.data().walk(tree).await?
     } else {
         let (id, _) = selector::resolve_path(&api.conn()?, &path)?;
         Manifest {
@@ -700,17 +714,17 @@ async fn set_passthrough(
 /// How many of a selector's files are marked always passthrough.
 async fn get_passthrough(State(api): State<Api>, Query(q): Query<DetailQ>) -> R<serde_json::Value> {
     let entries = selected_files(&api, &q.selector).await?;
-    let c = api.conn()?;
-    let mut always = 0;
-    for e in &entries {
-        if query::read_hints(&c, e.file)
-            .map_err(|e| NestError::Io(e.to_string()))?
-            .1
-        {
-            always += 1;
+    let files = entries.len();
+    let marked = move |c: &rusqlite::Connection| {
+        let mut always = 0;
+        for e in &entries {
+            let hints = query::read_hints(c, e.file).map_err(|e| NestError::Io(e.to_string()))?;
+            always += usize::from(hints.1);
         }
-    }
-    Ok(Json(json!({ "files": entries.len(), "always": always })))
+        Ok(always)
+    };
+    let always = api.vfs.data().walk(marked).await?;
+    Ok(Json(json!({ "files": files, "always": always })))
 }
 
 #[derive(Deserialize)]
@@ -755,6 +769,7 @@ fn split_hosts(h: &Option<String>) -> Vec<String> {
 async fn where_(State(api): State<Api>, Query(q): Query<WhereQ>) -> R<serde_json::Value> {
     let sel = api.selector(&q.selector)?;
     let (m, ready) = api.placer.readiness(&sel, &split_hosts(&q.hosts)).await?;
+    let m = Arc::new(m);
     let unreachable: Vec<_> = api
         .placer
         .unreachable(&m)
@@ -824,11 +839,12 @@ async fn rules(State(api): State<Api>) -> R<serde_json::Value> {
         // Gone: what it names no longer exists (deleted outside
         // sparknest's own deletes, which remove such rules); it holds
         // nothing and plans pass over it. Checked live, not cached.
-        let gone = matches!(api.placer.rule_manifest(&spec.selector).await, Ok(None));
+        let live = api.placer.rule_manifest(&spec.selector).await;
+        let gone = matches!(live, Ok(None));
         let summary = if gone {
             json!({ "error": "holds nothing: what it names is gone" })
         } else {
-            selection_summary(&api, &spec.selector.describe())
+            selection_summary(&api, &spec.selector.describe(), live.ok().flatten())
                 .await
                 .unwrap_or_else(|| json!({ "error": "selection not found" }))
         };
@@ -923,7 +939,7 @@ async fn jobs(State(api): State<Api>) -> R<serde_json::Value> {
     for j in jobs {
         let mut v = serde_json::to_value(&j).map_err(|e| bad(e.to_string()))?;
         if let Some(sel) = j.what.strip_prefix("replicate ")
-            && let Some(sum) = selection_summary(&api, sel).await
+            && let Some(sum) = selection_summary(&api, sel, None).await
         {
             v["summary"] = sum;
         }
@@ -934,8 +950,13 @@ async fn jobs(State(api): State<Api>) -> R<serde_json::Value> {
 
 /// What a selection covers, for people (`models`, `files`, `bytes`, and
 /// every `paths`), remembered by its text: jobs ask for the same ones every
-/// few seconds and a finished job's selection is what it was.
-async fn selection_summary(api: &Api, sel: &str) -> Option<serde_json::Value> {
+/// few seconds and a finished job's selection is what it was. `live`: what
+/// it covers now, if the caller has just looked.
+async fn selection_summary(
+    api: &Api,
+    sel: &str,
+    live: Option<Manifest>,
+) -> Option<serde_json::Value> {
     type Cache = std::sync::Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>;
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -944,20 +965,19 @@ async fn selection_summary(api: &Api, sel: &str) -> Option<serde_json::Value> {
     {
         return Some(v.clone());
     }
-    let parsed = api.selector(sel).ok()?;
-    let m = api.placer.manifest(&parsed).await.ok()?;
-    let c = api.conn().ok()?;
-    // Off the async workers: they also answer heartbeats.
-    let v = tokio::task::spawn_blocking(move || {
-        json!({
+    let m = match live {
+        Some(m) => m,
+        None => api.placer.manifest(&api.selector(sel).ok()?).await.ok()?,
+    };
+    let sum = move |c: &rusqlite::Connection| {
+        Ok(json!({
             "files": m.entries.len(),
             "bytes": m.bytes(),
-            "models": models_of(&c, m.entries.iter().map(|e| e.path.as_str())),
+            "models": models_of(c, m.entries.iter().map(|e| e.path.as_str())),
             "paths": m.entries.iter().map(|e| &e.path).collect::<Vec<_>>(),
-        })
-    })
-    .await
-    .ok()?;
+        }))
+    };
+    let v = api.vfs.data().walk(sum).await.ok()?;
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 512 {
         g.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(300));
@@ -2248,6 +2268,47 @@ async fn hf_detail(State(api): State<Api>, Query(q): Query<DetailQ>) -> R<serde_
     })))
 }
 
+/// Every repo in the hub folder `hub`: its kind, its name (`org/name`), its
+/// folder and the snapshots in it. None if there is no such folder.
+#[allow(clippy::type_complexity)]
+fn cached_repos(
+    c: &rusqlite::Connection,
+    hub: &str,
+) -> nest_types::NestResult<Vec<(&'static str, String, String, Vec<String>)>> {
+    let mut repos = Vec::new();
+    let Ok((hub_id, _)) = selector::resolve_path(c, hub) else {
+        return Ok(repos);
+    };
+    let mut after = 0;
+    loop {
+        let batch =
+            query::readdir(c, hub_id, after, 1024).map_err(|e| NestError::Io(e.to_string()))?;
+        if batch.is_empty() {
+            return Ok(repos);
+        }
+        for (cookie, e) in batch {
+            after = cookie;
+            let dir = String::from_utf8_lossy(&e.name).into_owned();
+            let (kind, rest) = if let Some(r) = dir.strip_prefix("models--") {
+                ("model", r)
+            } else if let Some(r) = dir.strip_prefix("datasets--") {
+                ("dataset", r)
+            } else {
+                continue;
+            };
+            let snaps = selector::resolve_path(c, &format!("{hub}/{dir}/snapshots"))
+                .ok()
+                .and_then(|(id, _)| query::readdir(c, id, 0, 1000).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, e)| String::from_utf8_lossy(&e.name).into_owned())
+                .filter(|n| n != "." && n != "..")
+                .collect();
+            repos.push((kind, rest.replacen("--", "/", 1), dir, snaps));
+        }
+    }
+}
+
 async fn hf_repos(State(api): State<Api>) -> R<serde_json::Value> {
     let hub = api.hub.clone();
     let names: HashMap<_, _> = api
@@ -2261,50 +2322,15 @@ async fn hf_repos(State(api): State<Api>) -> R<serde_json::Value> {
         .usage(nest_data::usage::now_ms().saturating_sub(MONTH_MS))
         .await
         .unwrap_or_default();
-    let c = api.conn()?;
-    let (hub_id, _) = match selector::resolve_path(&c, &hub) {
-        Ok(x) => x,
-        Err(_) => return Ok(Json(json!({ "hub": hub, "repos": [] }))),
-    };
-    let mut repos = Vec::new();
-    let mut after = 0;
-    loop {
-        let batch = query::readdir(&c, hub_id, after, 1024).map_err(|e| bad(e.to_string()))?;
-        if batch.is_empty() {
-            break;
-        }
-        for (cookie, e) in batch {
-            after = cookie;
-            let name = String::from_utf8_lossy(&e.name).into_owned();
-            let (kind, rest) = if let Some(r) = name.strip_prefix("models--") {
-                ("model", r)
-            } else if let Some(r) = name.strip_prefix("datasets--") {
-                ("dataset", r)
-            } else {
-                continue;
-            };
-            repos.push((kind, rest.replacen("--", "/", 1), name));
-        }
-    }
-    drop(c);
+    let at = hub.clone();
+    let repos = api.vfs.data().walk(move |c| cached_repos(c, &at)).await?;
     let all_refs = hub_refs(&api).await;
     // A repo with several named revisions cached (quant branches,
     // typically) is one row per branch, named and selected by it. Snapshots
     // no ref names are what updates left behind: they stay in the repo's
     // own row, and a repo with fewer than two named ones is not split.
     let mut rows = Vec::new();
-    for (kind, repo, dir) in repos {
-        let snaps: Vec<String> = {
-            let c = api.conn()?;
-            selector::resolve_path(&c, &format!("{hub}/{dir}/snapshots"))
-                .ok()
-                .and_then(|(id, _)| query::readdir(&c, id, 0, 1000).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, e)| String::from_utf8_lossy(&e.name).into_owned())
-                .filter(|n| n != "." && n != "..")
-                .collect()
-        };
+    for (kind, repo, dir, snaps) in repos {
         let names = all_refs.get(&dir);
         let named: Vec<&Vec<String>> = snaps
             .iter()

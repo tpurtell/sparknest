@@ -174,7 +174,7 @@ async fn a_host_that_is_down_is_named_skipped_and_caught_up_later() {
     let sel = Selector::parse("/hf-home/hub", "/hub").unwrap();
     let m = p.manifest(&sel).await.unwrap();
     assert_eq!(
-        p.unreachable(&m).await.unwrap(),
+        p.unreachable(&m.into()).await.unwrap(),
         [("/hf-home/hub/tokenizer.json".into(), vec!["n5".into()])]
     );
 

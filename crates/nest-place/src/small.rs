@@ -103,6 +103,7 @@ impl Placer {
     }
 
     /// The files the rule covers, with where their copies are.
+    /// Goes over the whole hub: only from a blocking thread.
     pub(crate) fn small_held(&self) -> NestResult<Vec<HeldFile>> {
         let limit = self.small_limit()?;
         let c = self.conn()?;
@@ -121,11 +122,15 @@ impl Placer {
             .collect())
     }
 
-    pub(crate) fn small_kept(&self) -> NestResult<Kept> {
-        Ok(Kept {
-            files: self.small_held()?.into_iter().map(|f| f.file).collect(),
-            fabric: self.fabric_hosts()?,
+    pub(crate) async fn small_kept(self: &Arc<Self>) -> NestResult<Kept> {
+        let me = self.clone();
+        blocking(move || {
+            Ok(Kept {
+                files: me.small_held()?.into_iter().map(|f| f.file).collect(),
+                fabric: me.fabric_hosts()?,
+            })
         })
+        .await
     }
 
     /// The hosts a live copy can be read through: its host, or an
@@ -388,26 +393,38 @@ impl Placer {
     /// Of `m`'s settled files, those no host that answers holds, with the
     /// names of their holders. Asks the hosts only if some file is neither
     /// here nor on a host this one is connected to.
-    pub async fn unreachable(&self, m: &Manifest) -> NestResult<Vec<(String, Vec<String>)>> {
+    pub async fn unreachable(&self, m: &Arc<Manifest>) -> NestResult<Vec<(String, Vec<String>)>> {
         let me = self.vfs().data().id();
         let servers = self.servers()?;
-        let mut away: Vec<(&Entry, HashSet<NodeId>)> = Vec::new();
-        {
-            let c = self.conn()?;
-            for e in m.entries.iter().filter(|e| e.stable && e.size > 0) {
-                let on: HashSet<NodeId> = query::replicas(&c, e.file)
-                    .map_err(sql)?
-                    .into_iter()
-                    .filter(|r| {
-                        r.generation == e.generation && r.state == nest_types::ReplicaState::Live
-                    })
-                    .flat_map(|r| servers(r.store))
-                    .collect();
-                if !on.iter().any(|n| *n == me || self.rpc().connected(*n)) {
-                    away.push((e, on));
+        let near: HashSet<NodeId> = self
+            .nodes()?
+            .into_iter()
+            .map(|h| h.node)
+            .filter(|n| *n == me || self.rpc().connected(*n))
+            .collect();
+        let m = m.clone();
+        let away = self
+            .vfs()
+            .data()
+            .walk(move |c| {
+                let mut away: Vec<(String, HashSet<NodeId>)> = Vec::new();
+                for e in m.entries.iter().filter(|e| e.stable && e.size > 0) {
+                    let on: HashSet<NodeId> = query::replicas(c, e.file)
+                        .map_err(sql)?
+                        .into_iter()
+                        .filter(|r| {
+                            r.generation == e.generation
+                                && r.state == nest_types::ReplicaState::Live
+                        })
+                        .flat_map(|r| servers(r.store))
+                        .collect();
+                    if on.is_disjoint(&near) {
+                        away.push((e.path.clone(), on));
+                    }
                 }
-            }
-        }
+                Ok(away)
+            })
+            .await?;
         if away.is_empty() {
             return Ok(Vec::new());
         }
@@ -416,13 +433,13 @@ impl Placer {
         Ok(away
             .into_iter()
             .filter(|(_, on)| on.is_disjoint(&up))
-            .map(|(e, on)| {
+            .map(|(path, on)| {
                 let names = status
                     .iter()
                     .filter(|s| on.contains(&s.node))
                     .map(|s| s.name.clone())
                     .collect();
-                (e.path.clone(), names)
+                (path, names)
             })
             .collect())
     }
@@ -513,12 +530,21 @@ fn answering(status: &[NodeStatus]) -> impl Iterator<Item = &NodeStatus> {
         .filter(|s| s.info.as_ref().is_some_and(|i| i.serving))
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> NestResult<T> + Send + 'static,
 ) -> NestResult<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| NestError::Io(e.to_string()))?
+}
+
+/// Run an async function that also computes for long between its waits on a
+/// blocking thread, for the reason given at `DataNode::walk`.
+pub(crate) async fn aside<T: Send + 'static>(
+    f: impl Future<Output = NestResult<T>> + Send + 'static,
+) -> NestResult<T> {
+    let rt = tokio::runtime::Handle::current();
+    blocking(move || rt.block_on(f)).await
 }
 
 /// On the leader: after changes, and now and then, make the copies that

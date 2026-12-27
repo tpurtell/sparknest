@@ -1037,7 +1037,13 @@ impl Handler for AdminService {
             let a = a.upgrade().ok_or("shutting down")?;
             let req: AdminReq = nest_rpc::decode(&body).map_err(|e| e.to_string())?;
             let resp = match req {
-                AdminReq::Info => AdminResp::Info(Box::new(a.info())),
+                AdminReq::Info => {
+                    let a = a.clone();
+                    match tokio::task::spawn_blocking(move || a.info()).await {
+                        Ok(i) => AdminResp::Info(Box::new(i)),
+                        Err(e) => AdminResp::Err(e.to_string()),
+                    }
+                }
                 AdminReq::Net => AdminResp::Net(Box::new(a.net())),
                 AdminReq::PushLoads { group } => AdminResp::PushLoads(a.push_loads(group)),
                 AdminReq::StoreReads => AdminResp::StoreReads(a.vfs.store_reads()),
@@ -1105,14 +1111,11 @@ impl Handler for AdminService {
                     let d = a.vfs.data().clone();
                     // Marker and free space only: counting objects comes from
                     // the metadata (listing an archive over SMB takes seconds).
-                    let usage = d
-                        .meta()
-                        .open_reader()
-                        .ok()
-                        .and_then(|c| nest_meta::query::store_usage(&c, store).ok())
-                        .unwrap_or((0, 0));
                     let health = tokio::task::spawn_blocking(move || match d.archive(store) {
                         Some(arch) => {
+                            let usage = d
+                                .with_reader(|c| nest_meta::query::store_usage(c, store))
+                                .unwrap_or((0, 0));
                             let cap = arch.store.capacity().ok();
                             StoreHealth {
                                 healthy: arch.healthy_now(),

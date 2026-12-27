@@ -10,7 +10,10 @@ use nest_place::Selector;
 use nest_place::plan::Goal;
 use nest_testkit::TestCluster;
 use nest_types::*;
-use std::time::Duration;
+use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn ready(n: u64) -> TestCluster {
@@ -322,9 +325,11 @@ async fn removing_files_removes_the_rules_on_them_and_listings_show_gone_rules()
 
 /// #1436: a rule over 2,756 files with long names, beside 37,741 links, kept
 /// a daemon from answering heartbeats for 10 to 25 s when its rules were
-/// listed; the cluster took another leader.
+/// listed; the cluster took another leader. The API runs here on a single
+/// thread, with a probe beside it: no request may keep the thread for long,
+/// whatever it has to go over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn listing_a_rule_over_many_files_does_not_hold_up_the_daemon() {
+async fn requests_over_many_files_do_not_hold_up_the_daemon() {
     const FILES: u64 = 3_000;
     const LINKS: u64 = 40_000;
     let c = ready(3).await;
@@ -398,15 +403,47 @@ async fn listing_a_rule_over_many_files_does_not_hold_up_the_daemon() {
         refs_cache: Default::default(),
     };
     let sock = c.state_dir(1).join("many-files-api.sock");
-    tokio::spawn(nest_api::serve_unix(api, sock.clone()));
+    let at = sock.clone();
+    let longest = Arc::new(AtomicU64::new(0));
+    let probe = longest.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let one_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.spawn(nest_api::serve_unix(api, at));
+        rt.spawn(async move {
+            loop {
+                let t = Instant::now();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                probe.fetch_max(t.elapsed().as_millis() as u64, Relaxed);
+            }
+        });
+        let _ = rt.block_on(stopped);
+    });
     c.eventually("api up", Duration::from_secs(5), |_| sock.exists())
         .await;
 
-    let leader = meta.leader();
-    let t = std::time::Instant::now();
-    let (st, v) = http(&sock, "GET", "/v1/rules", None).await;
-    let took = t.elapsed();
-    assert_eq!(st, 200);
+    let term = || {
+        let m = meta.metrics();
+        (m.current_leader, m.current_term)
+    };
+    let before = term();
+    let mut held_up = Vec::new();
+    let mut ask = async |method, path: &str, body| {
+        longest.store(0, Relaxed);
+        let t = Instant::now();
+        let (st, v) = http(&sock, method, path, body).await;
+        assert_eq!(st, 200, "{method} {path}: {v}");
+        let held = longest.load(Relaxed);
+        println!("{method} {path}: {:?}, thread held {held} ms", t.elapsed());
+        if held >= 500 {
+            held_up.push(format!("{method} {path}: {held} ms"));
+        }
+        v
+    };
+    let v = ask("GET", "/v1/rules", None).await;
     let of = |name: &str| {
         let r = v["rules"].as_array().unwrap();
         r.iter().find(|r| r["name"] == name).unwrap()["summary"].clone()
@@ -414,6 +451,34 @@ async fn listing_a_rule_over_many_files_does_not_hold_up_the_daemon() {
     assert_eq!(of("long")["files"], FILES);
     assert_eq!(of("long")["models"], serde_json::json!([]));
     assert_eq!(of("blob")["models"], serde_json::json!(["org/name"]));
-    assert!(took < Duration::from_secs(1), "the rules took {took:?}");
-    assert_eq!(meta.leader(), leader);
+    let v = ask("GET", "/v1/where?selector=/long", None).await;
+    assert_eq!((&v["files"], &v["bytes"]), (&json!(FILES), &json!(0)));
+    let v = ask("GET", "/v1/where?selector=/hub", None).await;
+    assert_eq!(v["files"], 1);
+    assert_eq!(v["dangling"].as_array().unwrap().len() as u64, LINKS - 1);
+    let v = ask("GET", "/v1/where?selector=hf:org/name", None).await;
+    assert_eq!(v["files"], 1);
+    let v = ask("GET", "/v1/ls?path=/long", None).await;
+    assert_eq!(v["entries"].as_array().unwrap().len() as u64, FILES);
+    let v = ask("GET", "/v1/hf", None).await;
+    assert_eq!(v["repos"][0]["repo"], "org/name");
+    let v = ask("GET", "/v1/passthrough?selector=/hub", None).await;
+    assert_eq!(v, json!({ "files": 1, "always": 0 }));
+    let v = ask("GET", "/v1/jobs", None).await;
+    assert!(v["jobs"].is_array());
+    for body in [
+        json!({ "goal": "tidy", "days": 30 }),
+        json!({ "goal": "consolidate", "selector": "/long" }),
+    ] {
+        ask("POST", "/v1/plans", Some(body)).await;
+    }
+    let gone = json!({ "path": "/long", "recursive": true, "dry_run": true });
+    let v = ask("POST", "/v1/rm", Some(gone)).await;
+    assert_eq!(v["files"], FILES);
+    let every = json!({ "selector": "/long", "hosts": ["n2"] });
+    ask("POST", "/v1/replicate", Some(every)).await;
+    assert_eq!(held_up, [""; 0]);
+    assert_eq!(term(), before, "the cluster elected again");
+    drop(stop);
+    one_thread.join().unwrap();
 }

@@ -203,10 +203,8 @@ pub async fn create(
     use futures::StreamExt;
     // Even a cache hit needs protection through manifest publication.
     let _lock = lock_archive(&area.root)?;
-    let entries = vfs
-        .data()
-        .with_reader(|c| Ok(walk_structure(c, &root)))
-        .map_err(sql)??;
+    let tree = root.clone();
+    let entries = vfs.data().walk(move |c| walk_structure(c, &tree)).await?;
     let files: Vec<Entry> = entries
         .iter()
         .filter(|e| e.kind == FileKind::Regular)

@@ -764,21 +764,19 @@ fn swap_in_links(
 /// (repo metadata another host wrote); large ones stay where they are.
 async fn fill_small_files(vfs: &Arc<Vfs>, base: &str) {
     const SMALL: u64 = 16 << 20;
-    let m = match vfs
-        .data()
-        .with_reader(|c| Ok(crate::selector::resolve_tree(c, base)))
-    {
-        Ok(Ok(m)) => m,
-        _ => return,
-    };
-    let me = vfs.data().id();
-    for e in m.entries.iter().filter(|e| e.stable && e.size <= SMALL) {
+    let (me, base) = (vfs.data().id(), base.to_string());
+    let lacking = vfs.data().walk(move |c| {
+        let mut m = crate::selector::resolve_tree(c, &base)?;
         // On any of this host's disks counts (ADR-073).
-        let have = vfs
-            .data()
-            .with_reader(|c| nest_meta::query::host_holds(c, e.file, e.generation, me))
-            .unwrap_or(true);
-        if !have && let Err(err) = vfs.replicate_here(e.file).await {
+        m.entries.retain(|e| {
+            e.stable
+                && e.size <= SMALL
+                && !nest_meta::query::host_holds(c, e.file, e.generation, me).unwrap_or(true)
+        });
+        Ok(m.entries)
+    });
+    for e in lacking.await.unwrap_or_default() {
+        if let Err(err) = vfs.replicate_here(e.file).await {
             tracing::debug!(path = %e.path, error = %err, "could not copy a small file here");
         }
     }
@@ -811,7 +809,7 @@ async fn place_spread(
         let me = vfs.data().id().live_store();
         let files: Vec<(FileId, u64)> = vfs
             .data()
-            .with_reader(|c| {
+            .walk(move |c| {
                 Ok(this
                     .iter()
                     .filter_map(|e| {
@@ -823,7 +821,7 @@ async fn place_spread(
                     })
                     .collect())
             })
-            .map_err(sql)?;
+            .await?;
         // Wait for the previous batch's hand-out before starting this one.
         if let Some(h) = handing.take()
             && let Ok(Err(e)) = h.await

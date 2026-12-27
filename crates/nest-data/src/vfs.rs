@@ -1485,41 +1485,47 @@ impl Vfs {
         let root_kind = self.raw_attr(root)?.kind;
         let root_name = String::from_utf8_lossy(name).into_owned();
         // Post-order: every directory after everything inside it.
-        let mut order: Vec<(FileId, Vec<u8>, bool, String)> = Vec::new();
-        if root_kind == FileKind::Directory {
+        let order: Vec<(FileId, Vec<u8>, bool, String)> = if root_kind == FileKind::Directory {
             if !recursive {
                 return Err(NestError::Invalid(format!(
                     "{root_name} is a directory (use recursive)"
                 )));
             }
-            // (dir, its parent, its name, its path, children listed?)
-            let mut stack = vec![(root, parent, name.to_vec(), root_name.clone(), false)];
-            while let Some((dir, dparent, dname, dpath, listed)) = stack.pop() {
-                if listed {
-                    order.push((dparent, dname, true, dpath));
-                    continue;
-                }
-                stack.push((dir, dparent, dname, dpath.clone(), true));
-                let mut after = 0u64;
-                loop {
-                    let page = self.q(|c| query::readdir(c, dir, after, 1024))?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    for (cookie, e) in page {
-                        after = cookie;
-                        let path = format!("{dpath}/{}", String::from_utf8_lossy(&e.name));
-                        if e.kind == FileKind::Directory {
-                            stack.push((e.id, dir, e.name, path, false));
-                        } else {
-                            order.push((dir, e.name, false, path));
+            let name = name.to_vec();
+            self.d
+                .walk(move |c| {
+                    let mut order = Vec::new();
+                    // (dir, its parent, its name, its path, children listed?)
+                    let mut stack = vec![(root, parent, name, root_name, false)];
+                    while let Some((dir, dparent, dname, dpath, listed)) = stack.pop() {
+                        if listed {
+                            order.push((dparent, dname, true, dpath));
+                            continue;
+                        }
+                        stack.push((dir, dparent, dname, dpath.clone(), true));
+                        let mut after = 0u64;
+                        loop {
+                            let page = query::readdir(c, dir, after, 1024).map_err(sql)?;
+                            if page.is_empty() {
+                                break;
+                            }
+                            for (cookie, e) in page {
+                                after = cookie;
+                                let path = format!("{dpath}/{}", String::from_utf8_lossy(&e.name));
+                                if e.kind == FileKind::Directory {
+                                    stack.push((e.id, dir, e.name, path, false));
+                                } else {
+                                    order.push((dir, e.name, false, path));
+                                }
+                            }
                         }
                     }
-                }
-            }
+                    Ok(order)
+                })
+                .await?
         } else {
-            order.push((parent, name.to_vec(), false, root_name));
-        }
+            vec![(parent, name.to_vec(), false, root_name)]
+        };
         let mut report = RemoveReport::default();
         if dry_run {
             for (_, _, is_dir, _) in &order {

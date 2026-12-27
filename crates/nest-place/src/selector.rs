@@ -1,11 +1,13 @@
 //! Resolving selectors to manifests.
 
 use crate::spec::Selector;
+use nest_data::DataNode;
 use nest_meta::query;
 use nest_types::{FileId, FileKind, GenState, Generation, NestError, NestResult};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// One regular file a selection needs, at its current generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,10 +179,23 @@ pub fn resolve_tree(c: &Connection, root: &str) -> NestResult<Manifest> {
     Ok(w.out)
 }
 
-/// Resolve a selector. `read_small` reads a small file's content (for HF
-/// `refs/<branch>`), which may live on another node.
+/// A cached revision: its snapshot, and the refs and tree listing it needs.
+fn resolve_commit(c: &Connection, dir: &str, commit: &str) -> NestResult<Manifest> {
+    let mut m = resolve_tree(c, &format!("{dir}/snapshots/{commit}"))?;
+    for extra in [format!("{dir}/refs"), format!("{dir}/trees/{commit}.json")] {
+        if let Ok(x) = resolve_tree(c, &extra) {
+            let have: HashSet<FileId> = m.entries.iter().map(|e| e.file).collect();
+            m.entries
+                .extend(x.entries.into_iter().filter(|e| !have.contains(&e.file)));
+        }
+    }
+    Ok(m)
+}
+
+/// Resolve a selector, off the runtime's threads. `read_small` reads a small
+/// file's content (for HF `refs/<branch>`), which may live on another node.
 pub async fn resolve<F, Fut>(
-    c_open: impl Fn() -> NestResult<Connection>,
+    data: &Arc<DataNode>,
     sel: &Selector,
     read_small: F,
 ) -> NestResult<Manifest>
@@ -188,49 +203,51 @@ where
     F: Fn(FileId) -> Fut,
     Fut: std::future::Future<Output = NestResult<Vec<u8>>>,
 {
-    match sel {
-        Selector::Path { path } => resolve_tree(&c_open()?, path),
+    let (hub, repo, revision, repo_type) = match sel {
+        Selector::Path { path } => {
+            let path = path.clone();
+            return data.walk(move |c| resolve_tree(c, &path)).await;
+        }
         Selector::Hf {
             hub,
             repo,
             revision,
             repo_type,
-        } => {
-            let prefix = if repo_type == "dataset" {
-                "datasets"
-            } else {
-                "models"
-            };
-            let dir = format!(
-                "{}/{prefix}--{}",
-                hub.trim_end_matches('/'),
-                repo.replace('/', "--")
-            );
-            let Some(rev) = revision else {
-                return resolve_tree(&c_open()?, &dir);
-            };
-            // A snapshot directory of that name (a commit, or any name a
-            // cache holds there: some carry 64-hex ids) is the revision;
-            // otherwise a branch or tag names one through refs/.
-            let commit = if (rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
-                || resolve_path(&c_open()?, &format!("{dir}/snapshots/{rev}")).is_ok()
+        } => (hub, repo, revision, repo_type),
+    };
+    let prefix = if repo_type == "dataset" {
+        "datasets"
+    } else {
+        "models"
+    };
+    let dir = format!(
+        "{}/{prefix}--{}",
+        hub.trim_end_matches('/'),
+        repo.replace('/', "--")
+    );
+    let Some(rev) = revision.clone() else {
+        return data.walk(move |c| resolve_tree(c, &dir)).await;
+    };
+    // A snapshot directory of that name (a commit, or any name a cache holds
+    // there: some carry 64-hex ids) is the revision; otherwise a branch or
+    // tag names one through the file refs/<rev>.
+    let at = dir.clone();
+    let found = data
+        .walk(move |c| {
+            if (rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+                || resolve_path(c, &format!("{at}/snapshots/{rev}")).is_ok()
             {
-                rev.clone()
-            } else {
-                let (rid, _) = resolve_path(&c_open()?, &format!("{dir}/refs/{rev}"))?;
-                let bytes = read_small(rid).await?;
-                String::from_utf8_lossy(&bytes).trim().to_string()
-            };
-            let c = c_open()?;
-            let mut m = resolve_tree(&c, &format!("{dir}/snapshots/{commit}"))?;
-            for extra in [format!("{dir}/refs"), format!("{dir}/trees/{commit}.json")] {
-                if let Ok(x) = resolve_tree(&c, &extra) {
-                    let have: HashSet<FileId> = m.entries.iter().map(|e| e.file).collect();
-                    m.entries
-                        .extend(x.entries.into_iter().filter(|e| !have.contains(&e.file)));
-                }
+                return resolve_commit(c, &at, &rev).map(Ok);
             }
-            Ok(m)
+            Ok(Err(resolve_path(c, &format!("{at}/refs/{rev}"))?.0))
+        })
+        .await?;
+    match found {
+        Ok(m) => Ok(m),
+        Err(named_by) => {
+            let bytes = read_small(named_by).await?;
+            let commit = String::from_utf8_lossy(&bytes).trim().to_string();
+            data.walk(move |c| resolve_commit(c, &dir, &commit)).await
         }
     }
 }
