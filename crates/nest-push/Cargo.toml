@@ -10,7 +10,7 @@ serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["socket", "uio", "fs", "user"] }
+nix = { workspace = true, features = ["poll", "socket", "uio", "fs", "user"] }
 
 [dev-dependencies]
 serde_json.workspace = true

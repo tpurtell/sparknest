@@ -23,10 +23,13 @@
 //! so a hung sparknestd fails `create`/`join` with `ErrorKind::TimedOut`.
 //! The same timeout is then an idle deadline on every `next()`: no event
 //! for that long is `TimedOut` (sparknestd sends `Progress` at least every
-//! few seconds while a group runs).
+//! few seconds while a group runs). A send the kernel has no memory for is
+//! repeated within the same timeout, then fails with
+//! `ErrorKind::OutOfMemory`.
 
 use crate::plan::{Entry, Pattern};
 use crate::proto::{self, Event, Forecast, RankSpec, Request};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::socket::{
     self, AddressFamily, ControlMessage, ControlMessageOwned, MsgFlags, SockFlag, SockType,
     UnixAddr, sockopt,
@@ -34,6 +37,16 @@ use nix::sys::socket::{
 use nix::sys::time::TimeVal;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
+
+/// The first pause after the kernel had no memory for a message. Each
+/// further one is twice as long, up to `NO_MEMORY_PAUSE_MAX`.
+const NO_MEMORY_PAUSE: Duration = Duration::from_millis(1);
+const NO_MEMORY_PAUSE_MAX: Duration = Duration::from_millis(250);
+/// How long a socket without a timeout keeps trying then: a full peer may
+/// take forever, but the kernel's lack of memory must not hang a sender.
+/// Only the pauses count.
+const NO_MEMORY_WAIT: Duration = Duration::from_secs(30);
 
 /// A connected SEQPACKET socket.
 pub struct Conn {
@@ -126,6 +139,11 @@ impl Conn {
     }
 
     /// Send one message, with `pass` as SCM_RIGHTS if given.
+    ///
+    /// ENOBUFS and ENOMEM mean the kernel had no memory for the message
+    /// just then (it allocates before it queues anything, so neither the
+    /// message nor the fd has gone out): the same message is sent again
+    /// after a pause, until the socket's timeout has passed.
     pub fn send(&self, msg: &[u8], pass: Option<RawFd>) -> io::Result<()> {
         let iov = [IoSlice::new(msg)];
         let fds = pass.map(|f| [f]);
@@ -134,19 +152,84 @@ impl Conn {
             .map(|f| ControlMessage::ScmRights(f))
             .into_iter()
             .collect();
+        let start = Instant::now();
+        let deadline = self.send_timeout()?.and_then(|t| start.checked_add(t));
+        // With a deadline the wait for a full queue is a poll, so that it
+        // too ends there and not a whole SO_SNDTIMEO after a late retry.
+        let flags = match deadline {
+            Some(_) => MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
+            None => MsgFlags::MSG_NOSIGNAL,
+        };
+        let (mut pause, mut paused) = (NO_MEMORY_PAUSE, Duration::ZERO);
         loop {
-            match socket::sendmsg::<()>(
-                self.fd.as_raw_fd(),
-                &iov,
-                &cmsg,
-                MsgFlags::MSG_NOSIGNAL,
-                None,
-            ) {
+            let e = match self.send_once(&iov, &cmsg, flags) {
                 Ok(_) => return Ok(()),
-                Err(nix::Error::EINTR) => continue,
-                Err(e) => return Err(timed_out(nix_io(e))),
+                Err(e) => e,
+            };
+            let left = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => NO_MEMORY_WAIT.saturating_sub(paused),
+            };
+            let no_memory = matches!(e, nix::Error::ENOBUFS | nix::Error::ENOMEM);
+            match e {
+                _ if no_memory => {
+                    std::thread::sleep(pause.min(left));
+                    paused += pause.min(left);
+                    pause = (pause * 2).min(NO_MEMORY_PAUSE_MAX);
+                }
+                nix::Error::EINTR => {}
+                nix::Error::EAGAIN if deadline.is_some() => self.wait_writable(left)?,
+                e => return Err(timed_out(nix_io(e))),
+            }
+            let over = match deadline {
+                Some(d) => Instant::now() >= d,
+                None => paused >= NO_MEMORY_WAIT,
+            };
+            if over && no_memory {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "the kernel had no memory for a push message of {} bytes, \
+                         tried for {:.1} s ({})",
+                        msg.len(),
+                        start.elapsed().as_secs_f64(),
+                        nix_io(e)
+                    ),
+                ));
+            } else if over {
+                return Err(timed_out(nix_io(nix::Error::EAGAIN)));
             }
         }
+    }
+
+    fn send_once(
+        &self,
+        iov: &[IoSlice],
+        cmsg: &[ControlMessage],
+        flags: MsgFlags,
+    ) -> nix::Result<usize> {
+        #[cfg(test)]
+        if let Some(e) = tests::injected() {
+            return Err(e);
+        }
+        socket::sendmsg::<()>(self.fd.as_raw_fd(), iov, cmsg, flags, None)
+    }
+
+    /// Wait until the socket takes another message, or for `left`.
+    fn wait_writable(&self, left: Duration) -> io::Result<()> {
+        // Rounded up to whole milliseconds: never a busy loop.
+        let ms = PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX);
+        match poll(&mut [PollFd::new(self.fd(), PollFlags::POLLOUT)], ms) {
+            Ok(_) | Err(nix::Error::EINTR) => Ok(()),
+            Err(e) => Err(nix_io(e)),
+        }
+    }
+
+    /// The timeout set with [`Conn::set_timeout`].
+    fn send_timeout(&self) -> io::Result<Option<Duration>> {
+        let t = socket::getsockopt(&self.fd, sockopt::SendTimeout).map_err(nix_io)?;
+        let t = Duration::new(t.tv_sec() as u64, t.tv_usec() as u32 * 1000);
+        Ok((!t.is_zero()).then_some(t))
     }
 
     /// Receive one message (and an fd passed with it). `None` when the peer
@@ -302,15 +385,21 @@ impl Listener {
     }
 }
 
-/// Send `items` as `wrap(batch)` messages, each under `proto::MAX_MSG`,
-/// keeping their order (halving a batch until it fits).
+/// Send `items` as `wrap(batch)` messages, each under `proto::BATCH_MSG`,
+/// keeping their order (halving a batch until it fits). An item larger than
+/// that goes alone, up to `proto::MAX_MSG`.
 fn send_batched<T: Clone + serde::Serialize>(
     conn: &Conn,
     items: Vec<T>,
     wrap: fn(Vec<T>) -> Request,
 ) -> io::Result<()> {
     let msg = proto::encode(&wrap(items.clone()));
-    if msg.len() <= proto::MAX_MSG {
+    let limit = if items.len() == 1 {
+        proto::MAX_MSG
+    } else {
+        proto::BATCH_MSG
+    };
+    if msg.len() <= limit {
         return conn.send(&msg, None);
     }
     if items.len() == 1 {
@@ -488,6 +577,31 @@ impl Rank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Injected = Box<dyn FnMut() -> Option<nix::Error>>;
+    thread_local! {
+        /// Asked before each of this thread's sendmsg calls: an error stands
+        /// in for the call.
+        static INJECT: RefCell<Option<Injected>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn injected() -> Option<nix::Error> {
+        INJECT.with_borrow_mut(|f| f.as_mut().and_then(|f| f()))
+    }
+
+    fn inject(f: impl FnMut() -> Option<nix::Error> + 'static) {
+        INJECT.set(Some(Box::new(f)));
+    }
+
+    /// Refuse the next `n` sends with `e`.
+    fn refuse(n: usize, e: nix::Error) {
+        let mut left = n;
+        inject(move || {
+            left = left.checked_sub(1)?;
+            Some(e)
+        });
+    }
 
     fn memfd() -> OwnedFd {
         nix::sys::memfd::memfd_create(c"nest-push-test", nix::sys::memfd::MFdFlags::MFD_CLOEXEC)
@@ -518,8 +632,164 @@ mod tests {
         assert!(b.next_request().unwrap().is_none(), "peer closed");
     }
 
+    /// A message the kernel has no memory for goes out once it has some:
+    /// once, with its fd, and before the messages after it.
+    #[test]
+    fn a_message_refused_for_want_of_memory_is_sent_again_with_its_fd() {
+        for (n, e) in [
+            (1, nix::Error::ENOBUFS),
+            (1, nix::Error::ENOMEM),
+            (6, nix::Error::ENOBUFS),
+        ] {
+            let (a, b) = Conn::pair().unwrap();
+            let f = memfd();
+            let join = Request::Join {
+                version: 1,
+                group: 7,
+                token: 9,
+                rank: 3,
+                slots: 2,
+                slot_bytes: 4096,
+            };
+            refuse(n, e);
+            a.request(&join, Some(f.as_raw_fd())).unwrap();
+            a.request(&Request::Start, None).unwrap();
+            let (r, fd) = b.next_request().unwrap().unwrap();
+            assert_eq!(r, join);
+            let ino = |f: &OwnedFd| nix::sys::stat::fstat(f).unwrap().st_ino;
+            assert_eq!(ino(&fd.expect("fd passed")), ino(&f));
+            assert!(matches!(
+                b.next_request().unwrap(),
+                Some((Request::Start, None))
+            ));
+            assert!(matches!(b.try_event().unwrap(), Poll::Empty), "sent once");
+        }
+    }
+
+    /// Without memory until the timeout: an error that says so and names the
+    /// size, nothing sent, and a socket that still works.
+    #[test]
+    fn a_send_without_memory_fails_at_the_timeout_and_says_why() {
+        let (a, b) = Conn::pair().unwrap();
+        let timeout = Duration::from_millis(120);
+        a.set_timeout(Some(timeout)).unwrap();
+        inject(|| Some(nix::Error::ENOBUFS));
+        let t = Instant::now();
+        let e = a.send(&[7; 4321], None).unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+        let text = e.to_string();
+        assert!(
+            text.contains("no memory for a push message of 4321 bytes")
+                && text.contains("No buffer space available"),
+            "{text}"
+        );
+        assert!(took >= timeout && took < Duration::from_secs(5), "{took:?}");
+        assert!(matches!(b.try_event().unwrap(), Poll::Empty));
+        refuse(0, nix::Error::ENOBUFS);
+        a.request(&Request::Start, None).unwrap();
+        assert!(matches!(
+            b.next_request().unwrap(),
+            Some((Request::Start, None))
+        ));
+    }
+
+    /// Memory that comes back at the deadline is too late: the error stands
+    /// and neither the message nor its fd has gone out.
+    #[test]
+    fn nothing_is_sent_after_the_deadline() {
+        let (a, b) = Conn::pair().unwrap();
+        let timeout = Duration::from_millis(120);
+        a.set_timeout(Some(timeout)).unwrap();
+        let f = memfd();
+        let back = Instant::now() + timeout;
+        inject(move || (Instant::now() < back).then_some(nix::Error::ENOBUFS));
+        let e = a.request(&Request::Start, Some(f.as_raw_fd())).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+        assert!(matches!(b.try_event().unwrap(), Poll::Empty));
+    }
+
+    /// Refusals and a full queue share one timeout.
+    #[test]
+    fn a_full_queue_after_refusals_ends_at_the_same_deadline() {
+        let (a, b) = Conn::pair().unwrap();
+        a.set_timeout(Some(Duration::from_millis(20))).unwrap();
+        let mut queued = 0;
+        while a.send(&[7; proto::BATCH_MSG], None).is_ok() {
+            queued += 1;
+        }
+        a.set_timeout(Some(Duration::from_secs(1))).unwrap();
+        let t = Instant::now();
+        let back = t + Duration::from_millis(600);
+        inject(move || (Instant::now() < back).then_some(nix::Error::ENOBUFS));
+        let e = a.send(b"late", None).unwrap_err();
+        let took = t.elapsed();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_millis(1500),
+            "{took:?}"
+        );
+        let mut buf = Vec::new();
+        for _ in 0..queued {
+            b.recv(&mut buf).unwrap().unwrap();
+            assert_eq!(buf.len(), proto::BATCH_MSG);
+        }
+        assert!(matches!(b.try_event().unwrap(), Poll::Empty));
+    }
+
+    /// Signals do not extend a send; errors other than a lack of memory or
+    /// room fail at once.
+    #[test]
+    fn interrupts_end_at_the_deadline_and_other_errors_at_once() {
+        let (a, _b) = Conn::pair().unwrap();
+        assert_eq!(a.send_timeout().unwrap(), None);
+        a.set_timeout(Some(Duration::from_millis(30))).unwrap();
+        inject(|| Some(nix::Error::EINTR));
+        let e = a.send(b"x", None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        refuse(1, nix::Error::EMSGSIZE);
+        let e = a.send(b"x", None).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE));
+    }
+
+    /// One item over BATCH_MSG goes alone, up to MAX_MSG.
+    #[test]
+    fn an_item_larger_than_a_batch_goes_alone() {
+        let pattern = |n: u32| Pattern {
+            run: 64,
+            dims: vec![crate::plan::Dim {
+                steps: crate::plan::Steps::Indices((1 << 21..(1 << 21) + n).collect()),
+                src_stride: 64,
+                dst_stride: 64,
+            }],
+        };
+        let want = vec![pattern(1), pattern(20_000), pattern(2)];
+        let (a, b) = Conn::pair().unwrap();
+        send_batched(&a, want.clone(), Request::Patterns).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let mut buf = Vec::new();
+            b.recv(&mut buf).unwrap().unwrap();
+            assert!(buf.len() <= proto::MAX_MSG);
+            match proto::decode(&buf).unwrap() {
+                Request::Patterns(p) => {
+                    assert!(buf.len() <= proto::BATCH_MSG || p.len() == 1);
+                    got.extend(p);
+                }
+                other => panic!("{other:?}"),
+            }
+            if got.len() == want.len() {
+                break;
+            }
+        }
+        assert_eq!(got, want);
+        let e = send_batched(&a, vec![pattern(40_000)], Request::Patterns).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
     /// A message of MAX_MSG crosses with default socket buffers, and large
-    /// plans go in batches under it, in order.
+    /// plans go in batches under BATCH_MSG, in order, also when the kernel
+    /// has no memory for some of them at first.
     #[test]
     fn big_plans_are_batched_under_the_socket_limit() {
         let (a, b) = Conn::pair().unwrap();
@@ -537,11 +807,22 @@ mod tests {
             })
             .collect();
         let want = entries.clone();
-        let t = std::thread::spawn(move || send_batched(&a, entries, Request::Entries));
+        a.set_timeout(Some(Duration::from_secs(20))).unwrap();
+        let t = std::thread::spawn(move || {
+            // Two refusals before every third message.
+            let mut calls = 0;
+            inject(move || {
+                calls += 1;
+                (calls % 5 >= 3).then_some(nix::Error::ENOBUFS)
+            });
+            send_batched(&a, entries, Request::Entries)
+        });
         let mut got = Vec::new();
         let mut msgs = 0;
         while got.len() < want.len() {
-            match b.next_request().unwrap().unwrap().0 {
+            b.recv(&mut buf).unwrap().unwrap();
+            assert!(buf.len() <= proto::BATCH_MSG, "{}", buf.len());
+            match proto::decode(&buf).unwrap() {
                 Request::Entries(e) => got.extend(e),
                 other => panic!("{other:?}"),
             }
