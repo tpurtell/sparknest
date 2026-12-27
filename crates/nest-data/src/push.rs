@@ -2867,18 +2867,12 @@ impl Push {
     }
 
     fn engine_loop(self: Arc<Self>, conn: Conn, rt: tokio::runtime::Handle) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let conn = Arc::new(conn);
         let out = conn.clone();
         let writer = std::thread::Builder::new()
             .name("push-events".into())
-            .spawn(move || {
-                while let Some(e) = rx.blocking_recv() {
-                    if out.send_event(&e).is_err() {
-                        return;
-                    }
-                }
-            })
+            .spawn(move || write_events(&out, rx))
             .expect("thread");
         let mut owns_group: Option<u64> = None;
         let mut owns_rank: Option<(u64, u32)> = None;
@@ -3577,6 +3571,23 @@ impl nest_fabric::tcp::MessageSink for PushService {
     }
 }
 
+/// Send an engine its events until its channel or its socket closes. Any
+/// failed send closes the socket: the engine would wait for that event, and
+/// `engine_loop`'s receive for an engine that only stopped reading. The
+/// group ends there.
+fn write_events(conn: &Conn, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    while let Some(event) = events.blocking_recv() {
+        if let Err(e) = conn.send_event(&event) {
+            if !matches!(e.kind(), BrokenPipe | ConnectionReset) {
+                tracing::warn!(error = %e, "push event not sent; closing the engine's socket");
+            }
+            conn.shutdown();
+            return;
+        }
+    }
+}
+
 /// Listen for engines on `path` (`@name`: abstract) until the process
 /// ends. Only this process's uid and root may connect (ADR-063 §8).
 pub fn listen(push: Arc<Push>, path: &str) -> std::io::Result<()> {
@@ -3648,6 +3659,41 @@ mod tests {
             released: 0,
             last_release: None,
         }
+    }
+
+    /// An engine that stopped reading but keeps its socket open: the send
+    /// gives EPIPE, and the daemon's receive ends too.
+    #[test]
+    fn a_half_closed_engine_ends_the_daemons_receive() {
+        let (engine, daemon) = Conn::pair().unwrap();
+        daemon.set_timeout(Some(Duration::from_secs(10))).unwrap();
+        nix::sys::socket::shutdown(
+            std::os::fd::AsRawFd::as_raw_fd(&engine.fd()),
+            nix::sys::socket::Shutdown::Read,
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Event::Done).unwrap();
+        write_events(&daemon, rx);
+        assert!(daemon.next_request().unwrap().is_none());
+        drop(engine);
+    }
+
+    /// An event the socket refuses closes it on both sides, after the
+    /// events before it.
+    #[test]
+    fn an_event_that_cannot_be_sent_closes_the_engines_socket() {
+        let (engine, daemon) = Conn::pair().unwrap();
+        engine.set_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Event::Joined).unwrap();
+        // Over net.core.wmem_max on any host: EMSGSIZE.
+        tx.send(Event::Refused("x".repeat(64 << 20))).unwrap();
+        tx.send(Event::Done).unwrap();
+        write_events(&daemon, rx);
+        assert_eq!(engine.event().unwrap(), Some(Event::Joined));
+        assert_eq!(engine.event().unwrap(), None);
+        assert!(daemon.next_request().unwrap().is_none());
     }
 
     #[tokio::test]

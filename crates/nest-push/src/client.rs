@@ -281,6 +281,12 @@ impl Conn {
         Ok(Some(fd))
     }
 
+    /// Close both directions, for every holder of this socket: the peer and
+    /// a receive blocked on this side see it closed.
+    pub fn shutdown(&self) {
+        let _ = socket::shutdown(self.fd.as_raw_fd(), socket::Shutdown::Both);
+    }
+
     /// The peer's (pid, uid, gid), from SO_PEERCRED.
     pub fn peer(&self) -> io::Result<(i32, u32, u32)> {
         let c = socket::getsockopt(&self.fd, sockopt::PeerCredentials).map_err(nix_io)?;
