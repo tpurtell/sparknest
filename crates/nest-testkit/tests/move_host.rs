@@ -990,3 +990,495 @@ async fn voters_and_sync_configs_refuse_joint_and_uncommitted_membership() {
         c.node(id).rpc.filter().unblock_all();
     }
 }
+
+/// A delayed `AdminReq::SyncVoters` carrying an older voter list `[n1, n2, n3]`
+/// that arrives after `n3` was removed and `[n1, n2]` was written to `node.toml`
+/// must be rejected on both voting followers (`n2`), local callers (`n1`), and
+/// off-grid non-voting learners (`n4`), leaving `node.toml` on `[n1, n2]`,
+/// while normal `sync-configs` continues to succeed on off-grid learners (#1486).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn delayed_stale_sync_voters_is_rejected_on_voter_and_offgrid_learner() {
+    let mut c = TestCluster::start_with_standby(3, nest_testkit::fast_tuning()).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(4, false).await;
+    c.eventually("off-grid n4 serving", Duration::from_secs(10), |c| {
+        c.node(4).data.caught_up() && c.node(4).data.session().is_some()
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 4 && ns.iter().all(|h| h.name == format!("n{}", h.node.0)))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let _cfg3 = c.bind_config_file(3);
+    let cfg4 = c.bind_config_file(4);
+
+    // Positive off-grid learner sync-configs check before removal.
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected sync-configs response: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n3", "n4"], "{resp}");
+    assert!(
+        resp["node_toml_unreachable"].as_array().unwrap().is_empty(),
+        "{resp}"
+    );
+
+    // Snapshot committed voters [n1, n2, n3] before removing n3.
+    let stale_voters = c.node(1).placer.voters().unwrap();
+    let stale_ids: Vec<u64> = stale_voters.iter().map(|v| v.id).collect();
+    assert_eq!(stale_ids, vec![1, 2, 3]);
+
+    // Stop n3 and remove it so n1, n2, and off-grid learner n4 commit [n1, n2]
+    // and write [n1, n2] to their node.toml files.
+    c.stop(3).await;
+    let _leader = c.wait_leader().await;
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/remove",
+        &serde_json::json!({ "host": "n3", "forget_copies": false }),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected remove response: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n4"], "{resp}");
+    assert_eq!(voters(&c), [1, 2]);
+
+    for p in [&cfg1, &cfg2] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(p).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2], "{} should have [1, 2]", p.display());
+    }
+    let og4 = nest_testkit::sparknestd::config::Config::load(&cfg4).unwrap();
+    let og4_voters: Vec<u64> = og4
+        .cluster
+        .members
+        .iter()
+        .filter(|m| m.voter)
+        .map(|m| m.id.0)
+        .collect();
+    assert_eq!(og4_voters, [1, 2], "n4 should list voters [1, 2]");
+    assert!(
+        og4.cluster
+            .members
+            .iter()
+            .any(|m| m.id == NodeId(4) && !m.voter),
+        "n4 should preserve its own voter = false entry"
+    );
+
+    let after_remove_1 = std::fs::read_to_string(&cfg1).unwrap();
+    let after_remove_2 = std::fs::read_to_string(&cfg2).unwrap();
+    let after_remove_4 = std::fs::read_to_string(&cfg4).unwrap();
+
+    // Replay the delayed stale [n1, n2, n3] SyncVoters directly to voter n2,
+    // local voter n1, and off-grid learner n4. Every host must reject it
+    // naming the stale mismatch without touching node.toml.
+    for target in [NodeId(2), NodeId(1), NodeId(4)] {
+        let err = c
+            .node(1)
+            .placer
+            .sync_voters_to(target, stale_voters.clone())
+            .await
+            .expect_err("delayed stale SyncVoters must be rejected");
+        assert!(
+            err.contains("stale voter list"),
+            "target {target} unexpected error: {err}"
+        );
+    }
+
+    // Even a stale payload with matching IDs [1, 2] but an outdated address is
+    // rejected on both voter n2 and off-grid learner n4.
+    let mut stale_addr = c.node(1).placer.voters().unwrap();
+    stale_addr[1].addr = "127.0.0.1:1".into();
+    for target in [NodeId(2), NodeId(4)] {
+        let err = c
+            .node(1)
+            .placer
+            .sync_voters_to(target, stale_addr.clone())
+            .await
+            .expect_err("stale voter addr must be rejected");
+        assert!(
+            err.contains("stale voter list"),
+            "target {target} unexpected error: {err}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&cfg1).unwrap(),
+        after_remove_1,
+        "n1 node.toml must not revert to stale voters"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg2).unwrap(),
+        after_remove_2,
+        "n2 node.toml must not revert to stale voters"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg4).unwrap(),
+        after_remove_4,
+        "off-grid n4 node.toml must not revert to stale voters"
+    );
+
+    // A fresh sync-configs still succeeds on both voters and off-grid learner n4.
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "fresh sync-configs failed: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n4"], "{resp}");
+    assert!(
+        resp["node_toml_unreachable"].as_array().unwrap().is_empty(),
+        "{resp}"
+    );
+}
+
+/// When a receiver's own `barrier().await` fails during `AdminReq::SyncVoters`,
+/// it refuses cleanly without touching its `node.toml`, and recovers once the
+/// barrier can complete (#1486).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn receiver_barrier_failure_refuses_to_overwrite_node_toml() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.propose_deadline = Duration::from_secs(2);
+    let mut c = TestCluster::start_with_standby(4, tuning).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=4).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(5, false).await;
+    c.eventually("off-grid n5 serving", Duration::from_secs(10), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 5 && ns.iter().all(|h| h.name == format!("n{}", h.node.0)))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+    let cfg5 = c.bind_config_file(5);
+
+    c.stop(4).await;
+    let leader = c.wait_leader().await;
+    let blocked_voter = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader)
+        .expect("surviving follower");
+    let healthy_voter = [1u64, 2, 3]
+        .into_iter()
+        .find(|&id| id != leader && id != blocked_voter)
+        .expect("second surviving follower");
+
+    let cfg_of = |id: u64| match id {
+        1 => &cfg1,
+        2 => &cfg2,
+        3 => &cfg3,
+        5 => &cfg5,
+        _ => unreachable!(),
+    };
+    let before_blocked_voter = std::fs::read_to_string(cfg_of(blocked_voter)).unwrap();
+    let before_offgrid = std::fs::read_to_string(&cfg5).unwrap();
+
+    // Slow `service::META` from `blocked_voter` and off-grid `n5` on all
+    // surviving voters so their receiver-side `barrier()` fails cleanly while
+    // `service::ADMIN` and `leader`'s own barrier stay healthy.
+    for id in [1u64, 2, 3] {
+        if id != blocked_voter {
+            c.node(id).rpc.filter().slow(
+                NodeId(blocked_voter),
+                nest_rpc::service::META,
+                Duration::from_secs(30),
+            );
+        }
+        c.node(id)
+            .rpc
+            .filter()
+            .slow(NodeId(5), nest_rpc::service::META, Duration::from_secs(30));
+    }
+
+    // Removing n4 on `leader` commits [1, 2, 3] and fans out SyncVoters.
+    // `leader` and `healthy_voter` update; `blocked_voter` and `n5` fail their
+    // receiver barrier and refuse to overwrite their node.toml files.
+    let (status, resp) = post_api(
+        &c.node_config(leader).api_socket(),
+        "/v1/cluster/remove",
+        &serde_json::json!({ "host": "n4", "forget_copies": false }),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected remove response: {resp}");
+    assert_eq!(voters(&c), [1, 2, 3]);
+
+    let mut expected_updated = vec![format!("n{leader}"), format!("n{healthy_voter}")];
+    expected_updated.sort();
+    let updated: Vec<String> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(updated, expected_updated, "{resp}");
+
+    let unreachable = resp["node_toml_unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 2, "{resp}");
+    for host in [format!("n{blocked_voter}"), "n5".to_string()] {
+        let entry = unreachable
+            .iter()
+            .find(|e| e["host"].as_str() == Some(host.as_str()))
+            .unwrap_or_else(|| panic!("expected {host} in unreachable: {resp}"));
+        let reason = entry["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("confirming committed voters"),
+            "{host} unexpected reason: {reason}"
+        );
+    }
+
+    // Healthy voters updated to [1, 2, 3]; barrier-blocked hosts stayed untouched
+    // at [1, 2, 3, 4].
+    for id in [leader, healthy_voter] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(cfg_of(id)).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 3], "n{id} should be updated");
+    }
+    assert_eq!(
+        std::fs::read_to_string(cfg_of(blocked_voter)).unwrap(),
+        before_blocked_voter,
+        "blocked voter node.toml must remain untouched on barrier failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg5).unwrap(),
+        before_offgrid,
+        "blocked off-grid node.toml must remain untouched on barrier failure"
+    );
+
+    // Direct SyncVoters RPC to both barrier-blocked hosts also fails cleanly.
+    let fresh_voters = c.node(leader).placer.voters().unwrap();
+    for target in [NodeId(blocked_voter), NodeId(5)] {
+        let err = c
+            .node(leader)
+            .placer
+            .sync_voters_to(target, fresh_voters.clone())
+            .await
+            .expect_err("receiver barrier failure must reject SyncVoters");
+        assert!(
+            err.contains("confirming committed voters"),
+            "target {target} unexpected error: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(cfg_of(blocked_voter)).unwrap(),
+        before_blocked_voter
+    );
+    assert_eq!(std::fs::read_to_string(&cfg5).unwrap(), before_offgrid);
+
+    // Clearing the META delay allows sync-configs to update every surviving
+    // host (including blocked_voter and off-grid n5) to [1, 2, 3].
+    for id in [1u64, 2, 3] {
+        c.node(id).rpc.filter().unblock_all();
+    }
+    let (status, resp) = post_api(
+        &c.node_config(leader).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected recovery sync-configs: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n3", "n5"], "{resp}");
+    assert!(
+        resp["node_toml_unreachable"].as_array().unwrap().is_empty(),
+        "{resp}"
+    );
+    for id in [1u64, 2, 3] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(cfg_of(id)).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 3], "n{id} should now list [1, 2, 3]");
+    }
+    let og5 = nest_testkit::sparknestd::config::Config::load(&cfg5).unwrap();
+    let og5_voters: Vec<u64> = og5
+        .cluster
+        .members
+        .iter()
+        .filter(|m| m.voter)
+        .map(|m| m.id.0)
+        .collect();
+    assert_eq!(
+        og5_voters,
+        [1, 2, 3],
+        "off-grid n5 should now list [1, 2, 3]"
+    );
+}
+
+/// Dropping a local `sync_voters()` caller (e.g., CLI disconnect cancelling
+/// `/v1/cluster/sync-configs`) while its `spawn_blocking` writer is stalled
+/// right before `sync_voters_file`'s file lock must NOT release `Admin`'s
+/// `OwnedMutexGuard`; a newer `[n1, n2]` sync queued afterward must wait until
+/// the stalled `[n1, n2, n3]` writer finishes so the final `node.toml` keeps
+/// `[n1, n2]` (#1486).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cancelled_local_sync_voters_cannot_overwrite_newer_node_toml() {
+    let mut c = TestCluster::start(3).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 3 && ns.iter().all(|h| h.name == format!("n{}", h.node.0)))
+    })
+    .await;
+
+    let cfg1_path = c.state_dir(1).join("node.toml");
+    let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let stall_gate = std::sync::Arc::new(std::sync::Mutex::new(Some((stalled_tx, release_rx))));
+    let write_order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u64>>::new()));
+
+    // Register a wrapping writer on n1 before `bind_config_file(1)` so the
+    // first 3-voter write stalls right before `config::sync_voters_file`'s
+    // internal file lock.
+    {
+        let p = cfg1_path.clone();
+        let stall_gate = stall_gate.clone();
+        let write_order = write_order.clone();
+        c.node(1)
+            .placer
+            .set_sync_voters(std::sync::Arc::new(move |v| {
+                let gate = if v.len() == 3 {
+                    stall_gate.lock().unwrap().take()
+                } else {
+                    None
+                };
+                if let Some((tx, rx)) = gate {
+                    let _ = tx.send(());
+                    let _ = rx.recv();
+                }
+                let res = nest_testkit::sparknestd::config::sync_voters_file(&p, v)
+                    .map_err(|e| format!("{e:#}"));
+                if res.is_ok() {
+                    write_order
+                        .lock()
+                        .unwrap()
+                        .push(v.iter().map(|e| e.id).collect());
+                }
+                res
+            }));
+    }
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    assert_eq!(cfg1, cfg1_path);
+
+    // Start local `sync_voters()` on n1 carrying [1, 2, 3], wait until n1's
+    // `spawn_blocking` writer stalls before `sync_voters_file`, then cancel the
+    // caller future by dropping it.
+    let mut old_sync = Box::pin(c.node(1).placer.sync_voters());
+    tokio::select! {
+        res = &mut old_sync => panic!("stalled old sync_voters unexpectedly finished: {res:?}"),
+        res = stalled_rx => res.unwrap(),
+    }
+    drop(old_sync);
+
+    // Stop and remove n3 so committed voters advance to [1, 2].
+    c.stop(3).await;
+    let leader = c.wait_leader().await;
+    c.node(leader)
+        .placer
+        .change_membership(nest_place::admin::MembershipChange::Remove { node: NodeId(3) })
+        .await
+        .unwrap();
+    c.eventually("n1 sees committed [1, 2]", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .voters()
+            .is_ok_and(|v| v.iter().map(|e| e.id).collect::<Vec<_>>() == [1, 2])
+    })
+    .await;
+
+    // Queue a newer `sync_voters()` carrying [1, 2] on n1. Remote peer n2
+    // updates `cfg2` promptly, proving `new_sync` is active, while n1's local
+    // write stays blocked behind the cancelled writer's `OwnedMutexGuard`.
+    let new_sync = tokio::spawn({
+        let placer = c.node(1).placer.clone();
+        async move { placer.sync_voters().await }
+    });
+    c.eventually(
+        "n2 updated cfg2 while n1 is stalled",
+        Duration::from_secs(10),
+        |_| {
+            nest_testkit::sparknestd::config::Config::load(&cfg2).is_ok_and(|cfg| {
+                cfg.cluster
+                    .members
+                    .iter()
+                    .map(|m| m.id.0)
+                    .collect::<Vec<_>>()
+                    == [1, 2]
+            })
+        },
+    )
+    .await;
+    assert!(
+        !new_sync.is_finished(),
+        "newer sync_voters must stay blocked while n1's detached old writer holds lock"
+    );
+    assert!(
+        write_order.lock().unwrap().is_empty(),
+        "newer sync must not write n1 before detached old writer finishes"
+    );
+
+    // Release the stalled old [1, 2, 3] writer; it completes first and drops
+    // `OwnedMutexGuard`, allowing the newer [1, 2] sync to overwrite `cfg1`.
+    release_tx.send(()).unwrap();
+    let (updated, unreachable) = new_sync.await.unwrap().unwrap();
+    assert_eq!(updated, vec!["n1", "n2"]);
+    assert!(unreachable.is_empty(), "{unreachable:?}");
+    assert_eq!(
+        *write_order.lock().unwrap(),
+        vec![vec![1, 2, 3], vec![1, 2]],
+        "detached old writer must finish before newer writer runs"
+    );
+
+    let loaded1 = nest_testkit::sparknestd::config::Config::load(&cfg1).unwrap();
+    let ids1: Vec<u64> = loaded1.cluster.members.iter().map(|m| m.id.0).collect();
+    assert_eq!(ids1, [1, 2], "final n1 node.toml must retain newer [1, 2]");
+}

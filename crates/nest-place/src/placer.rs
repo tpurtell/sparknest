@@ -4543,37 +4543,36 @@ impl Placer {
     /// id. Refuses uncommitted, unapplied, or joint memberships so callers
     /// never persist an unsettled voter set into `node.toml` (#1429).
     pub fn voters(&self) -> NestResult<Vec<admin::VoterEntry>> {
-        let voters = self.vfs.data().meta().committed_voters()?;
-        let names: HashMap<NodeId, String> = self
-            .nodes()?
-            .into_iter()
-            .map(|h| (h.node, h.name))
-            .collect();
-        let lans: HashMap<NodeId, String> = self
-            .vfs
-            .data()
-            .with_reader(nest_meta::query::settings)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let n = nest_types::LanAddr::node_of(&k)?;
-                Some((n, nest_types::LanAddr::decode(v).to_string()))
-            })
-            .collect();
-        let mut out: Vec<admin::VoterEntry> = voters
-            .into_iter()
-            .map(|(id, addr)| admin::VoterEntry {
-                id,
-                name: names
-                    .get(&NodeId(id))
-                    .cloned()
-                    .unwrap_or_else(|| format!("node{id}")),
-                addr,
-                lan: lans.get(&NodeId(id)).cloned(),
-            })
-            .collect();
-        out.sort_by_key(|v| v.id);
-        Ok(out)
+        self.admin.committed_voters()
+    }
+
+    /// Send a `SyncVoters` update to one host (local or over `service::ADMIN`).
+    /// Both paths execute receiver-side `barrier()` + committed-voter
+    /// verification under the host's sync mutex before rewriting `node.toml`
+    /// (#1486).
+    pub async fn sync_voters_to(
+        &self,
+        target: NodeId,
+        voters: Vec<admin::VoterEntry>,
+    ) -> Result<(), String> {
+        if target == self.vfs.data().id() {
+            self.admin.sync_voters_here(&voters).await
+        } else {
+            match admin::call(
+                self.rpc(),
+                target,
+                &AdminReq::SyncVoters { voters },
+                self.vfs.data().meta().propose_deadline() + Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok(AdminResp::Started) => Ok(()),
+                Ok(AdminResp::Err(e)) => Err(e),
+                Ok(other) => Err(format!("unexpected reply {other:?}")),
+                Err(NestError::Io(e)) => Err(e),
+                Err(e) => Err(e.to_string()),
+            }
+        }
     }
 
     /// Update `cluster.members` in `node.toml` on every reachable member of
@@ -4582,31 +4581,10 @@ impl Placer {
     pub async fn sync_voters(&self) -> NestResult<(Vec<String>, Vec<(String, String)>)> {
         let voters = self.voters()?;
         let nodes = self.nodes()?;
-        let me = self.vfs.data().id();
         let results = futures::future::join_all(nodes.into_iter().map(|h| {
             let voters = voters.clone();
             async move {
-                let res = if h.node == me {
-                    let a = self.admin.clone();
-                    tokio::task::spawn_blocking(move || a.sync_voters_here(&voters))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r)
-                } else {
-                    match admin::call(
-                        self.rpc(),
-                        h.node,
-                        &AdminReq::SyncVoters { voters },
-                        Duration::from_secs(4),
-                    )
-                    .await
-                    {
-                        Ok(AdminResp::Started) => Ok(()),
-                        Ok(AdminResp::Err(e)) => Err(e),
-                        Ok(other) => Err(format!("unexpected reply {other:?}")),
-                        Err(e) => Err(e.to_string()),
-                    }
-                };
+                let res = self.sync_voters_to(h.node, voters).await;
                 (h.name, res)
             }
         }))
