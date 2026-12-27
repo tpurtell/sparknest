@@ -849,22 +849,29 @@ fn models_of<'a>(c: &rusqlite::Connection, paths: impl Iterator<Item = &'a str>)
         })
     };
     let mut out = std::collections::BTreeSet::new();
+    let mut blobs = std::collections::HashSet::new();
     for p in paths {
         if let Some(r) = repo_in(p) {
             out.insert(r);
             continue;
         }
-        let Some(blob) = p.rsplit('/').next().filter(|b| b.len() >= 40) else {
-            continue;
-        };
-        for link in query::links_ending_in(c, blob).unwrap_or_default() {
-            if let Some(r) = query::path_of(c, link)
-                .ok()
-                .flatten()
-                .and_then(|lp| repo_in(&String::from_utf8_lossy(&lp)))
-            {
-                out.insert(r);
-            }
+        let mut up = p.rsplit('/');
+        if let (Some(blob), Some(_), Some("blobs")) = (up.next(), up.next(), up.next())
+            && blob.len() >= 40
+        {
+            blobs.insert(blob.as_bytes());
+        }
+    }
+    if blobs.is_empty() {
+        return out.into_iter().collect();
+    }
+    for link in query::links_to(c, &blobs).unwrap_or_default() {
+        if let Some(r) = query::path_of(c, link)
+            .ok()
+            .flatten()
+            .and_then(|lp| repo_in(&String::from_utf8_lossy(&lp)))
+        {
+            out.insert(r);
         }
     }
     out.into_iter().collect()
@@ -940,12 +947,17 @@ async fn selection_summary(api: &Api, sel: &str) -> Option<serde_json::Value> {
     let parsed = api.selector(sel).ok()?;
     let m = api.placer.manifest(&parsed).await.ok()?;
     let c = api.conn().ok()?;
-    let v = json!({
-        "files": m.entries.len(),
-        "bytes": m.bytes(),
-        "models": models_of(&c, m.entries.iter().map(|e| e.path.as_str())),
-        "paths": m.entries.iter().map(|e| &e.path).collect::<Vec<_>>(),
-    });
+    // Off the async workers: they also answer heartbeats.
+    let v = tokio::task::spawn_blocking(move || {
+        json!({
+            "files": m.entries.len(),
+            "bytes": m.bytes(),
+            "models": models_of(&c, m.entries.iter().map(|e| e.path.as_str())),
+            "paths": m.entries.iter().map(|e| &e.path).collect::<Vec<_>>(),
+        })
+    })
+    .await
+    .ok()?;
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 512 {
         g.retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(300));

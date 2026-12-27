@@ -6,6 +6,7 @@ use nest_types::{
     SessionId, StoreId, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashSet;
 
 pub(crate) const ATTR_COLS: &str = "id, kind, perm, size, nlink, atime, mtime, ctime, crtime, gen, gen_state, owner, epoch, sealed";
 
@@ -618,28 +619,30 @@ pub fn path_of(c: &Connection, file: FileId) -> rusqlite::Result<Option<Vec<u8>>
     Ok(None)
 }
 
+/// Symlinks whose target ends in `/<name>` for one of `names`, by the link's
+/// own file id (the snapshot entries naming shared-store blobs). One pass
+/// over all links, however many names are asked for: a search per name once
+/// stopped a daemon for 10 to 25 s (#1436).
+pub fn links_to(c: &Connection, names: &HashSet<&[u8]>) -> rusqlite::Result<Vec<FileId>> {
+    let mut st = c.prepare_cached("SELECT id, target FROM files WHERE kind = 3")?;
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let target = r.get_ref(1)?.as_blob_or_null()?.unwrap_or_default();
+        let Some(slash) = target.iter().rposition(|b| *b == b'/') else {
+            continue;
+        };
+        if names.contains(&target[slash + 1..]) {
+            out.push(FileId(r.get::<_, i64>(0)? as u64));
+        }
+    }
+    Ok(out)
+}
+
 /// Symlinks whose name is 64 hex characters and whose target ends in a
 /// name of 64 hex characters: in a Hugging Face hub, a repo's
 /// `blobs/<sha256>` linking to the shared store's `blobs/xx/<xet hash>`.
 /// Returns (link name, target name), lowercase.
-/// Symlinks whose target ends in `/<name>`, by the link's own file id
-/// (the snapshot entries naming a shared-store blob).
-pub fn links_ending_in(c: &Connection, name: &str) -> rusqlite::Result<Vec<FileId>> {
-    let mut st = c.prepare_cached(
-        "SELECT id FROM files WHERE kind = 3 AND target LIKE ?1 ESCAPE '\\' LIMIT 64",
-    )?;
-    let pat = format!(
-        "%/{}",
-        name.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
-    let rows = st.query_map(params![pat.as_bytes()], |r| {
-        Ok(FileId(r.get::<_, i64>(0)? as u64))
-    })?;
-    rows.collect()
-}
-
 pub fn hex64_links(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     let mut st = c.prepare(
         "SELECT d.name, f.target FROM files f JOIN dentries d ON d.child = f.id \

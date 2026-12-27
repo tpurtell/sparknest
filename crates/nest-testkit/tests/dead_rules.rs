@@ -5,6 +5,7 @@
 //! the rules on what they took.
 
 use nest_data::vfs::oflags;
+use nest_meta::{Command, Reply};
 use nest_place::Selector;
 use nest_place::plan::Goal;
 use nest_testkit::TestCluster;
@@ -317,4 +318,102 @@ async fn removing_files_removes_the_rules_on_them_and_listings_show_gone_rules()
             .contains("holds nothing"),
         "{v1}"
     );
+}
+
+/// #1436: a rule over 2,756 files with long names, beside 37,741 links, kept
+/// a daemon from answering heartbeats for 10 to 25 s when its rules were
+/// listed; the cluster took another leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn listing_a_rule_over_many_files_does_not_hold_up_the_daemon() {
+    const FILES: u64 = 3_000;
+    const LINKS: u64 = 40_000;
+    let c = ready(3).await;
+    let n = c.node(1);
+    let meta = n.data.meta();
+    let add = |cmds: Vec<Command>| async move {
+        for part in cmds.chunks(1_000) {
+            let r = meta.propose(Command::Batch(part.to_vec())).await.unwrap();
+            let Reply::Batch(r) = r else { panic!("{r:?}") };
+            assert!(r.iter().all(|x| x.is_ok()), "{:?}", r[0]);
+        }
+    };
+    let mut at = Vec::new();
+    for (up, name) in [
+        (None, "long"),
+        (None, "hub"),
+        (Some(1), "blobs"),
+        (Some(2), "aa"),
+        (Some(1), "models--org--name"),
+        (Some(4), "snapshots"),
+    ] {
+        let up = up.map_or(FileId::ROOT, |i: usize| at[i]);
+        at.push(n.vfs.mkdir(up, name.as_bytes(), 0o755).await.unwrap().id);
+    }
+    let r = meta
+        .propose(Command::ReserveFileIds { count: FILES + 1 })
+        .await
+        .unwrap();
+    let Reply::FileIds(first) = r else {
+        panic!("{r:?}")
+    };
+    let empty = |i: u64, parent: FileId, name: String| Command::Import {
+        parent,
+        name: name.into_bytes(),
+        file: FileId(first.0 + i),
+        perm: 0o644,
+        size: 0,
+        mtime: Timestamp::now(),
+        node: NodeId(1),
+        sealed: false,
+        now: Timestamp::now(),
+    };
+    let mut cmds: Vec<_> = (0..FILES)
+        .map(|i| empty(i, at[0], format!("window-{i:064}.safetensors")))
+        .collect();
+    // One shared blob, which the last link names.
+    cmds.push(empty(FILES, at[3], format!("{:064x}", LINKS - 1)));
+    cmds.extend((0..LINKS).map(|i| Command::Symlink {
+        parent: at[5],
+        name: format!("link-{i}").into_bytes(),
+        target: format!("../../blobs/aa/{i:064x}").into_bytes(),
+        now: Timestamp::now(),
+    }));
+    add(cmds).await;
+    let p = &n.placer;
+    p.set_rule("long", &rule("/long", &["n1"])).await.unwrap();
+    p.set_rule("blob", &rule("/hub/blobs", &["n1"]))
+        .await
+        .unwrap();
+    c.converge().await;
+    let api = nest_api::Api {
+        vfs: n.vfs.clone(),
+        push: None,
+        placer: n.placer.clone(),
+        mountpoint: None,
+        hub: "/hub".into(),
+        web_token: String::new(),
+        web_addr: None,
+        host: "node1".into(),
+        events: Default::default(),
+        refs_cache: Default::default(),
+    };
+    let sock = c.state_dir(1).join("many-files-api.sock");
+    tokio::spawn(nest_api::serve_unix(api, sock.clone()));
+    c.eventually("api up", Duration::from_secs(5), |_| sock.exists())
+        .await;
+
+    let leader = meta.leader();
+    let t = std::time::Instant::now();
+    let (st, v) = http(&sock, "GET", "/v1/rules", None).await;
+    let took = t.elapsed();
+    assert_eq!(st, 200);
+    let of = |name: &str| {
+        let r = v["rules"].as_array().unwrap();
+        r.iter().find(|r| r["name"] == name).unwrap()["summary"].clone()
+    };
+    assert_eq!(of("long")["files"], FILES);
+    assert_eq!(of("long")["models"], serde_json::json!([]));
+    assert_eq!(of("blob")["models"], serde_json::json!(["org/name"]));
+    assert!(took < Duration::from_secs(1), "the rules took {took:?}");
+    assert_eq!(meta.leader(), leader);
 }

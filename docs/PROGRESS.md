@@ -3,6 +3,16 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-27 — Listing the rules no longer stops the daemon (#1436)
+
+`nest rule ls` and the rules page searched all links once for every file
+with a long name, on a thread that also answers heartbeats. On raptor
+(2,756 such files, 37,741 links) the daemon stood still for 10 to 25 s and
+the cluster took another leader, about twice a day since 22 December. Now
+one pass serves all names (9 ms for the hub's 33,644 shared blobs) and runs
+on a blocking thread. `nest jobs` uses the same code. The new test takes
+52.8 s before the change in a debug build.
+
 ## 2026-12-27 — Check the cluster before asking another host (#1417, ADR-116)
 
 A returning voter or off-grid host checks the running cluster on each
