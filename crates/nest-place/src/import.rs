@@ -219,20 +219,117 @@ fn stored_blob(vfs: &Vfs, dir: FileId, file: FileId) -> NestResult<FileId> {
         .map_err(sql)?
 }
 
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+fn is_fuse_magic(f_type: i64) -> bool {
+    f_type == FUSE_SUPER_MAGIC
+}
+
+/// Fail closed unless `path` can be resolved and confirmed not to lie on a
+/// FUSE filesystem (catching the SparkNest mount itself, symlinks to it, and
+/// bind mounts of it).
+pub fn check_move_source(path: &std::path::Path) -> NestResult<PathBuf> {
+    let real = std::fs::canonicalize(path).map_err(|e| {
+        NestError::Invalid(format!(
+            "cannot verify import --move source {}: {e}",
+            path.display()
+        ))
+    })?;
+    check_not_fuse_path(&real)?;
+    Ok(real)
+}
+
+fn check_not_fuse_path(path: &std::path::Path) -> NestResult<()> {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        NestError::Invalid(format!(
+            "cannot verify import --move source {}: path contains NUL byte",
+            path.display()
+        ))
+    })?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c` is a valid NUL-terminated path and `st` points to writable
+    // `libc::statfs` storage for the duration of the call.
+    let rc = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(NestError::Invalid(format!(
+            "cannot verify import --move source {}: statfs failed: {e}",
+            path.display()
+        )));
+    }
+    // SAFETY: `statfs` returned 0, so `st` is initialized.
+    let f_type = unsafe { st.assume_init().f_type };
+    #[allow(clippy::unnecessary_cast)]
+    if is_fuse_magic(f_type as i64) {
+        return Err(NestError::Invalid(format!(
+            "refusing import --move from FUSE filesystem ({}): moving from a FUSE mount (such as SparkNest, a symlink to it, or a bind mount of it) could delete cluster data",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Walk `root` without following symlinks and fail closed if the root or any
+/// entry on another device (such as a nested bind mount) resides on FUSE.
+fn check_tree_not_fuse(root: &std::path::Path, root_dev: u64) -> NestResult<()> {
+    check_not_fuse_path(root)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                // `run` only unlinks symlinks themselves (never follows them).
+                continue;
+            }
+            if md.dev() != root_dev {
+                check_not_fuse_path(&p)?;
+            }
+            if md.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(
     vfs: Arc<Vfs>,
     opts: ImportOptions,
     progress: Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
-    let src_md = std::fs::metadata(&opts.src)
-        .map_err(|e| NestError::Invalid(format!("{}: {e}", opts.src.display())))?;
-    if !src_md.is_dir() {
-        return Err(NestError::Invalid(
-            "import source must be a directory".into(),
-        ));
-    }
-    let src = opts.src.clone();
-    let (tf, tb) = tokio::task::spawn_blocking(move || scan(&src))
+    let src = if opts.r#move {
+        let real = check_move_source(&opts.src)?;
+        let root_md = std::fs::metadata(&real)
+            .map_err(|e| NestError::Invalid(format!("{}: {e}", real.display())))?;
+        if !root_md.is_dir() {
+            return Err(NestError::Invalid(
+                "import source must be a directory".into(),
+            ));
+        }
+        let check_root = real.clone();
+        let root_dev = root_md.dev();
+        tokio::task::spawn_blocking(move || check_tree_not_fuse(&check_root, root_dev))
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))??;
+        real
+    } else {
+        let src_md = std::fs::metadata(&opts.src)
+            .map_err(|e| NestError::Invalid(format!("{}: {e}", opts.src.display())))?;
+        if !src_md.is_dir() {
+            return Err(NestError::Invalid(
+                "import source must be a directory".into(),
+            ));
+        }
+        opts.src.clone()
+    };
+    let scan_src = src.clone();
+    let (tf, tb) = tokio::task::spawn_blocking(move || scan(&scan_src))
         .await
         .unwrap_or((0, 0));
     {
@@ -257,7 +354,7 @@ pub async fn run(
         },
         m => m,
     };
-    let mut stack: Vec<(PathBuf, FileId, bool)> = vec![(opts.src.clone(), dst, false)];
+    let mut stack: Vec<(PathBuf, FileId, bool)> = vec![(src, dst, false)];
     let mut pending: Vec<Pending> = Vec::new();
     let mut dirs_seen: Vec<PathBuf> = Vec::new();
     while let Some((dir, id, in_blobs)) = stack.pop() {
@@ -733,6 +830,17 @@ pub async fn import_entries(
     archive: Option<&Arc<Archive>>,
     progress: &Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
+    if mv {
+        let srcs: Vec<PathBuf> = entries.iter().map(|e| e.src.clone()).collect();
+        tokio::task::spawn_blocking(move || {
+            for s in &srcs {
+                check_move_source(s)?;
+            }
+            Ok::<_, NestError>(())
+        })
+        .await
+        .map_err(|e| NestError::Io(e.to_string()))??;
+    }
     let mut dirs: std::collections::HashMap<String, FileId> = std::collections::HashMap::new();
     let mut pending: Vec<Pending> = Vec::new();
     for e in entries {
@@ -812,4 +920,24 @@ pub async fn import_entries(
         }
     }
     flush(vfs, &mut pending, mv, copy, archive, progress).await
+}
+
+#[cfg(test)]
+mod move_fuse_guard_tests {
+    use super::*;
+
+    #[test]
+    fn fuse_magic_classification_and_missing_path_fails_closed() {
+        assert!(is_fuse_magic(0x6573_5546));
+        assert!(!is_fuse_magic(0xef53)); // ext4
+        assert!(!is_fuse_magic(0x0102_1994)); // tmpfs
+        assert!(!is_fuse_magic(0x9123_683e)); // btrfs
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(matches!(
+            check_move_source(&missing),
+            Err(NestError::Invalid(_))
+        ));
+    }
 }

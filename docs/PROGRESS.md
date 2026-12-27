@@ -3,6 +3,39 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-28 — Version 0.11.2: release notes
+
+- **Larger push manifests:** `sparknestd` now accepts `Files` manifest
+  batches (#1485), so file lists over 128 KiB work once the hub runs 0.11.2;
+  the push client reports an explicit version diagnostic against 0.11.1 or
+  earlier hubs.
+- **Push resilience:** `sparknestd` keeps accepting engines across
+  `ENOBUFS`/`EMFILE`, closes the socket on a refused event, and the push
+  client retries on no-memory errors with 64 KiB batches (#1480).
+- **Voter config sync:** receivers reject stale `sync-configs` voter updates
+  under mutex after the barrier (#1486).
+- **Cancel safety:** cancelled downloads and local moves settle cleanly and
+  register `MoveLocal` host jobs (#1482); `nest hf import` is cancelable and
+  reports actual outcomes (#1456).
+- **Import safety (#1512):** `nest hf import --move` is disabled in CLI, HTTP
+  API, and `hfimport::run`, with a warning not to manually remove the
+  SparkNest mount, a symlink to it, or a bind mount of it. `nest import --move`
+  refuses FUSE sources fail-closed (including symlinks, bind mounts, and
+  nested FUSE mounts).
+- **Fabric QoS at boot (#1435, #1513):** `sparknest-fabric-qos` reapplies
+  boot tuning across shared-register ConnectX functions and fails closed on
+  missing or down saved ports. Installing the package alone does not replace
+  `/usr/local/sbin/sparknest-fabric-qos`: rollout must run
+  `sparknest-fabric-qos persist` (which runs `systemctl daemon-reload`) and
+  verify with `sparknest-fabric-qos check`.
+- **FUSE test teardown (#1510):** `nest-testkit` unmounts test
+  `fuse.sparknest` mounts cleanly on teardown, including after panic or kill.
+
+0.11.1 and 0.11.2 can run together in one cluster (including rollback); the
+schema version stays 4. Because `0.11.1` clients and daemons still allow
+`hf import --move`, the disable only protects every host once all hosts run
+0.11.2.
+
 ## 2026-12-27 — Version 0.11.1, unreleased: release notes
 
 - **Faster push from a host's own disks:** a source keeps its read buffers

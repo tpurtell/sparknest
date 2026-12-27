@@ -1013,8 +1013,15 @@ struct ImportReq {
 }
 
 async fn import(State(api): State<Api>, Json(r): Json<ImportReq>) -> R<serde_json::Value> {
+    let src: std::path::PathBuf = r.src.into();
+    if r.r#move {
+        let check = src.clone();
+        tokio::task::spawn_blocking(move || nest_place::import::check_move_source(&check))
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    }
     let opts = ImportOptions {
-        src: r.src.into(),
+        src,
         dst: api.ns(&r.dst),
         r#move: r.r#move,
         seal: r.seal.unwrap_or(SealMode::Auto),

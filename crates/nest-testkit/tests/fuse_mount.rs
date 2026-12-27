@@ -1167,3 +1167,137 @@ async fn teardown_unmounts_multi_node_and_rescue_mounts_on_panic() {
         root.display()
     );
 }
+
+/// Regression test (#1512): `nest import --move` refuses FUSE sources (direct
+/// mount paths, symlinks into the mount, `import_entries`, and `POST
+/// /v1/import`) fail-closed before importing or deleting any file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_refuses_fuse_mount_and_symlinks_without_deleting() {
+    use nest_place::import::{Entry, ImportOptions, SealMode, import_entries};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some((c, mp)) = cluster_with_mount(1).await else {
+        return;
+    };
+    let hub = mp.join("hf-home/hub");
+    let blob = hub.join("models--org--m/blobs/etag-1");
+    let snap = hub.join("models--org--m/snapshots/c1/model.bin");
+    let blob_data = b"model-weights-do-not-delete".to_vec();
+    let (hub_c, blob_c, snap_c, data_c) =
+        (hub.clone(), blob.clone(), snap.clone(), blob_data.clone());
+    let sym = c.state_dir(1).parent().unwrap().join("hub-symlink");
+    let sym_c = sym.clone();
+    blocking(move || {
+        fs::create_dir_all(blob_c.parent().unwrap()).unwrap();
+        fs::write(&blob_c, &data_c).unwrap();
+        fs::create_dir_all(snap_c.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../../blobs/etag-1", &snap_c).unwrap();
+        std::os::unix::fs::symlink(&hub_c, &sym_c).unwrap();
+    })
+    .await;
+
+    let n = c.node(1);
+    // 1. Direct FUSE path and symlink into FUSE via `placer.import` (`import::run`).
+    for src in [hub.clone(), sym.clone()] {
+        let id = n.placer.import(ImportOptions {
+            src,
+            dst: "/hf-home/hub".into(),
+            r#move: true,
+            seal: SealMode::Auto,
+            copy: false,
+        });
+        c.eventually("import finished", std::time::Duration::from_secs(10), |c| {
+            c.node(1).placer.job(id).is_some_and(|j| j.finished)
+        })
+        .await;
+        let job = n.placer.job(id).unwrap();
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing import --move") && e.contains("FUSE")),
+            "{job:?}"
+        );
+    }
+
+    // 2. Direct file and symlink into FUSE via `import_entries`.
+    let sym_blob = c.state_dir(1).parent().unwrap().join("blob-symlink");
+    let (blob_c, sym_blob_c) = (blob.clone(), sym_blob.clone());
+    blocking(move || std::os::unix::fs::symlink(&blob_c, &sym_blob_c).unwrap()).await;
+    for src in [blob.clone(), sym_blob] {
+        let progress = Default::default();
+        let err = import_entries(
+            &n.vfs,
+            vec![Entry {
+                src,
+                dst: "/other/etag-1".into(),
+                seal: false,
+            }],
+            true,
+            false,
+            None,
+            &progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, nest_types::NestError::Invalid(_))
+                && err.to_string().contains("refusing import --move")
+                && err.to_string().contains("FUSE"),
+            "{err:?}"
+        );
+    }
+
+    // 3. HTTP API `POST /v1/import` returns 400 before creating any job.
+    let jobs_before = n.placer.jobs().len();
+    let api = nest_api::Api {
+        vfs: n.vfs.clone(),
+        push: None,
+        placer: n.placer.clone(),
+        mountpoint: Some(mp.to_string_lossy().into_owned()),
+        hub: "/hf-home/hub".into(),
+        web_token: String::new(),
+        web_addr: None,
+        host: "node1".into(),
+        events: Default::default(),
+        refs_cache: Default::default(),
+    };
+    let sock = c.state_dir(1).join("import-fuse-api.sock");
+    tokio::spawn(nest_api::serve_unix(api, sock.clone()));
+    c.eventually("api up", std::time::Duration::from_secs(5), |_| {
+        sock.exists()
+    })
+    .await;
+    for src in [&hub, &sym] {
+        let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let payload = serde_json::json!({
+            "src": src,
+            "dst": "/hf-home/hub",
+            "move": true,
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("400 Bad Request"), "{head}\n{body}");
+        assert!(
+            body.contains("refusing import --move") && body.contains("FUSE"),
+            "{body}"
+        );
+    }
+    assert_eq!(n.placer.jobs().len(), jobs_before);
+
+    // Everything on the FUSE mount remains completely intact.
+    let (blob_c, snap_c, data_c) = (blob, snap, blob_data);
+    blocking(move || {
+        assert_eq!(fs::read(&blob_c).unwrap(), data_c);
+        assert_eq!(fs::read(&snap_c).unwrap(), data_c);
+    })
+    .await;
+    c.node(1).unmount();
+}

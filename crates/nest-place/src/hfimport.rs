@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Refusal message returned whenever `hf import --move` is requested (#1512).
-pub const MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually.";
+pub const MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HfImportOptions {
@@ -2767,7 +2767,7 @@ mod move_disabled_tests {
         assert!(opts.r#move);
         assert_eq!(
             MOVE_DISABLED_MSG,
-            "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually."
+            "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it."
         );
     }
 }

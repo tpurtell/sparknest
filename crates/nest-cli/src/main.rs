@@ -380,7 +380,9 @@ Examples:
   From a NAS mount, copying, and deleting the source afterwards:
     nest import /mnt/nas/corpus corpora --copy --move --wait";
 
-const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually.";
+const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
+
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
 const HF_IMPORT_EXAMPLES: &str = "\
 Examples:
@@ -470,7 +472,9 @@ enum HfCmd {
         /// A hub cache, an HF_HOME, or one models--org--name directory.
         src: PathBuf,
         /// Disabled in 0.11.2 for safety (#1512): run without --move, verify
-        /// under the SparkNest mount, then remove the old cache manually.
+        /// under the SparkNest mount, then remove the old cache manually. Do
+        /// not remove it if it is the SparkNest mount, a symlink to it, or a
+        /// bind mount of it.
         #[arg(long = "move")]
         mv: bool,
         /// Do not ask the Hub: mirror the source's snapshots exactly.
@@ -2911,6 +2915,9 @@ async fn main() -> Result<()> {
             wait,
         } => {
             let src = std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
+            if *mv {
+                reject_fuse_move(&src)?;
+            }
             let v = c
                 .post(
                     "/v1/import",
@@ -3397,6 +3404,19 @@ fn print_cluster_remove(v: &serde_json::Value) {
 fn reject_hf_import_move(mv: bool) -> Result<()> {
     if mv {
         bail!("{HF_IMPORT_MOVE_DISABLED_MSG}");
+    }
+    Ok(())
+}
+
+fn reject_fuse_move(path: &std::path::Path) -> Result<()> {
+    let st = nix::sys::statfs::statfs(path)
+        .with_context(|| format!("cannot verify import --move source {}", path.display()))?;
+    #[allow(clippy::unnecessary_cast)]
+    if st.filesystem_type().0 as i64 == FUSE_SUPER_MAGIC {
+        bail!(
+            "refusing import --move from FUSE filesystem ({}): moving from a FUSE mount (such as SparkNest, a symlink to it, or a bind mount of it) could delete cluster data",
+            path.display()
+        );
     }
     Ok(())
 }
