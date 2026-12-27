@@ -476,7 +476,7 @@ async fn cluster_remove_updates_reachable_node_tomls_and_names_unreachable() {
         c.node(1)
             .placer
             .nodes()
-            .is_ok_and(|ns| ns.len() == 5 && ns.iter().all(|h| h.name.starts_with('n')))
+            .is_ok_and(|ns| ns.len() == 5 && ns.iter().all(|h| !h.name.starts_with("node")))
     })
     .await;
 
@@ -561,7 +561,7 @@ async fn cluster_sync_configs_updates_reachable_fabric_and_offgrid_and_names_unr
         c.node(1)
             .placer
             .nodes()
-            .is_ok_and(|ns| ns.len() == 6 && ns.iter().all(|h| h.name.starts_with('n')))
+            .is_ok_and(|ns| ns.len() == 6 && ns.iter().all(|h| !h.name.starts_with("node")))
     })
     .await;
 
@@ -704,7 +704,7 @@ async fn cluster_sync_configs_and_remove_fail_cleanly_when_barrier_fails() {
         c.node(1)
             .placer
             .nodes()
-            .is_ok_and(|ns| ns.len() == 4 && ns.iter().all(|h| h.name.starts_with('n')))
+            .is_ok_and(|ns| ns.len() == 4 && ns.iter().all(|h| !h.name.starts_with("node")))
     })
     .await;
 
@@ -833,7 +833,7 @@ async fn voters_and_sync_configs_refuse_joint_and_uncommitted_membership() {
         c.node(1)
             .placer
             .nodes()
-            .is_ok_and(|ns| ns.len() == 3 && ns.iter().all(|h| h.name.starts_with('n')))
+            .is_ok_and(|ns| ns.len() == 3 && ns.iter().all(|h| !h.name.starts_with("node")))
     })
     .await;
 
