@@ -446,12 +446,22 @@ pub struct Coordinator {
     conn: Conn,
     pub group: u64,
     pub token: u64,
+    /// Files went in `Files` requests, which sparknestd 0.11.1 and earlier
+    /// cannot decode: it closes the socket (or fails the group before closing).
+    appended_files: bool,
 }
 
 impl Coordinator {
+    const OLD_DAEMON_FILES_NOTE: &str = "after the manifest went in Files batches \
+        (if this host runs sparknestd 0.11.1 or earlier, it cannot read a file list \
+        over 128 KiB; install 0.11.2)";
+
     /// `timeout` bounds every call on the group's socket from the first
     /// send on (see [`Conn::set_timeout`]); [`Coordinator::set_timeout`]
-    /// changes it later.
+    /// changes it later. A manifest whose `Create` would exceed
+    /// `proto::MAX_MSG` (128 KiB) goes after it in `Files` batches (requires
+    /// sparknestd 0.11.2+); one that fits stays in `Create`, as older hosts
+    /// expect.
     pub fn create(
         socket: &str,
         ranks: Vec<RankSpec>,
@@ -459,19 +469,97 @@ impl Coordinator {
         timeout: Option<std::time::Duration>,
     ) -> io::Result<Coordinator> {
         let conn = Conn::connect_timeout(socket, timeout)?;
-        conn.request(
-            &Request::Create {
+        let whole = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: ranks.clone(),
+            files: files.clone(),
+        });
+        let (msg, appended) = if whole.len() <= proto::MAX_MSG {
+            (whole, Vec::new())
+        } else {
+            let create = Request::Create {
                 version: proto::VERSION,
                 ranks,
-                files,
-            },
-            None,
-        )?;
-        match conn.event()? {
-            Some(Event::Created { group, token }) => Ok(Coordinator { conn, group, token }),
-            Some(e) => Err(refused(e)),
-            None => Err(io::Error::other("sparknestd closed the push socket")),
+                files: Vec::new(),
+            };
+            (proto::encode(&create), files)
+        };
+        if msg.len() > proto::MAX_MSG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Create message encodes to {} bytes, over {}",
+                    msg.len(),
+                    proto::MAX_MSG
+                ),
+            ));
         }
+        conn.send(&msg, None)?;
+        let mut g = match conn.event()? {
+            Some(Event::Created { group, token }) => Coordinator {
+                conn,
+                group,
+                token,
+                appended_files: false,
+            },
+            Some(e) => return Err(refused(e)),
+            None => return Err(io::Error::other("sparknestd closed the push socket")),
+        };
+        if !appended.is_empty() {
+            g.files(appended)?;
+        }
+        Ok(g)
+    }
+
+    /// Append files to the group's manifest (ids continue in order), in as
+    /// many messages as needed. Before `start` only (requires sparknestd
+    /// 0.11.2+).
+    pub fn files(&mut self, f: Vec<String>) -> io::Result<()> {
+        self.appended_files = true;
+        send_batched(&self.conn, f, Request::Files).map_err(|e| self.closed(e))
+    }
+
+    /// Name the likely cause when sparknestd closed the socket after `Files`.
+    fn closed(&self, e: io::Error) -> io::Error {
+        let gone = matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+        );
+        if !(self.appended_files && gone) {
+            return e;
+        }
+        io::Error::new(e.kind(), format!("{e} {}", Self::OLD_DAEMON_FILES_NOTE))
+    }
+
+    /// Name the likely cause when an older sparknestd failed or refused the
+    /// group because it could not decode `Files`.
+    fn refused(&self, e: Event) -> io::Error {
+        if self.appended_files {
+            let old_daemon = match &e {
+                // sparknestd 0.11.1 and earlier exit their request loop on a
+                // postcard decode error and run their disconnect fail() path
+                // before closing the socket, sending this Failed event first.
+                Event::Failed { reason, .. } => {
+                    reason.starts_with("the coordinator closed its socket")
+                }
+                Event::Refused(m) => {
+                    let low = m.to_ascii_lowercase();
+                    m == "unexpected request"
+                        || low.contains("unknown request")
+                        || low.contains("cannot decode")
+                        || low.contains("unknown variant")
+                        || low.contains("decode error")
+                }
+                _ => false,
+            };
+            if old_daemon {
+                let base = refused(e);
+                return io::Error::other(format!("{base} {}", Self::OLD_DAEMON_FILES_NOTE));
+            }
+        }
+        refused(e)
     }
 
     pub fn set_timeout(&self, t: Option<std::time::Duration>) -> io::Result<()> {
@@ -480,25 +568,32 @@ impl Coordinator {
 
     /// Send patterns (appended in order), in as many messages as needed.
     pub fn patterns(&self, p: Vec<Pattern>) -> io::Result<()> {
-        send_batched(&self.conn, p, Request::Patterns)
+        send_batched(&self.conn, p, Request::Patterns).map_err(|e| self.closed(e))
     }
 
     /// Send entries (appended), in as many messages as needed.
     pub fn entries(&self, e: Vec<Entry>) -> io::Result<()> {
-        send_batched(&self.conn, e, Request::Entries)
+        send_batched(&self.conn, e, Request::Entries).map_err(|e| self.closed(e))
     }
 
     /// Check the plan; streaming starts once every rank has joined.
     /// Progress before Planned is skipped: sparknestd 0.6.3 and earlier
     /// could send some once sources were streaming.
     pub fn start(&self) -> io::Result<Forecast> {
-        self.conn.request(&Request::Start, None)?;
+        self.conn
+            .request(&Request::Start, None)
+            .map_err(|e| self.closed(e))?;
         loop {
-            match self.conn.event()? {
+            match self.conn.event().map_err(|e| self.closed(e))? {
                 Some(Event::Planned(f)) => return Ok(f),
                 Some(Event::Progress { .. }) => {}
-                Some(e) => return Err(refused(e)),
-                None => return Err(io::Error::other("sparknestd closed the push socket")),
+                Some(e) => return Err(self.refused(e)),
+                None => {
+                    return Err(self.closed(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "sparknestd closed the push socket",
+                    )));
+                }
             }
         }
     }
@@ -849,6 +944,7 @@ mod tests {
             conn: b,
             group: 1,
             token: 2,
+            appended_files: false,
         };
         a.send_event(&Event::Progress { done: 1, total: 9 })
             .unwrap();
@@ -860,6 +956,392 @@ mod tests {
         ));
         a.send_event(&Event::Refused("plan: no".into())).unwrap();
         assert_eq!(g.start().unwrap_err().to_string(), "plan: no");
+    }
+
+    /// A manifest like CuteAFD's Ergo EXL3 rank 0 (issue 240): 1600
+    /// snapshot paths, a 248 KB `Create`.
+    fn big_manifest() -> Vec<String> {
+        let dir = format!(
+            "hf-home/hub/models--org--Model-EXL3-K4-MC/snapshots/{}",
+            "6e3b".repeat(10)
+        );
+        (0..1600)
+            .map(|i| {
+                format!(
+                    "{dir}/shared-layer-{:03}-experts-{:03}-{:03}-0001-{}.safetensors",
+                    i / 32,
+                    i % 32 * 8,
+                    i % 32 * 8 + 8,
+                    "x".repeat(6)
+                )
+            })
+            .collect()
+    }
+
+    fn hub(tag: &str) -> (String, Listener) {
+        let name = format!("@nest-push-files-{tag}-{}", std::process::id());
+        let l = Listener::bind(&name).unwrap();
+        (name, l)
+    }
+
+    fn one_rank() -> Vec<RankSpec> {
+        vec![RankSpec {
+            rank: 0,
+            host: "n1".into(),
+            arena_bytes: 1 << 30,
+        }]
+    }
+
+    /// A manifest whose `Create` would pass the limit goes after an empty
+    /// `Create` in `Files` batches under it, in order; one that fits stays
+    /// whole in `Create`, as older hosts expect.
+    #[test]
+    fn a_manifest_over_the_limit_goes_in_files_batches() {
+        let files = big_manifest();
+        let whole = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: one_rank(),
+            files: files.clone(),
+        });
+        assert!(
+            whole.len() > 240_000 && whole.len() > proto::MAX_MSG,
+            "{}",
+            whole.len()
+        );
+        for (tag, files) in [("big", files), ("small", vec!["w.bin".to_string()])] {
+            let (name, l) = hub(tag);
+            let want = files.clone();
+            let t = std::thread::spawn(move || {
+                Coordinator::create(
+                    &name,
+                    one_rank(),
+                    files,
+                    Some(std::time::Duration::from_secs(5)),
+                )
+            });
+            let s = l.accept().unwrap();
+            let mut buf = Vec::new();
+            s.recv(&mut buf).unwrap().unwrap();
+            assert!(buf.len() <= proto::MAX_MSG);
+            let mut got = match proto::decode::<Request>(&buf).unwrap() {
+                Request::Create { files, .. } => files,
+                other => panic!("{other:?}"),
+            };
+            s.send_event(&Event::Created { group: 4, token: 5 })
+                .unwrap();
+            let mut batches = 0;
+            while got.len() < want.len() {
+                buf.clear();
+                s.recv(&mut buf).unwrap().unwrap();
+                assert!(buf.len() <= proto::MAX_MSG);
+                match proto::decode::<Request>(&buf).unwrap() {
+                    Request::Files(f) => got.extend(f),
+                    other => panic!("{other:?}"),
+                }
+                batches += 1;
+            }
+            let g = t.join().unwrap().unwrap();
+            assert_eq!((g.group, g.token), (4, 5));
+            assert_eq!(got, want);
+            assert_eq!(batches > 1, tag == "big", "{tag}: {batches} Files batches");
+            assert_eq!(g.appended_files, tag == "big");
+        }
+    }
+
+    /// Exact boundary check: a `Create` of exactly `MAX_MSG` bytes stays a
+    /// single `Create` message; one byte larger switches to empty `Create`
+    /// plus `Files` batches.
+    #[test]
+    fn create_exact_max_msg_boundary_switches_to_files_batches() {
+        let ranks = one_rank();
+        let base_files: Vec<String> = (0..1000)
+            .map(|i| format!("/f/{i:04}/{}", "a".repeat(120)))
+            .collect();
+        let mut exact = base_files;
+        let len = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: ranks.clone(),
+            files: exact.clone(),
+        })
+        .len();
+        assert!(len < proto::MAX_MSG);
+        // Append one final path sized so the full Create hits MAX_MSG exactly.
+        let need = proto::MAX_MSG - len;
+        let mut pad = need.saturating_sub(4);
+        loop {
+            exact.push("z".repeat(pad));
+            let n = proto::encode(&Request::Create {
+                version: proto::VERSION,
+                ranks: ranks.clone(),
+                files: exact.clone(),
+            })
+            .len();
+            if n == proto::MAX_MSG {
+                break;
+            }
+            exact.pop();
+            assert!(n < proto::MAX_MSG, "overshot MAX_MSG: {n}");
+            pad += 1;
+        }
+        let mut over = exact.clone();
+        over.last_mut().unwrap().push('z');
+        assert_eq!(
+            proto::encode(&Request::Create {
+                version: proto::VERSION,
+                ranks: ranks.clone(),
+                files: exact.clone(),
+            })
+            .len(),
+            proto::MAX_MSG
+        );
+        assert_eq!(
+            proto::encode(&Request::Create {
+                version: proto::VERSION,
+                ranks: ranks.clone(),
+                files: over.clone(),
+            })
+            .len(),
+            proto::MAX_MSG + 1
+        );
+
+        for (tag, files, expect_batches) in [("exact", exact, false), ("over", over, true)] {
+            let (name, l) = hub(tag);
+            let want = files.clone();
+            let t = std::thread::spawn(move || {
+                Coordinator::create(
+                    &name,
+                    one_rank(),
+                    files,
+                    Some(std::time::Duration::from_secs(5)),
+                )
+            });
+            let s = l.accept().unwrap();
+            let mut buf = Vec::new();
+            s.recv(&mut buf).unwrap().unwrap();
+            assert!(buf.len() <= proto::MAX_MSG);
+            let mut got = match proto::decode::<Request>(&buf).unwrap() {
+                Request::Create { files, .. } => files,
+                other => panic!("{other:?}"),
+            };
+            s.send_event(&Event::Created { group: 7, token: 8 })
+                .unwrap();
+            let mut batches = 0;
+            while got.len() < want.len() {
+                buf.clear();
+                s.recv(&mut buf).unwrap().unwrap();
+                assert!(buf.len() <= proto::MAX_MSG);
+                match proto::decode::<Request>(&buf).unwrap() {
+                    Request::Files(f) => got.extend(f),
+                    other => panic!("{other:?}"),
+                }
+                batches += 1;
+            }
+            let g = t.join().unwrap().unwrap();
+            assert_eq!(got, want);
+            assert_eq!(batches > 0, expect_batches);
+            assert_eq!(g.appended_files, expect_batches);
+        }
+    }
+
+    /// Request as sparknestd 0.11.1 and earlier decode it: no `Files`.
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    enum OldRequest {
+        Create {
+            version: u32,
+            ranks: Vec<RankSpec>,
+            files: Vec<String>,
+        },
+        Patterns(Vec<Pattern>),
+        Entries(Vec<Entry>),
+        Start,
+        Join {
+            version: u32,
+            group: u64,
+            token: u64,
+            rank: u32,
+            slots: u32,
+            slot_bytes: u32,
+        },
+        Release {
+            slot: u32,
+        },
+    }
+
+    /// Wire compatibility: `Request::Files` is appended at discriminant 6
+    /// (matching the pinned push-files-240 client), and a small `Create`
+    /// decodes cleanly as `OldRequest::Create`.
+    #[test]
+    fn wire_format_is_append_only_and_backward_compatible() {
+        let small = proto::encode(&Request::Create {
+            version: proto::VERSION,
+            ranks: one_rank(),
+            files: vec!["/a.bin".into()],
+        });
+        assert!(matches!(
+            proto::decode::<OldRequest>(&small).unwrap(),
+            OldRequest::Create { files, .. } if files == vec!["/a.bin".to_string()]
+        ));
+        let files_msg = proto::encode(&Request::Files(vec!["/b.bin".into()]));
+        assert_eq!(files_msg[0], 6, "Files must stay at discriminant 6");
+        assert!(proto::decode::<OldRequest>(&files_msg).is_err());
+    }
+
+    /// An older hub (sparknestd 0.11.1 and earlier) cannot decode `Files`
+    /// and either closes the socket directly or sends its disconnect Failed
+    /// event before closing: the coordinator fails promptly, naming `Files`
+    /// and the `0.11.2+` / >128 KiB manifest requirement, and nothing starts.
+    #[test]
+    fn an_old_daemon_that_cannot_decode_files_fails_the_group_cleanly() {
+        for (tag, reply_before_close) in [
+            ("old-close", None),
+            (
+                "old-0111-fail-event",
+                Some(Event::Failed {
+                    reason: "the coordinator closed its socket".into(),
+                    missing: Vec::new(),
+                }),
+            ),
+            (
+                "old-refused",
+                Some(Event::Refused("unexpected request".into())),
+            ),
+        ] {
+            let (name, l) = hub(tag);
+            let daemon = std::thread::spawn(move || {
+                let s = l.accept().unwrap();
+                let mut started = false;
+                loop {
+                    let mut buf = Vec::new();
+                    if s.recv(&mut buf).unwrap().is_none() {
+                        break;
+                    }
+                    match proto::decode::<OldRequest>(&buf) {
+                        Ok(OldRequest::Create { .. }) => s
+                            .send_event(&Event::Created { group: 1, token: 2 })
+                            .unwrap(),
+                        Ok(OldRequest::Start) => started = true,
+                        Ok(_) => {}
+                        Err(_) => {
+                            if let Some(ev) = reply_before_close.as_ref() {
+                                let _ = s.send_event(ev);
+                            }
+                            break;
+                        }
+                    }
+                }
+                started
+            });
+            let t = std::time::Instant::now();
+            let r = (|| {
+                let g = Coordinator::create(
+                    &name,
+                    one_rank(),
+                    big_manifest(),
+                    Some(std::time::Duration::from_secs(5)),
+                )?;
+                g.patterns(vec![Pattern {
+                    run: 64,
+                    dims: vec![],
+                }])?;
+                g.entries(vec![Entry {
+                    file: 0,
+                    pattern: 0,
+                    src_base: 0,
+                    dst_base: 0,
+                    rank: 0,
+                }])?;
+                g.start()
+            })();
+            let e = r.unwrap_err().to_string();
+            assert!(
+                e.contains("Files") && e.contains("128 KiB") && e.contains("0.11.2"),
+                "{tag}: {e}"
+            );
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(4),
+                "{tag}: {:?}",
+                t.elapsed()
+            );
+            assert!(!daemon.join().unwrap(), "{tag}: old daemon never saw Start");
+        }
+    }
+
+    /// Ordinary refusals or failures after `Files` (such as a missing file
+    /// named `unknown` or a rank dropping) must not be mislabeled as an old
+    /// daemon version error.
+    #[test]
+    fn normal_errors_after_files_are_not_mislabeled_as_old_daemon() {
+        let (a, b) = Conn::pair().unwrap();
+        let g = Coordinator {
+            conn: b,
+            group: 1,
+            token: 2,
+            appended_files: true,
+        };
+        for ev in [
+            Event::Refused("/models/unknown_weights.safetensors: not found".into()),
+            Event::Failed {
+                reason: "rank 0 closed its socket".into(),
+                missing: Vec::new(),
+            },
+            Event::Failed {
+                reason: "bad push request: bad frame".into(),
+                missing: Vec::new(),
+            },
+        ] {
+            a.send_event(&ev).unwrap();
+            let err = g.start().unwrap_err().to_string();
+            assert!(!err.contains("0.11.2"), "{err}");
+            assert!(!err.contains("Files batches"), "{err}");
+            assert!(matches!(
+                a.next_request().unwrap(),
+                Some((Request::Start, None))
+            ));
+        }
+    }
+
+    #[test]
+    fn oversized_single_file_path_or_ranks_is_rejected_locally() {
+        let (name, l) = hub("oversized-file");
+        let accept = std::thread::spawn(move || {
+            let s = l.accept().unwrap();
+            let mut buf = Vec::new();
+            s.recv(&mut buf).unwrap().unwrap();
+            s.send_event(&Event::Created { group: 1, token: 2 })
+                .unwrap();
+            // Client fails locally while batching the oversized single path and
+            // closes without sending it.
+            assert!(s.recv(&mut buf).unwrap().is_none());
+        });
+        let err = Coordinator::create(
+            &name,
+            one_rank(),
+            vec!["x".repeat(proto::MAX_MSG)],
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .err()
+        .expect("oversized file path must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        accept.join().unwrap();
+
+        let (name2, _l2) = hub("oversized-ranks");
+        let huge_ranks: Vec<RankSpec> = (0..10_000)
+            .map(|r| RankSpec {
+                rank: r,
+                host: format!("host-{r:05}"),
+                arena_bytes: 1024,
+            })
+            .collect();
+        let err = Coordinator::create(
+            &name2,
+            huge_ranks,
+            Vec::new(),
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .err()
+        .expect("oversized ranks Create must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
     }
 
     #[test]

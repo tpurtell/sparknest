@@ -1855,24 +1855,42 @@ impl Vfs {
     }
 
     /// Open `generation` of `file` for a push source to read (ADR-063): the
-    /// same checks as serving a read, and the object stays open for later
-    /// reads of it. Blocking.
+    /// same checks as serving a read, without pinning the descriptor in
+    /// `serve_files` (a push stream keeps `PushObject` open across its reads
+    /// of the file and drops it right after, so a large manifest does not
+    /// exhaust `RLIMIT_NOFILE`). Blocking.
     pub fn push_open(&self, file: FileId, generation: Generation) -> NestResult<PushObject> {
-        let buffered = self.serve_file(file, generation)?;
+        let a = self.raw_attr(file)?;
+        if a.generation != generation {
+            return Err(NestError::Stale);
+        }
+        let key = ObjectKey::new(file, generation);
+        let Some(src) = self.local_source(&a) else {
+            return Err(NestError::Unavailable(if self.d.lease_valid() {
+                "no copy of that generation here".into()
+            } else {
+                "not serving right now (this host could not confirm with the cluster in time)"
+                    .into()
+            }));
+        };
+        let buffered = Arc::new(src.open_read(key).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    file = file.0,
+                    generation = generation.0,
+                    "asked for a copy that vanished since the check"
+                );
+                NestError::Stale
+            } else {
+                io(e)
+            }
+        })?);
         // The same object, direct, where the store's filesystem allows it.
-        let direct = self
-            .raw_attr(file)
-            .ok()
-            .and_then(|a| self.local_source(&a))
-            .ok_or_else(|| "the copy moved".to_string())
-            .and_then(|src| {
-                src.open_read_direct(ObjectKey::new(file, generation))
-                    .map_err(|e| e.to_string())
-            });
+        let direct = src.open_read_direct(key).map_err(|e| e.to_string());
         Ok(PushObject {
             buffered,
             direct,
-            size: self.raw_attr(file)?.size,
+            size: a.size,
         })
     }
 

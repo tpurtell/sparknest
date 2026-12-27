@@ -2,8 +2,8 @@
 //! (ADR-063 §8). Each SEQPACKET message is one postcard-encoded value;
 //! `Join` carries the ring's fd as SCM_RIGHTS.
 //!
-//! Coordinator (on the hub):  Create → Created, Patterns…, Entries…, Start
-//!                            → Planned, Progress…, Done | Failed
+//! Coordinator (on the hub):  Create → Created, Files…, Patterns…, Entries…,
+//!                            Start → Planned, Progress…, Done | Failed
 //! Each rank (on its host):   Join (+ fd) → Joined, Filled… / Release…,
 //!                            Done | Failed
 //!
@@ -19,9 +19,9 @@ pub const SOCKET: &str = "@sparknest-push";
 /// Largest message. A SEQPACKET message must fit the sender's socket
 /// buffer, which an unprivileged process cannot raise past
 /// `net.core.wmem_max` (often 212,992 bytes), so this stays below the
-/// default. The client splits `Patterns` and `Entries` into batches of at
-/// most `BATCH_MSG`; one pattern larger than this (an index list of ~25,000
-/// entries) is refused.
+/// default. The client splits `Files`, `Patterns` and `Entries` into batches
+/// of at most `BATCH_MSG`; one pattern larger than this (an index list of
+/// ~25,000 entries) is refused.
 pub const MAX_MSG: usize = 128 << 10;
 /// Largest batch of several `Patterns`, `Entries` or `Files` items the
 /// client builds; `Create` with its files, and one item larger than this,
@@ -72,6 +72,13 @@ pub enum Request {
     },
     /// The engine is done with this slot (its copy out has completed).
     Release { slot: u32 },
+    /// More namespace paths for the group this socket created, appended
+    /// after `Create`'s (file ids continue from them); refused once the
+    /// group has started. A manifest whose `Create` would exceed `MAX_MSG`
+    /// (128 KiB) goes here in batches. sparknestd 0.11.1 and earlier cannot
+    /// decode it and close the socket, which fails the group (supported from
+    /// sparknestd 0.11.2).
+    Files(Vec<String>),
 }
 
 /// sparknestd → engine.

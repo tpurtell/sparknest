@@ -4540,3 +4540,45 @@ for it. A request that is dropped still finishes its walk. The test
 `requests_over_many_files_do_not_hold_up_the_daemon` runs the API on one
 thread with a probe beside it: 51 ms at most in a debug build, over 3 s
 before. A new endpoint that walks belongs in that test.
+
+## ADR-121 — A push manifest larger than one message follows `Create` in `Files` batches (2026-12-27)
+
+**Context.** sparknestd reads each push request as one SEQPACKET message
+into a `MAX_MSG` (128 KiB) buffer, and `Patterns` and `Entries` were
+already batched (up to `BATCH_MSG`, 64 KiB), but `Create` carried the group's whole file
+manifest. CuteAFD's Ergo EXL3-K4-MC load gives one rank 1600 expert
+shards with ~150-byte snapshot paths: a 248 KB `Create` that the socket
+refuses (EMSGSIZE). CuteAFD had split oversized groups by rank into
+several hub groups, which cannot help when one rank's manifest is too
+large.
+
+An earlier side branch (`push-files-240`, commit `154c732`) introduced
+`Request::Files` on the client and daemon, and CuteAFD pinned that client
+commit, but `154c732` was never merged into the 0.9.5–0.11.1 release
+line. As a result, daemons up through 0.11.1 could not decode `Files`
+requests (#1485).
+
+**Decision.** Port `Request::Files(Vec<String>)` onto the release line at
+enum discriminant 6 (append-only, wire-compatible with pinned clients).
+`Files` appends namespace paths to the group the socket created, with
+file ids continuing from `Create`'s, and is refused once the group has
+started (including when pipelined immediately behind `Start`). The client
+sends a manifest whose `Create` fits within `MAX_MSG` (128 KiB) unchanged,
+so older hubs keep working; a larger one goes as an empty `Create`
+followed by `Files` batches of at most `BATCH_MSG` (64 KiB). When the socket fails or closes after `Files`,
+the client appends a conditional note that if the host runs sparknestd
+0.11.1 or earlier it cannot read a file list over 128 KiB and should
+install 0.11.2. On the source side, `Vfs::push_open` opens live-store
+files directly rather than caching them in `serve_files` (which held up
+to 4,096 open descriptors for 2 s and hit `EMFILE` on 1,600-file
+manifests under default `RLIMIT_NOFILE = 1024`).
+
+**Alternatives.** Several hub groups per rank (each rank joins several
+groups with a ring each: every engine's copy loop multiplexes rings);
+shorter manifest paths (blob paths are still ~125 bytes, 200 KB for 1600
+files); a larger `MAX_MSG` (a SEQPACKET message must fit the sender's
+socket buffer, capped by `net.core.wmem_max` for an unprivileged engine).
+
+**Consequences.** Only the hub (the coordinator's host) needs sparknestd
+0.11.2+ for a manifest over 128 KiB; ranks, sources, and small manifests
+(<= 128 KiB) are unchanged.
