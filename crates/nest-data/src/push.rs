@@ -1291,6 +1291,23 @@ impl Push {
         Ok((group, token))
     }
 
+    /// `Files`: more of the manifest, before `Start`.
+    fn add_files(&self, group: u64, files: Vec<String>) -> NestResult<()> {
+        let mut st = self.state.lock();
+        let g = st
+            .hub
+            .get_mut(&group)
+            .ok_or_else(|| invalid("no such group"))?;
+        if g.started {
+            return Err(invalid("already started"));
+        }
+        if g.files.len().saturating_add(files.len()) > u32::MAX as usize {
+            return Err(invalid("too many files"));
+        }
+        g.files.extend(files);
+        Ok(())
+    }
+
     fn add_plan(&self, group: u64, patterns: Vec<Pattern>, entries: Vec<Entry>) -> NestResult<()> {
         let mut st = self.state.lock();
         let g = st
@@ -2882,7 +2899,25 @@ impl Push {
             .expect("thread");
         let mut owns_group: Option<u64> = None;
         let mut owns_rank: Option<(u64, u32)> = None;
-        while let Ok(Some((req, fd))) = conn.next_request() {
+        let mut group_started = false;
+        let mut bad_request: Option<String> = None;
+        loop {
+            let (req, fd) = match conn.next_request() {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        tracing::warn!(
+                            error = %e,
+                            group = ?owns_group,
+                            rank = ?owns_rank,
+                            "push socket request could not be decoded"
+                        );
+                        bad_request = Some(e.to_string());
+                    }
+                    break;
+                }
+            };
             let fresh = owns_group.is_none() && owns_rank.is_none();
             let ev = match req {
                 Request::Create {
@@ -2896,19 +2931,40 @@ impl Push {
                     }
                     Err(e) => Some(Event::Refused(e.to_string())),
                 },
+                Request::Files(f) => owns_group
+                    .ok_or_else(|| invalid("no group"))
+                    .and_then(|g| {
+                        if group_started {
+                            return Err(invalid("already started"));
+                        }
+                        self.add_files(g, f)
+                    })
+                    .err()
+                    .map(|e| Event::Refused(e.to_string())),
                 Request::Patterns(p) => owns_group
                     .ok_or_else(|| invalid("no group"))
-                    .and_then(|g| self.add_plan(g, p, Vec::new()))
+                    .and_then(|g| {
+                        if group_started {
+                            return Err(invalid("already started"));
+                        }
+                        self.add_plan(g, p, Vec::new())
+                    })
                     .err()
                     .map(|e| Event::Refused(e.to_string())),
                 Request::Entries(e) => owns_group
                     .ok_or_else(|| invalid("no group"))
-                    .and_then(|g| self.add_plan(g, Vec::new(), e))
+                    .and_then(|g| {
+                        if group_started {
+                            return Err(invalid("already started"));
+                        }
+                        self.add_plan(g, Vec::new(), e)
+                    })
                     .err()
                     .map(|e| Event::Refused(e.to_string())),
                 Request::Start => match owns_group {
                     None => Some(Event::Refused("no group".into())),
                     Some(g) => {
+                        group_started = true;
                         let (me, tx2) = (self.clone(), tx.clone());
                         rt.spawn(async move {
                             if let Err(e) = me.start(g).await {
@@ -2954,34 +3010,32 @@ impl Push {
                 let _ = tx.send(e);
             }
         }
-        // The engine closed: a coordinator cancels its group, a rank that
-        // had not finished fails it.
+        // The engine closed (or sent an undecodable frame): a coordinator
+        // cancels its group, a rank that had not finished fails it.
         if let Some(g) = owns_group {
             let me = self.clone();
-            // A coordinator that gives up on a stalled load: say why it stalled.
-            let why = {
-                let st = self.state.lock();
-                st.hub
-                    .get(&g)
-                    .filter(|h| h.streams && h.progress_at.elapsed() > STALL_NOTE)
-                    .and_then(|h| {
-                        h.stall_reason().map(|w| {
-                            format!(
-                                "; no progress for {} s: {w}",
-                                h.progress_at.elapsed().as_secs()
-                            )
+            let reason = if let Some(bad) = &bad_request {
+                format!("bad push request: {bad}")
+            } else {
+                // A coordinator that gives up on a stalled load: say why it stalled.
+                let why = {
+                    let st = self.state.lock();
+                    st.hub
+                        .get(&g)
+                        .filter(|h| h.streams && h.progress_at.elapsed() > STALL_NOTE)
+                        .and_then(|h| {
+                            h.stall_reason().map(|w| {
+                                format!(
+                                    "; no progress for {} s: {w}",
+                                    h.progress_at.elapsed().as_secs()
+                                )
+                            })
                         })
-                    })
-                    .unwrap_or_default()
+                        .unwrap_or_default()
+                };
+                format!("the coordinator closed its socket{why}")
             };
-            rt.spawn(async move {
-                me.fail(
-                    g,
-                    format!("the coordinator closed its socket{why}"),
-                    Vec::new(),
-                )
-                .await
-            });
+            rt.spawn(async move { me.fail(g, reason, Vec::new()).await });
         }
         if let Some((g, r)) = owns_rank {
             let unfinished = {
@@ -2991,16 +3045,12 @@ impl Push {
             };
             if let Some(hub) = unfinished {
                 let me = self.clone();
+                let reason = match &bad_request {
+                    Some(bad) => format!("rank {r} sent a bad push request: {bad}"),
+                    None => format!("rank {r} closed its socket"),
+                };
                 rt.spawn(async move {
-                    let _ = me
-                        .send(
-                            hub,
-                            PushMsg::End {
-                                group: g,
-                                reason: format!("rank {r} closed its socket"),
-                            },
-                        )
-                        .await;
+                    let _ = me.send(hub, PushMsg::End { group: g, reason }).await;
                 });
             }
         }
@@ -4096,5 +4146,87 @@ mod tests {
         assert_eq!(b[&NodeId(1).disk_store(2).0], 20, "{b:?}");
         assert_eq!(b[&2], 10, "{b:?}");
         assert_eq!(b[&3], 10, "{b:?}");
+    }
+
+    fn bare_push() -> Push {
+        Push {
+            vfs: std::sync::Weak::new(),
+            state: Mutex::new(State::default()),
+            next_group: AtomicU64::new(1),
+            landings: std::sync::OnceLock::new(),
+            rdma_slots: AtomicU64::new(0),
+            rpc_slots: AtomicU64::new(0),
+            lose_acks: AtomicU64::new(0),
+            fail_lane: AtomicBool::new(false),
+            reject_posts: AtomicBool::new(false),
+            landing_delay_ms: AtomicU64::new(0),
+            slow_plans: Default::default(),
+            buffered: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_files_appends_in_order_and_rejects_unknown_or_started_groups() {
+        let p = bare_push();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let now = tokio::time::Instant::now();
+        p.state.lock().hub.insert(
+            7,
+            HubGroup {
+                ranks: vec![RankSpec {
+                    rank: 0,
+                    host: "n1".into(),
+                    arena_bytes: 4096,
+                }],
+                rank_hosts: vec![NodeId(1)],
+                files: vec!["/f0.bin".into()],
+                patterns: Vec::new(),
+                entries: Vec::new(),
+                engine: tx,
+                joined: HashMap::new(),
+                joined_notify: Arc::new(tokio::sync::Notify::new()),
+                streaming: Vec::new(),
+                sources: Vec::new(),
+                slots: vec![0],
+                failed: Vec::new(),
+                total: 0,
+                delivered: vec![0],
+                complete: vec![false],
+                progress_at: now,
+                started: false,
+                streams: false,
+                t0: now,
+                last_sent: HashMap::new(),
+                rings: HashMap::new(),
+                owing: Vec::new(),
+                no_progress: Default::default(),
+                told_progress: Default::default(),
+                logged_at: now,
+            },
+        );
+        // Unknown group is refused.
+        let err = p.add_files(99, vec!["/x.bin".into()]).unwrap_err();
+        assert!(err.to_string().contains("no such group"), "{err}");
+
+        // Multiple batches append in order after Create's initial files.
+        p.add_files(7, vec!["/f1.bin".into(), "/f2.bin".into()])
+            .unwrap();
+        p.add_files(7, Vec::new()).unwrap();
+        p.add_files(7, vec!["/f3.bin".into()]).unwrap();
+        assert_eq!(
+            p.state.lock().hub[&7].files,
+            vec!["/f0.bin", "/f1.bin", "/f2.bin", "/f3.bin"]
+        );
+
+        // Once started, both non-empty and empty batches are refused without mutation.
+        p.state.lock().hub.get_mut(&7).unwrap().started = true;
+        for batch in [vec!["/late.bin".into()], Vec::new()] {
+            let err = p.add_files(7, batch).unwrap_err();
+            assert!(err.to_string().contains("already started"), "{err}");
+        }
+        assert_eq!(
+            p.state.lock().hub[&7].files,
+            vec!["/f0.bin", "/f1.bin", "/f2.bin", "/f3.bin"]
+        );
     }
 }
