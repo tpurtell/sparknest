@@ -523,9 +523,10 @@ async fn refuses_a_nonempty_mountpoint() {
         return;
     }
     let c = TestCluster::start(1).await;
-    let d = tempfile::tempdir().unwrap();
-    std::fs::write(d.path().join("written-while-unmounted"), b"x").unwrap();
-    let e = c.node(1).mount_at(d.path()).unwrap_err();
+    let d = c.root_dir().join("mnt-nonempty");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("written-while-unmounted"), b"x").unwrap();
+    let e = c.node(1).mount_at(&d).unwrap_err();
     assert!(format!("{e:#}").contains("not empty"), "{e:#}");
 }
 
@@ -912,4 +913,257 @@ async fn a_lock_on_a_sealed_file_ends_with_its_last_descriptor() {
         .await;
     v.release(other, None).await;
     c.node(1).unmount();
+}
+
+/// Child-process helper for [`teardown_unmounts_normal_and_rescue_mounts_after_sigkill`]:
+/// boots a real `sparknestd::Node`, mounts FUSE at `NEST_TEST_MOUNT_PATH`
+/// (either directly or via `mount_with_rescue`), prints `MOUNTED`, and waits
+/// to be hard-killed with `SIGKILL`.
+#[test]
+#[ignore = "helper process for teardown_unmounts_normal_and_rescue_mounts_after_sigkill"]
+fn killed_mount_helper() {
+    let Ok(cfg_path) = std::env::var("NEST_TEST_NODE_CFG") else {
+        return;
+    };
+    let boot = std::env::var("NEST_TEST_NODE_BOOT").unwrap();
+    let mp = PathBuf::from(std::env::var("NEST_TEST_MOUNT_PATH").unwrap());
+    let rescue = std::env::var("NEST_TEST_MOUNT_RESCUE").is_ok_and(|v| v == "1");
+    let cfg: nest_testkit::sparknestd::config::Config =
+        toml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.boot_id = Some(boot);
+    nest_testkit::init_tracing();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut tries = 0;
+        let node = loop {
+            match nest_testkit::sparknestd::Node::start(
+                cfg.clone(),
+                b"testkit-secret".to_vec(),
+                tuning.clone(),
+                false,
+            )
+            .await
+            {
+                Ok(n) => break n,
+                Err(e) if tries < 100 && format!("{e:#}").contains("Address already in use") => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("helper starting node: {e:#}"),
+            }
+        };
+        if rescue {
+            node.mount_with_rescue(&mp).unwrap();
+        } else {
+            node.mount_at(&mp).unwrap();
+        }
+        println!("MOUNTED");
+        let _ = std::io::stdout().flush();
+        // Hold the mount open until the parent sends SIGKILL (bounded safety
+        // sleep so a detached helper cannot linger forever).
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+}
+
+struct KillOnDrop(Option<std::process::Child>);
+
+impl KillOnDrop {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+async fn verify_killed_mount_teardown(rescue: bool, hold_open_fd: bool) {
+    let mut c = TestCluster::start(1).await;
+    c.eventually("caught up", std::time::Duration::from_secs(5), |c| {
+        c.node(1).data.caught_up()
+    })
+    .await;
+    let root = c.root_dir().to_path_buf();
+    let mp = if rescue {
+        let p = c.state_dir(1).join("mnt-rescue");
+        fs::create_dir_all(p.join("sub")).unwrap();
+        fs::write(p.join("sub/while-unmounted.txt"), b"keep me").unwrap();
+        p
+    } else {
+        let p = root.join("mnt1");
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+
+    let cfg = c.node_config(1);
+    let boot = c.boot_id(1);
+    let cfg_path = root.join("node1-killed.toml");
+    let log_path = root.join("node1-killed.log");
+    fs::write(&cfg.cluster.secret_file, b"testkit-secret").unwrap();
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+    c.stop(1).await;
+
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_mount_helper", "--ignored", "--nocapture"])
+        .env("NEST_TEST_NODE_CFG", &cfg_path)
+        .env("NEST_TEST_NODE_BOOT", &boot)
+        .env("NEST_TEST_MOUNT_PATH", &mp)
+        .env("NEST_TEST_MOUNT_RESCUE", if rescue { "1" } else { "0" })
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
+        .spawn()
+        .unwrap();
+    let mut child = KillOnDrop(Some(child));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "MOUNTED")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "helper never mounted; log:\n{}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        nest_testkit::sparknest_mounts_under(&root).unwrap(),
+        vec![mp.clone()],
+        "mount should be live in /proc/mounts before SIGKILL"
+    );
+    let mp_check = mp.clone();
+    assert!(blocking(move || fs::read_dir(&mp_check).is_ok()).await);
+
+    // Optionally hold an open descriptor on the mountpoint so `fusermount3 -u`
+    // returns EBUSY and teardown must fall back to `fusermount3 -uz`.
+    let held = if hold_open_fd {
+        let mp_open = mp.clone();
+        Some(blocking(move || File::open(&mp_open).unwrap()).await)
+    } else {
+        None
+    };
+
+    // Hard-kill the node process with SIGKILL so its own Drop never runs.
+    child.kill_and_wait();
+
+    // Confirm we actually reproduced the dead ENOTCONN FUSE mount before
+    // teardown (FUSE-over-io_uring may briefly return ECONNABORTED/ECANCELED
+    // while kernel ring teardown completes before settling on ENOTCONN).
+    assert_eq!(
+        nest_testkit::sparknest_mounts_under(&root).unwrap(),
+        vec![mp.clone()],
+        "killed node should leave dead mount prior to harness teardown (rescue={rescue}, hold_open_fd={hold_open_fd})"
+    );
+    let dead_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match fs::read_dir(&mp) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => break,
+            Err(e)
+                if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::ECANCELED))
+                    && std::time::Instant::now() < dead_deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            other => panic!(
+                "dead FUSE mount should settle to ENOTCONN (rescue={rescue}, hold_open_fd={hold_open_fd}), got {other:?}"
+            ),
+        }
+    }
+
+    // Dropping the test harness must unmount the dead FUSE mount BEFORE
+    // removing the tempdir.
+    drop(c);
+
+    let remaining = nest_testkit::sparknest_mounts_under(&root).unwrap();
+    assert!(
+        remaining.is_empty(),
+        "teardown leaked fuse.sparknest mounts under {}: {:?}",
+        root.display(),
+        remaining
+    );
+    assert!(
+        !root.exists(),
+        "tempdir {} should be removed cleanly after unmount",
+        root.display()
+    );
+    drop(held);
+}
+
+/// Regression test (#1510): hard-killing a mounted node (`SIGKILL`) leaves a
+/// dead `ENOTCONN` FUSE mount; dropping `TestCluster` must cleanly unmount
+/// both normal (`mnt1`) and rescue (`node1/mnt-rescue`, including busy `-uz`
+/// fallback) mounts before removing the tempdir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn teardown_unmounts_normal_and_rescue_mounts_after_sigkill() {
+    if !std::path::Path::new("/dev/fuse").exists() {
+        return;
+    }
+    verify_killed_mount_teardown(false, false).await;
+    verify_killed_mount_teardown(true, true).await;
+}
+
+/// Regression test (#1510): panicking without calling `unmount()` must still
+/// unmount multi-node normal and rescue mounts in `TestCluster::drop` before
+/// `TempDir` removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn teardown_unmounts_multi_node_and_rescue_mounts_on_panic() {
+    if !std::path::Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let c = TestCluster::start(2).await;
+        c.eventually("caught up", std::time::Duration::from_secs(5), |c| {
+            c.node(1).data.caught_up() && c.node(2).data.caught_up()
+        })
+        .await;
+        let root = c.root_dir().to_path_buf();
+        let mp1 = c.mount(1).unwrap();
+        let mp2 = c.state_dir(2).join("mnt-rescue");
+        fs::create_dir_all(mp2.join("sub")).unwrap();
+        fs::write(mp2.join("sub/stray.txt"), b"panic test").unwrap();
+        c.node(2).mount_with_rescue(&mp2).unwrap();
+        let mounts = nest_testkit::sparknest_mounts_under(&root).unwrap();
+        assert!(mounts.contains(&mp1), "{mounts:?}");
+        assert!(mounts.contains(&mp2), "{mounts:?}");
+        let _ = tx.send(root);
+        panic!("simulated test panic before explicit unmount");
+    });
+    let err = handle.await.unwrap_err();
+    assert!(err.is_panic());
+    let root = rx.await.unwrap();
+    let remaining = nest_testkit::sparknest_mounts_under(&root).unwrap();
+    assert!(
+        remaining.is_empty(),
+        "panic teardown leaked fuse.sparknest mounts under {}: {:?}",
+        root.display(),
+        remaining
+    );
+    assert!(
+        !root.exists(),
+        "tempdir {} should be removed cleanly after panic teardown",
+        root.display()
+    );
 }

@@ -8,12 +8,13 @@ use sparknestd::config::{ClusterSection, Config, FabricSection, FuseSection, Mem
 use sparknestd::{Node, Tuning};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use sparknestd;
 
 pub fn init_tracing() {
+    raise_nofile_limit();
     use tracing_subscriber::prelude::*;
     let _ = tracing_subscriber::registry()
         .with(
@@ -22,6 +23,24 @@ pub fn init_tracing() {
         .with(tracing_subscriber::fmt::layer().with_test_writer())
         .with(nest_place::logs::RingLayer)
         .try_init();
+}
+
+/// Parallel FUSE tests mount many clusters at once, each opening per-CPU
+/// io_uring + eventfd descriptors (128+ FDs per mount on a 64-CPU host).
+/// Under the default 1024 soft `RLIMIT_NOFILE` (SSH logins, `systemd-run --user`),
+/// tests run out of FDs (`EMFILE`), preventing unmount and hanging FUSE.
+/// Raise the soft limit up to `min(hard, 65536)` once per test process.
+fn raise_nofile_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use nix::sys::resource::{Resource, getrlimit, setrlimit};
+        if let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) {
+            let target = hard.min(65_536);
+            if soft < target {
+                let _ = setrlimit(Resource::RLIMIT_NOFILE, target, hard);
+            }
+        }
+    });
 }
 
 /// Timing suitable for tests: fast elections, short deadlines.
@@ -64,7 +83,10 @@ pub fn fast_tuning() -> Tuning {
 }
 
 pub struct TestCluster {
-    dir: tempfile::TempDir,
+    /// Canonical path of [`Self::dir`], captured before any FUSE mounts exist
+    /// inside it so teardown can match `/proc/mounts` without statting dead
+    /// `ENOTCONN` mountpoints.
+    root: PathBuf,
     pub tuning: Tuning,
     addrs: BTreeMap<u64, SocketAddr>,
     nodes: BTreeMap<u64, Node>,
@@ -98,6 +120,12 @@ pub struct TestCluster {
     /// Per-node `node.toml` paths wired into `Tuning::config_path` for tests
     /// exercising `AdminReq::SyncVoters`.
     config_paths: BTreeMap<u64, PathBuf>,
+    /// Mount paths created via [`TestCluster::mount`], kept as a fallback in
+    /// case `/proc/mounts` cannot be opened during teardown.
+    tracked_mounts: std::sync::Mutex<Vec<PathBuf>>,
+    /// Removed explicitly at the end of [`Drop`] after every node is dropped
+    /// and every FUSE mount under `root` is unmounted.
+    dir: Option<tempfile::TempDir>,
 }
 
 impl TestCluster {
@@ -125,8 +153,13 @@ impl TestCluster {
 
     async fn start_opts(n: u64, tuning: Tuning, standby: bool) -> TestCluster {
         init_tracing();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
         let mut c = TestCluster {
-            dir: tempfile::tempdir().unwrap(),
+            root,
             tuning,
             addrs: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -141,6 +174,8 @@ impl TestCluster {
             list_offgrid: false,
             frozen_members: BTreeMap::new(),
             config_paths: BTreeMap::new(),
+            tracked_mounts: std::sync::Mutex::new(Vec::new()),
+            dir: Some(dir),
         };
         // Pick every node's ports first, so each config names all the
         // standby addresses (they are only read at start).
@@ -223,15 +258,20 @@ impl TestCluster {
         format!("test-boot-{}", self.boots.get(&id).unwrap_or(&0))
     }
 
+    /// Canonical root directory of this cluster's temporary workspace.
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
     pub fn state_dir(&self, id: u64) -> PathBuf {
-        self.dir.path().join(format!("node{id}"))
+        self.root.join(format!("node{id}"))
     }
 
     /// Where node `id` keeps its objects: its own folder once
     /// [`TestCluster::split_data`] was called for it, else its state dir.
     pub fn data_dir(&self, id: u64) -> PathBuf {
         if self.split.contains(&id) {
-            self.dir.path().join(format!("data{id}"))
+            self.root.join(format!("data{id}"))
         } else {
             self.state_dir(id)
         }
@@ -378,7 +418,7 @@ impl TestCluster {
             },
             cluster: ClusterSection {
                 name: "testkit".into(),
-                secret_file: self.dir.path().join("secret"),
+                secret_file: self.root.join("secret"),
                 // Fabric hosts' configs never list off-grid hosts (they
                 // cannot dial them); an off-grid host lists every fabric
                 // host and itself as a learner.
@@ -432,7 +472,7 @@ impl TestCluster {
     pub fn push_socket(&self, id: u64) -> String {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.dir.path().hash(&mut h);
+        self.root.hash(&mut h);
         format!("@sparknest-push-test-{:x}-{id}", h.finish())
     }
 
@@ -458,9 +498,12 @@ impl TestCluster {
         if !std::path::Path::new("/dev/fuse").exists() {
             return None;
         }
-        let mp = self.dir.path().join(format!("mnt{id}"));
+        let mp = self.root.join(format!("mnt{id}"));
         std::fs::create_dir_all(&mp).unwrap();
         self.nodes[&id].mount_at(&mp).unwrap();
+        if let Ok(mut tracked) = self.tracked_mounts.lock() {
+            tracked.push(mp.clone());
+        }
         Some(mp)
     }
 
@@ -657,10 +700,7 @@ impl TestCluster {
     /// point (see [`TestCluster::power_loss`]).
     pub fn save_disk(&self, id: u64) -> PathBuf {
         assert!(!self.nodes.contains_key(&id), "stop the node first");
-        let to = self
-            .dir
-            .path()
-            .join(format!("saved-node{id}-{}", rand_suffix()));
+        let to = self.root.join(format!("saved-node{id}-{}", rand_suffix()));
         copy_dir(&self.state_dir(id), &to);
         to
     }
@@ -778,6 +818,208 @@ impl TestCluster {
     }
 }
 
+impl Drop for TestCluster {
+    fn drop(&mut self) {
+        // End VFS waits and cleanly unmount every in-process node before
+        // dropping them or removing the cluster tempdir.
+        for node in self.nodes.values() {
+            node.vfs.end_waits();
+            node.unmount();
+        }
+        self.nodes.clear();
+        // Catch any remaining `fuse.sparknest` mounts under `self.root`
+        // (e.g. from killed child processes, rescue mounts, or detached nodes)
+        // before removing the tempdir.
+        let mut clean = unmount_sparknest_mounts_under(&self.root);
+        if !clean {
+            // If `/proc/mounts` could not be read (or a tracked mount remained),
+            // attempt direct unmount on explicitly tracked test mount paths.
+            if let Ok(tracked) = self.tracked_mounts.lock() {
+                for mp in tracked.iter().rev() {
+                    if mp.starts_with(&self.root) {
+                        unmount_exact_path(mp);
+                    }
+                }
+            }
+            clean = sparknest_mounts_under(&self.root).is_ok_and(|m| m.is_empty());
+        }
+        // Only run `remove_dir_all` via `TempDir::drop` once `/proc/mounts`
+        // confirms zero FUSE mounts remain under a safe `self.root`; walking
+        // into a live/stuck FUSE mount or an unsafe shallow root during Drop
+        // can deadlock or delete too broadly.
+        if clean {
+            drop(self.dir.take());
+        } else if let Some(dir) = self.dir.take() {
+            let kept = dir.keep();
+            eprintln!(
+                "nest-testkit: refusing to remove {} while fuse.sparknest mount status is unknown or mount(s) remain",
+                kept.display()
+            );
+        }
+    }
+}
+
+/// Decode octal escape sequences (`\040`, `\011`, `\012`, `\134`, ...) used
+/// by Linux `/proc/mounts`.
+fn unescape_proc_mount_field(raw: &str) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+fn is_safe_mount_root(root: &Path) -> bool {
+    use std::path::Component;
+    root.is_absolute()
+        && root
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && root.components().count() >= 3
+}
+
+/// Parse `/proc/mounts` lines and return every `fuse.sparknest` mountpoint
+/// strictly located within `root`, sorted deepest-first.
+///
+/// Returns `None` ("unknown / unsafe root") when `root` is not an absolute
+/// normalized path at least 2 directories deep (e.g. `/`, `/tmp`, or `/.tmpX`
+/// under `TMPDIR=/`), so callers never mistake an uncheckable shallow root for
+/// "nothing mounted" and proceed to `remove_dir_all`.
+fn parse_sparknest_mounts_under(proc_mounts: &str, root: &Path) -> Option<Vec<PathBuf>> {
+    if !is_safe_mount_root(root) {
+        return None;
+    }
+    let mut mounts: Vec<PathBuf> = proc_mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let _source = fields.next()?;
+            let raw_mp = fields.next()?;
+            let fstype = fields.next()?;
+            if fstype != "fuse.sparknest" {
+                return None;
+            }
+            let mp = unescape_proc_mount_field(raw_mp);
+            mp.starts_with(root).then_some(mp)
+        })
+        .collect();
+    // Unmount deepest nested mounts first, breaking ties deterministically.
+    mounts.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.as_os_str().len().cmp(&a.as_os_str().len()))
+            .then_with(|| a.cmp(b))
+    });
+    mounts.dedup();
+    Some(mounts)
+}
+
+/// Return all active (or dead `ENOTCONN`) `fuse.sparknest` mountpoints in
+/// `/proc/mounts` located under `root`, sorted deepest-first.
+///
+/// Returns `Err` if `root` is an unsafe shallow/relative path (fewer than 3
+/// normalized components, e.g. `/`, `/tmp`, or `/.tmpX` with `TMPDIR=/`) or
+/// if `/proc/mounts` cannot be read.
+pub fn sparknest_mounts_under(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let normalized = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if !is_safe_mount_root(&normalized) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe mount root depth: {}", normalized.display()),
+        ));
+    }
+    let proc_mounts = std::fs::read_to_string("/proc/mounts")?;
+    parse_sparknest_mounts_under(&proc_mounts, &normalized).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe mount root depth: {}", normalized.display()),
+        )
+    })
+}
+
+fn is_sparknest_mounted(mp: &Path) -> Option<bool> {
+    let proc_mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    Some(proc_mounts.lines().any(|line| {
+        let mut fields = line.split(' ');
+        let Some(_source) = fields.next() else {
+            return false;
+        };
+        let Some(raw_mp) = fields.next() else {
+            return false;
+        };
+        let Some(fstype) = fields.next() else {
+            return false;
+        };
+        fstype == "fuse.sparknest" && unescape_proc_mount_field(raw_mp) == mp
+    }))
+}
+
+fn fusermount_bin() -> std::ffi::OsString {
+    std::env::var_os("FUSERMOUNT_PATH")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "fusermount3".into())
+}
+
+fn run_fusermount(flag: &str, mp: &Path) -> bool {
+    std::process::Command::new(fusermount_bin())
+        .args([flag, "--"])
+        .arg(mp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn unmount_exact_path(mp: &Path) {
+    let ok = run_fusermount("-u", mp);
+    if ok && is_sparknest_mounted(mp) == Some(false) {
+        return;
+    }
+    let _ = run_fusermount("-uz", mp);
+    for _ in 0..40 {
+        if is_sparknest_mounted(mp) == Some(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = run_fusermount("-uz", mp);
+    }
+}
+
+/// Unmount every `fuse.sparknest` mount located under `root` (exact paths read
+/// from `/proc/mounts`), trying `fusermount3 -u` first and falling back to
+/// `fusermount3 -uz`. Never touches mounts outside `root`.
+///
+/// Returns `true` only when `root` has safe depth and `/proc/mounts` confirms
+/// zero `fuse.sparknest` mounts remain under `root`.
+pub fn unmount_sparknest_mounts_under(root: &Path) -> bool {
+    let Ok(mounts) = sparknest_mounts_under(root) else {
+        return false;
+    };
+    for mp in mounts {
+        unmount_exact_path(&mp);
+    }
+    sparknest_mounts_under(root).is_ok_and(|m| m.is_empty())
+}
+
 /// Bind without listening so early dials cannot connect to a placeholder.
 struct PortPair(tokio::net::TcpSocket, tokio::net::TcpSocket);
 
@@ -832,6 +1074,65 @@ fn standby_reserves_both_ports_during_address_planning() {
     for port in [control, lanes] {
         let err = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+}
+
+#[test]
+fn parse_sparknest_mounts_filters_strictly_under_root() {
+    let sample = "\
+sparknest /mnt/sparknest fuse.sparknest rw,nosuid,nodev,noatime 0 0
+sparknest /tmp/.tmpABC/mnt1 fuse.sparknest rw,nosuid,nodev 0 0
+sparknest /tmp/.tmpABC/node1/mnt-rescue fuse.sparknest rw,nosuid,nodev 0 0
+sparknest /tmp/.tmpABC/node1/mnt-rescue/nested fuse.sparknest rw,nosuid,nodev 0 0
+sparknest /tmp/.tmpABC/with\\040space fuse.sparknest rw,nosuid,nodev 0 0
+sparknest /tmp/.tmpABCDEF/mnt1 fuse.sparknest rw,nosuid,nodev 0 0
+tmpfs /tmp/.tmpABC/nonfuse tmpfs rw,nosuid 0 0
+";
+    let root = Path::new("/tmp/.tmpABC");
+    let got = parse_sparknest_mounts_under(sample, root).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            PathBuf::from("/tmp/.tmpABC/node1/mnt-rescue/nested"),
+            PathBuf::from("/tmp/.tmpABC/node1/mnt-rescue"),
+            PathBuf::from("/tmp/.tmpABC/with space"),
+            PathBuf::from("/tmp/.tmpABC/mnt1"),
+        ]
+    );
+    assert_eq!(
+        parse_sparknest_mounts_under(sample, Path::new("/tmp/.tmpEMPTY")),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn shallow_or_relative_root_is_unknown_not_empty() {
+    let sample = "sparknest /.tmpABC/mnt1 fuse.sparknest rw 0 0\n";
+    for unsafe_root in [
+        Path::new("/"),
+        Path::new("/tmp"),
+        Path::new("/.tmpABC"),
+        Path::new("tmp/.tmpABC"),
+        Path::new("/tmp/../.tmpABC"),
+    ] {
+        assert_eq!(
+            parse_sparknest_mounts_under(sample, unsafe_root),
+            None,
+            "expected unknown/unsafe (None) for {}",
+            unsafe_root.display()
+        );
+        let err = sparknest_mounts_under(unsafe_root).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "expected InvalidInput for {}",
+            unsafe_root.display()
+        );
+        assert!(
+            !unmount_sparknest_mounts_under(unsafe_root),
+            "must refuse to report clean for {}",
+            unsafe_root.display()
+        );
     }
 }
 

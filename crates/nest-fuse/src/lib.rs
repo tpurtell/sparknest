@@ -1264,6 +1264,10 @@ pub fn mount(vfs: Arc<Vfs>, cfg: &MountConfig) -> std::io::Result<Mounted> {
             .arg(&cfg.mountpoint)
             .status();
     }
+    let mountpoint = cfg
+        .mountpoint
+        .canonicalize()
+        .unwrap_or_else(|_| cfg.mountpoint.clone());
     let _ = EIO.set((eio::EioLog::new(), Arc::downgrade(&vfs)));
     // Report suppressed EIO even when a storm ends without another one.
     tokio::spawn(async {
@@ -1373,7 +1377,7 @@ pub fn mount(vfs: Arc<Vfs>, cfg: &MountConfig) -> std::io::Result<Mounted> {
         session: Some(session),
         stop_notify: tx,
         uring: inner.uring_stats.clone(),
-        mountpoint: cfg.mountpoint.clone(),
+        mountpoint,
     })
 }
 
