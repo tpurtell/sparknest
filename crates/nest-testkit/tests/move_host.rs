@@ -534,112 +534,138 @@ async fn cluster_remove_updates_reachable_node_tomls_and_names_unreachable() {
     );
 }
 
-/// `scripts/move-host.sh sync-configs` updates `cluster.members` on reachable
-/// fabric and off-grid hosts (validating each with `sparknestd --check`) and
-/// clearly prints any unreachable host on stderr (#1429).
+/// `POST /v1/cluster/sync-configs` (backing `nest cluster sync-configs` and
+/// `scripts/move-host.sh`) updates `cluster.members` in `node.toml` on all
+/// reachable fabric and off-grid hosts after a host move — preserving `lanes`
+/// overrides and an off-grid host's own `voter = false` entry — and clearly
+/// names any unreachable host (#1429).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_sync_configs_updates_reachable_fabric_and_offgrid_and_names_unreachable() {
+    let mut c = TestCluster::start_with_standby(3, nest_testkit::fast_tuning()).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(4, false).await;
+    c.add_offgrid_lan(5, false).await;
+    c.add_offgrid_lan(6, false).await;
+    c.eventually("off-grid serving", Duration::from_secs(10), |c| {
+        [4, 5, 6]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 6 && ns.iter().all(|h| h.name.starts_with('n')))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+    let cfg4 = c.bind_config_file(4);
+    let cfg6 = c.bind_config_file(6);
+
+    // Promote 5 onto the fabric (`lan@5` recorded first, as `move-host.sh` does),
+    // while off-grid 6 is offline during the sync.
+    let lan5 = c.lan_of(5);
+    let fabric5 = c.fabric_addr(5);
+    record_lan(&c, 5, Some(lan5)).await;
+    let leader = c.wait_leader().await;
+    c.node(leader)
+        .meta
+        .set_role(NodeId(5), fabric5.to_string())
+        .await
+        .unwrap();
+    c.stop(5).await;
+    c.set_offgrid(5, false);
+    c.set_lan_only(5, false);
+    c.restart(5).await;
+    c.eventually("n5 serving as voter", Duration::from_secs(15), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    let cfg5 = c.bind_config_file(5);
+    c.stop(6).await;
+
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected API response: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n3", "n4", "n5"], "{resp}");
+    let unreachable = resp["node_toml_unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 1, "{resp}");
+    assert_eq!(unreachable[0]["host"].as_str(), Some("n6"), "{resp}");
+
+    // Reachable fabric hosts gained voter 5 with its fabric addr + LAN standby
+    // and preserved existing `lanes` overrides.
+    for p in [&cfg1, &cfg2, &cfg3, &cfg5] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(p).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 3, 5], "{} members", p.display());
+        let m5 = loaded
+            .cluster
+            .members
+            .iter()
+            .find(|m| m.id == NodeId(5))
+            .unwrap();
+        assert_eq!(m5.addr, fabric5);
+        assert_eq!(m5.lan, Some(lan5));
+        assert!(loaded.cluster.members[0].lanes.is_some());
+    }
+    // Reachable off-grid host 4 gained voter 5 at its LAN address and kept its
+    // own `voter = false` entry + existing `lanes` overrides.
+    let og4 = nest_testkit::sparknestd::config::Config::load(&cfg4).unwrap();
+    let m5_og = og4
+        .cluster
+        .members
+        .iter()
+        .find(|m| m.id == NodeId(5))
+        .unwrap();
+    assert_eq!(m5_og.addr, lan5);
+    assert!(m5_og.voter);
+    let self4 = og4
+        .cluster
+        .members
+        .iter()
+        .find(|m| m.id == NodeId(4))
+        .unwrap();
+    assert!(!self4.voter);
+    // Offline off-grid host 6 was untouched and still misses voter 5.
+    let og6 = nest_testkit::sparknestd::config::Config::load(&cfg6).unwrap();
+    assert!(!og6.cluster.members.iter().any(|m| m.id == NodeId(5)));
+}
+
+/// `scripts/move-host.sh sync-configs` delegates directly to
+/// `nest cluster sync-configs` (single implementation, #1429).
 #[test]
-fn move_host_script_sync_configs_updates_reachable_and_names_unreachable() {
+fn move_host_script_sync_configs_delegates_to_nest_cli() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let bin = root.join("bin");
-    let hosts_dir = root.join("hosts");
+    let bin = tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for h in ["raptor", "ostrich", "kakapo"] {
-        std::fs::create_dir_all(hosts_dir.join(h)).unwrap();
-    }
-
-    // Initial stale node.toml files: still list removed dodo (3) and miss promoted moa (7).
-    let stale_fabric = |id: u64, name: &str| {
-        format!(
-            "[node]\nid = {id}\nname = \"{name}\"\nstate_dir = \"/tmp/state-{name}\"\nlisten = \"0.0.0.0:7400\"\n\n\
-             [cluster]\nname = \"sparknest\"\nsecret_file = \"/tmp/secret\"\nmembers = [\n\
-               {{ id = 1, name = \"raptor\", addr = \"10.55.0.22:7400\", lan = \"172.22.2.12:7400\" }},\n\
-               {{ id = 2, name = \"ostrich\", addr = \"10.55.0.1:7400\", lan = \"172.22.2.1:7400\" }},\n\
-               {{ id = 3, name = \"dodo\", addr = \"10.55.0.2:7400\", lan = \"172.22.2.2:7400\" }},\n\
-             ]\n\n[fabric]\nmode = \"auto\"\n"
-        )
-    };
-    let stale_offgrid = "[node]\nid = 8\nname = \"kakapo\"\nrole = \"offgrid\"\nstate_dir = \"/tmp/state-kakapo\"\nlisten = \"0.0.0.0:7400\"\n\n\
-        [cluster]\nname = \"sparknest\"\nsecret_file = \"/tmp/secret\"\nmembers = [\n\
-          { id = 1, name = \"raptor\", addr = \"172.22.2.12:7400\" },\n\
-          { id = 2, name = \"ostrich\", addr = \"172.22.2.1:7400\" },\n\
-          { id = 3, name = \"dodo\", addr = \"172.22.2.2:7400\" },\n\
-        ]\n";
-    std::fs::write(
-        hosts_dir.join("raptor/node.toml"),
-        stale_fabric(1, "raptor"),
-    )
-    .unwrap();
-    std::fs::write(
-        hosts_dir.join("ostrich/node.toml"),
-        stale_fabric(2, "ostrich"),
-    )
-    .unwrap();
-    std::fs::write(hosts_dir.join("kakapo/node.toml"), stale_offgrid).unwrap();
-
-    let env_file = root.join("cluster.env");
-    std::fs::write(
-        &env_file,
-        "SPARKNEST_HOSTS=(\n  \"raptor:1:10.55.0.22:x86_64\"\n  \"ostrich:2:10.55.0.1:aarch64\"\n  \"moa:7:10.55.0.6:aarch64\"\n)\n\
-         SPARKNEST_OFFGRID=(\n  \"kakapo:8:4\"\n  \"rhea:6:4\"\n)\n\
-         SPARKNEST_LAN=(\n  \"raptor:172.22.2.12\"\n  \"ostrich:172.22.2.1\"\n  \"moa:172.22.2.6\"\n  \"kakapo:172.22.2.7\"\n  \"rhea:172.22.2.5\"\n)\n",
-    )
-    .unwrap();
-
-    // Mock `nest --json cluster ls` returning current committed membership (voters 1, 2, 7; learners 6, 8).
     let nest_bin = bin.join("nest");
     std::fs::write(
         &nest_bin,
-        "#!/usr/bin/env bash\ncat <<'JSON'\n{\"leader\":1,\"term\":2,\"nodes\":[\
-         {\"id\":1,\"name\":\"raptor\",\"addr\":\"10.55.0.22:7400\",\"voter\":true,\"lan\":null},\
-         {\"id\":2,\"name\":\"ostrich\",\"addr\":\"10.55.0.1:7400\",\"voter\":true,\"lan\":null},\
-         {\"id\":7,\"name\":\"moa\",\"addr\":\"10.55.0.6:7400\",\"voter\":true,\"lan\":\"172.22.2.6:7400\"},\
-         {\"id\":8,\"name\":\"kakapo\",\"addr\":\"172.22.2.7:7400\",\"voter\":false,\"lan\":null},\
-         {\"id\":6,\"name\":\"rhea\",\"addr\":\"172.22.2.5:7400\",\"voter\":false,\"lan\":null}\
-         ]}\nJSON\n",
+        "#!/usr/bin/env bash\n\
+         echo \"called: $*\"\n\
+         echo \"WARNING: could not update node.toml on 1 hosts: rhea (unreachable)\" >&2\n",
     )
     .unwrap();
     std::fs::set_permissions(&nest_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    // Use real `sparknestd` if built beside test deps, else TOML syntax check (we also validate via Config::load below).
-    let sparknestd_bin = bin.join("sparknestd");
-    let maybe_real = std::env::current_exe().ok().and_then(|p| {
-        p.parent()?
-            .parent()?
-            .parent()?
-            .join("sparknestd")
-            .canonicalize()
-            .ok()
-    });
-    if let Some(real) = maybe_real {
-        std::os::unix::fs::symlink(real, &sparknestd_bin).unwrap();
-    } else {
-        std::fs::write(
-            &sparknestd_bin,
-            "#!/usr/bin/env bash\npython3 -c 'import tomllib, sys; tomllib.load(open(sys.argv[1], \"rb\"))' \"$2\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&sparknestd_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    // Mock `ssh HOST CMD`: routes reachable hosts to hosts/<HOST>, fails on offline `rhea`.
-    let fake_ssh = bin.join("fake-ssh");
-    std::fs::write(
-        &fake_ssh,
-        format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\nhost=$1; shift\n\
-             if [ \"$host\" = rhea ]; then echo \"ssh: connect to host rhea: No route to host\" >&2; exit 255; fi\n\
-             dir=\"{}/$host\"\n\
-             [ -d \"$dir\" ] || {{ echo \"unknown host $host\" >&2; exit 255; }}\n\
-             cmd=\"${{*//__STATE__/$dir}}\"\n\
-             exec bash -c \"$cmd\"\n",
-            hosts_dir.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -647,60 +673,13 @@ fn move_host_script_sync_configs_updates_reachable_and_names_unreachable() {
         .parent()
         .unwrap();
     let out = std::process::Command::new(repo_root.join("scripts/move-host.sh"))
-        .args(["sync-configs", "moa"])
-        .env("SPARKNEST_ENV", &env_file)
+        .arg("sync-configs")
         .env("SPARKNEST_BIN", &bin)
-        .env("SPARKNEST_STATE", "__STATE__")
-        .env("SPARKNEST_SSH", &fake_ssh)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
-    assert!(
-        stdout.contains("updated node.toml on 3 hosts: kakapo ostrich raptor"),
-        "stdout={stdout}\nstderr={stderr}"
-    );
-    assert!(
-        stderr.contains("WARNING: could not update node.toml on 1 hosts:")
-            && stderr.contains("rhea"),
-        "stdout={stdout}\nstderr={stderr}"
-    );
-
-    // Verify every updated node.toml parses and validates with real sparknestd::config::Config::load!
-    for h in ["raptor", "ostrich"] {
-        let cfg =
-            nest_testkit::sparknestd::config::Config::load(&hosts_dir.join(h).join("node.toml"))
-                .unwrap();
-        let members: Vec<(u64, String, Option<String>)> = cfg
-            .cluster
-            .members
-            .iter()
-            .map(|m| (m.id.0, m.addr.to_string(), m.lan.map(|a| a.to_string())))
-            .collect();
-        assert_eq!(
-            members,
-            vec![
-                (1, "10.55.0.22:7400".into(), Some("172.22.2.12:7400".into())),
-                (2, "10.55.0.1:7400".into(), Some("172.22.2.1:7400".into())),
-                (7, "10.55.0.6:7400".into(), Some("172.22.2.6:7400".into())),
-            ]
-        );
-    }
-    let og = nest_testkit::sparknestd::config::Config::load(&hosts_dir.join("kakapo/node.toml"))
-        .unwrap();
-    let og_members: Vec<(u64, String)> = og
-        .cluster
-        .members
-        .iter()
-        .map(|m| (m.id.0, m.addr.to_string()))
-        .collect();
-    assert_eq!(
-        og_members,
-        vec![
-            (1, "172.22.2.12:7400".into()),
-            (2, "172.22.2.1:7400".into()),
-            (7, "172.22.2.6:7400".into()),
-        ]
-    );
+    assert_eq!(stdout.trim(), "called: cluster sync-configs");
+    assert!(stderr.contains("rhea"), "stderr={stderr}");
 }

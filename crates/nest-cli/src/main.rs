@@ -934,6 +934,9 @@ enum ClusterCmd {
         #[arg(long, conflicts_with = "learner")]
         offgrid: bool,
     },
+    /// Update `cluster.members` in `node.toml` on every reachable host to
+    /// match the current committed voters, naming any unreachable hosts (#1429).
+    SyncConfigs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2371,6 +2374,14 @@ async fn main() -> Result<()> {
                 )
                 .await?
             }
+            ClusterCmd::SyncConfigs => {
+                let v = c.post("/v1/cluster/sync-configs", json!({})).await?;
+                if !cli.json {
+                    print_voter_sync(&v);
+                    return Ok(());
+                }
+                v
+            }
         },
         Cmd::Reconcile { name, wait } => {
             let v = c.post("/v1/reconcile", json!({ "name": name })).await?;
@@ -3310,12 +3321,8 @@ fn print_rules_removed(v: &serde_json::Value) {
     }
 }
 
-fn format_cluster_remove(v: &serde_json::Value) -> (String, Option<String>) {
-    let host = v["removed"].as_str().unwrap_or("");
-    let mut out = match v["forgot_copies"].as_u64() {
-        Some(n) => format!("removed {host} (forgot {n} copies)\n"),
-        None => format!("removed {host}\n"),
-    };
+fn format_voter_sync(v: &serde_json::Value) -> (String, Option<String>) {
+    let mut out = String::new();
     let updated: Vec<&str> = v["node_toml_updated"]
         .as_array()
         .into_iter()
@@ -3351,6 +3358,25 @@ fn format_cluster_remove(v: &serde_json::Value) -> (String, Option<String>) {
     (out, warn)
 }
 
+fn print_voter_sync(v: &serde_json::Value) {
+    let (out, warn) = format_voter_sync(v);
+    print!("{out}");
+    if let Some(w) = warn {
+        eprint!("{w}");
+    }
+}
+
+fn format_cluster_remove(v: &serde_json::Value) -> (String, Option<String>) {
+    let host = v["removed"].as_str().unwrap_or("");
+    let mut out = match v["forgot_copies"].as_u64() {
+        Some(n) => format!("removed {host} (forgot {n} copies)\n"),
+        None => format!("removed {host}\n"),
+    };
+    let (sync_out, warn) = format_voter_sync(v);
+    out.push_str(&sync_out);
+    (out, warn)
+}
+
 fn print_cluster_remove(v: &serde_json::Value) {
     let (out, warn) = format_cluster_remove(v);
     print!("{out}");
@@ -3364,7 +3390,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_cluster_remove_reports_updated_and_unreachable() {
+    fn format_cluster_remove_and_sync_report_updated_and_unreachable() {
         let v = json!({
             "removed": "emu",
             "forgot_copies": null,
@@ -3382,6 +3408,13 @@ mod tests {
         let warn = warn.expect("warning for unreachable host");
         assert!(warn.contains("cassowary (peer 10 unreachable)"), "{warn}");
         assert!(warn.contains("update cluster.members"), "{warn}");
+
+        let (sync_out, sync_warn) = format_voter_sync(&v);
+        assert_eq!(
+            sync_out,
+            "updated node.toml on 3 hosts: dodo, ostrich, raptor\n"
+        );
+        assert_eq!(sync_warn, Some(warn));
 
         let clean = json!({
             "removed": "kakapo",

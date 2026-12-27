@@ -524,8 +524,11 @@ pub fn sync_voters_text(text: &str, voters: &[nest_place::admin::VoterEntry]) ->
 }
 
 /// Atomically rewrite `cluster.members` in `path` to match `voters`, leaving
-/// the file untouched if unchanged or invalid (#1429).
+/// the file untouched if unchanged or invalid (#1429). Syncs the temp file
+/// before renaming and syncs the parent directory after so a power cut cannot
+/// leave an empty or torn `node.toml`.
 pub fn sync_voters_file(path: &Path, voters: &[nest_place::admin::VoterEntry]) -> Result<()> {
+    use std::io::Write;
     let current =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let updated = sync_voters_text(&current, voters)?;
@@ -533,19 +536,30 @@ pub fn sync_voters_file(path: &Path, voters: &[nest_place::admin::VoterEntry]) -
         return Ok(());
     }
     let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("node.toml");
     let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &updated).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Some(p) = perms {
-        let _ = std::fs::set_permissions(&tmp, p);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    let write_and_rename = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Some(p) = perms {
+            f.set_permissions(p)?;
+        }
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
+        return Err(e).with_context(|| format!("writing {}", path.display()));
     }
     Ok(())
 }
@@ -839,9 +853,15 @@ mode = \"auto\"\n";
             cfg.cluster.members[2].lan,
             Some("172.22.2.7:7400".parse().unwrap())
         );
-        // Second call is an exact no-op.
+        // Second call is an exact no-op, and no temp files are left behind.
         sync_voters_file(&path, &voters).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
 
         // Off-grid node.toml uses LAN addresses and preserves its own voter=false entry.
         let og_in = "[node]\n\

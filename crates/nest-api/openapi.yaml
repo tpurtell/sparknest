@@ -2551,6 +2551,45 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /v1/cluster/sync-configs:
+    post:
+      tags: [cluster]
+      summary: Update `cluster.members` in `node.toml` on all reachable hosts to match committed voters
+      operationId: clusterSyncConfigs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Updated reachable hosts and named any unreachable hosts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_toml_updated, node_toml_unreachable]
+                properties:
+                  node_toml_updated:
+                    type: array
+                    items:
+                      type: string
+                    description: Hosts whose `node.toml` `cluster.members` was updated (or already current).
+                  node_toml_unreachable:
+                    type: array
+                    items:
+                      type: object
+                      required: [host, reason]
+                      properties:
+                        host:
+                          type: string
+                        reason:
+                          type: string
+                    description: Hosts whose `node.toml` could not be updated automatically and need manual updating.
+        default:
+          $ref: "#/components/responses/Error"
+
   /v1/cluster/role:
     post:
       tags: [cluster]

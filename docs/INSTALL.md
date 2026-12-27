@@ -196,13 +196,13 @@ metadata no longer knows go to `/.lost+found/<date-time>/<host>/<path>`.
 
 A full-outage re-found takes voting members from the seed host's
 `node.toml` (`cluster.members`). Both `scripts/move-host.sh` and
-`nest cluster remove` update `node.toml` on all reachable hosts and name
-any hosts they could not reach. When a daemon starts against a running
-cluster, it compares its `node.toml` voters with committed Raft membership
-and logs a warning if they differ (covering hosts that were offline during
-a move or removal). Update any stale `node.toml` (or run
-`scripts/move-host.sh sync-configs`) so a future full power cut uses the
-current voters.
+`nest cluster remove` update `node.toml` on all reachable hosts (via
+`nest cluster sync-configs`) and name any hosts they could not reach. When
+a daemon starts against a running cluster, it compares its `node.toml`
+voters with committed Raft membership and logs a warning if they differ
+(covering hosts that were offline during a move or removal). Run
+`nest cluster sync-configs` once an offline host returns (or update its
+`node.toml` manually) so a future full power cut uses the current voters.
 
 ### Off-grid hosts after a power cut on all hosts
 

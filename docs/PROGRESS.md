@@ -5,14 +5,15 @@ what is next. Keep entries short; link to benchmarks and ADRs.
 
 ## 2026-12-27 — Keep `node.toml` voters aligned and warn on startup drift (after 0.11.0; #1429)
 
-`scripts/move-host.sh` (during `cutover` and via `sync-configs`) and
-`nest cluster remove` (via `AdminReq::SyncVoters`) now update
-`cluster.members` in `node.toml` on all reachable hosts after moving or
-removing a voter and clearly name any hosts they could not reach. Outside
-the recovery path, `sparknestd` compares its `node.toml` voters against
-committed Raft membership once caught up on startup and logs one clear
-warning if they differ, catching hosts that were offline during a move or
-removal without touching `recovery.rs`.
+`nest cluster remove`, `nest cluster sync-configs` (`POST /v1/cluster/sync-configs`),
+and `scripts/move-host.sh` (which calls `nest cluster sync-configs` after
+`cutover` and for `sync-configs`) now update `cluster.members` in `node.toml`
+on all reachable hosts through one power-cut-safe Rust writer (`sync_all` on
+temp file + atomic rename + parent directory sync) and clearly name any hosts
+they could not reach. Outside the recovery path, `sparknestd` compares its
+`node.toml` voters against committed Raft membership once caught up on startup
+and logs one clear warning if they differ, catching hosts that were offline
+during a move or removal without touching `recovery.rs`.
 
 ## 2026-12-27 — Carry off-grid hosts across a re-found (after 0.11.0; #1422, ADR-118)
 
