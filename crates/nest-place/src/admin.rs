@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use nest_data::Vfs;
 use nest_rpc::{Handler, Rpc, service};
-use nest_types::{FileId, NestError, NodeId, StoreId};
+use nest_types::{FileId, NestError, NestResult, NodeId, StoreId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -427,16 +427,153 @@ pub struct Admin {
     pub(crate) push: std::sync::OnceLock<std::sync::Weak<nest_data::push::Push>>,
     /// Callback that rewrites this host's `node.toml` `cluster.members` (#1429).
     pub(crate) sync_voters: std::sync::OnceLock<SyncVotersFn>,
+    /// Serializes receiver-side barrier + committed-voter check + `node.toml`
+    /// rewrite across both remote `AdminReq::SyncVoters` and local syncs (#1486).
+    sync_voters_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn format_voters(voters: &[VoterEntry]) -> String {
+    voters
+        .iter()
+        .map(|v| match v.lan.as_deref() {
+            Some(lan) => format!("{}@{} (id {}, lan {})", v.name, v.addr, v.id, lan),
+            None => format!("{}@{} (id {})", v.name, v.addr, v.id),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn stale_voters_error(incoming: &[VoterEntry], committed: &[VoterEntry]) -> String {
+    format!(
+        "stale voter list: received [{}], but committed voters are [{}]; retry `nest cluster sync-configs`",
+        format_voters(incoming),
+        format_voters(committed),
+    )
+}
+
+fn verify_incoming_voters(
+    incoming: &[VoterEntry],
+    committed: &[VoterEntry],
+) -> Result<Vec<VoterEntry>, String> {
+    let mut incoming_sorted = incoming.to_vec();
+    incoming_sorted.sort_by_key(|v| v.id);
+    let mut committed_sorted = committed.to_vec();
+    committed_sorted.sort_by_key(|v| v.id);
+    if incoming_sorted != committed_sorted {
+        return Err(stale_voters_error(&incoming_sorted, &committed_sorted));
+    }
+    Ok(incoming_sorted)
+}
+
+async fn apply_sync_voters<B, BFut, C, CFut, W>(
+    lock: Arc<tokio::sync::Mutex<()>>,
+    incoming: &[VoterEntry],
+    barrier: B,
+    committed_voters: C,
+    write: W,
+) -> Result<(), String>
+where
+    B: FnOnce() -> BFut,
+    BFut: std::future::Future<Output = Result<(), String>>,
+    C: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = Result<Vec<VoterEntry>, String>>,
+    W: FnOnce(&[VoterEntry]) -> Result<(), String> + Send + 'static,
+{
+    let guard = lock.lock_owned().await;
+    barrier().await?;
+    let committed = committed_voters().await?;
+    let canonical = verify_incoming_voters(incoming, &committed)?;
+    // Move the `OwnedMutexGuard` into the blocking writer so dropping/cancelling
+    // the caller future (e.g. CLI disconnect during local `cluster_sync_configs`)
+    // cannot release `sync_voters_lock` while a detached `spawn_blocking` write
+    // is still pending or in progress (#1486).
+    let handle = tokio::task::spawn_blocking(move || {
+        let res = write(&canonical);
+        drop(guard);
+        res
+    });
+    handle.await.map_err(|e| e.to_string())?
 }
 
 impl Admin {
+    /// Current committed, applied, non-joint voters with their names, fabric
+    /// addresses, and any recorded LAN addresses (`lan@<id>`), sorted by node
+    /// id. Refuses uncommitted, unapplied, or joint memberships so callers
+    /// never persist an unsettled voter set into `node.toml` (#1429).
+    pub(crate) fn committed_voters(&self) -> NestResult<Vec<VoterEntry>> {
+        let meta = self.vfs.data().meta();
+        let voters = meta.committed_voters()?;
+        let (names, lans) = (|| -> rusqlite::Result<_> {
+            let mut c = meta.open_reader()?;
+            let tx = c.transaction()?;
+            let names: HashMap<NodeId, String> = nest_meta::query::stores(&tx)?
+                .into_iter()
+                .filter(|s| s.node.is_some_and(|n| n.live_store() == s.id))
+                .filter_map(|s| s.node.map(|n| (n, s.name)))
+                .collect();
+            let lans: HashMap<NodeId, String> = nest_meta::query::settings(&tx)?
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let n = nest_types::LanAddr::node_of(&k)?;
+                    Some((n, nest_types::LanAddr::decode(v).to_string()))
+                })
+                .collect();
+            Ok((names, lans))
+        })()
+        .map_err(|e| NestError::Io(e.to_string()))?;
+        let voters_after = meta.committed_voters()?;
+        if voters_after != voters {
+            return Err(NestError::Busy(
+                "cluster membership changed while reading committed voters; retry".into(),
+            ));
+        }
+        let mut out: Vec<VoterEntry> = voters
+            .into_iter()
+            .map(|(id, addr)| VoterEntry {
+                id,
+                name: names
+                    .get(&NodeId(id))
+                    .cloned()
+                    .unwrap_or_else(|| format!("node{id}")),
+                addr,
+                lan: lans.get(&NodeId(id)).cloned(),
+            })
+            .collect();
+        out.sort_by_key(|v| v.id);
+        Ok(out)
+    }
+
     /// Update this host's `node.toml` `cluster.members` if a config path was
-    /// registered by the daemon.
-    pub(crate) fn sync_voters_here(&self, voters: &[VoterEntry]) -> Result<(), String> {
-        let Some(f) = self.sync_voters.get() else {
+    /// registered by the daemon, after confirming under `sync_voters_lock`
+    /// that `voters` matches this host's fresh linearizable committed voter
+    /// list (#1486).
+    pub(crate) async fn sync_voters_here(
+        self: &Arc<Self>,
+        voters: &[VoterEntry],
+    ) -> Result<(), String> {
+        let Some(f) = self.sync_voters.get().cloned() else {
             return Err("no node.toml path configured on this daemon".into());
         };
-        f(voters)
+        let meta = self.vfs.data().meta().clone();
+        let a = Arc::clone(self);
+        apply_sync_voters(
+            Arc::clone(&self.sync_voters_lock),
+            voters,
+            || async move {
+                tokio::time::timeout(meta.propose_deadline(), meta.barrier())
+                    .await
+                    .map_err(|_| "confirming committed voters: timed out".to_string())?
+                    .map_err(|e| format!("confirming committed voters: {e}"))
+            },
+            || async move {
+                tokio::task::spawn_blocking(move || a.committed_voters())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            },
+            move |canonical| f(canonical),
+        )
+        .await
     }
 
     /// This host's push records (none without a push service).
@@ -462,6 +599,7 @@ impl Admin {
             placer: std::sync::OnceLock::new(),
             push: std::sync::OnceLock::new(),
             sync_voters: std::sync::OnceLock::new(),
+            sync_voters_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
         rpc.register(service::ADMIN, Arc::new(AdminService(Arc::downgrade(&a))));
         a
@@ -1119,14 +1257,10 @@ impl Handler for AdminService {
                     Ok(r) => AdminResp::Released(r),
                     Err(e) => AdminResp::Err(e.to_string()),
                 },
-                AdminReq::SyncVoters { voters } => {
-                    let a2 = a.clone();
-                    match tokio::task::spawn_blocking(move || a2.sync_voters_here(&voters)).await {
-                        Ok(Ok(())) => AdminResp::Started,
-                        Ok(Err(e)) => AdminResp::Err(e),
-                        Err(e) => AdminResp::Err(e.to_string()),
-                    }
-                }
+                AdminReq::SyncVoters { voters } => match a.sync_voters_here(&voters).await {
+                    Ok(()) => AdminResp::Started,
+                    Err(e) => AdminResp::Err(e),
+                },
                 AdminReq::StartReplicate {
                     job,
                     files,
@@ -1385,5 +1519,334 @@ mod tests {
         assert!(lens(&[]).is_empty());
         assert_eq!(lens(&sizes(600, 1)), [256, 256, 88]);
         assert_eq!(lens(&sizes(9, TOGETHER_MAX)), [8, 1]);
+    }
+
+    fn entry(id: u64, lan: Option<&str>) -> VoterEntry {
+        VoterEntry {
+            id,
+            name: format!("n{id}"),
+            addr: format!("10.55.0.{id}:7400"),
+            lan: lan.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_voters_rejects_stale_old_after_new_and_canonicalizes_valid_input() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let old = vec![
+            entry(1, Some("192.168.1.1:7400")),
+            entry(2, Some("192.168.1.2:7400")),
+            entry(3, Some("192.168.1.3:7400")),
+        ];
+        let current = vec![
+            entry(1, Some("192.168.1.1:7400")),
+            entry(2, Some("192.168.1.2:7400")),
+        ];
+        let written = Arc::new(Mutex::new(Vec::<Vec<VoterEntry>>::new()));
+
+        // Delayed older list [1, 2, 3] arriving after [1, 2] committed is rejected
+        // without touching the writer.
+        let w = written.clone();
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &old,
+            || async { Ok(()) },
+            || async { Ok(current.clone()) },
+            move |vs| {
+                w.lock().push(vs.to_vec());
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("stale voter list must be rejected");
+        assert!(err.contains("stale voter list"), "{err}");
+        assert!(err.contains("n3@10.55.0.3:7400"), "{err}");
+        assert!(written.lock().is_empty(), "writer must not be called");
+
+        // Same IDs [1, 2] with stale LAN address are also rejected.
+        let stale_lan = vec![
+            entry(1, Some("192.168.1.1:7400")),
+            entry(2, Some("192.168.1.99:7400")),
+        ];
+        let w = written.clone();
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &stale_lan,
+            || async { Ok(()) },
+            || async { Ok(current.clone()) },
+            move |vs| {
+                w.lock().push(vs.to_vec());
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("stale LAN address must be rejected");
+        assert!(err.contains("stale voter list"), "{err}");
+        assert!(written.lock().is_empty(), "writer must not be called");
+
+        // Duplicate IDs are rejected.
+        let dup = vec![
+            entry(1, Some("192.168.1.1:7400")),
+            entry(1, Some("192.168.1.1:7400")),
+            entry(2, Some("192.168.1.2:7400")),
+        ];
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &dup,
+            || async { Ok(()) },
+            || async { Ok(current.clone()) },
+            |_| panic!("writer must not be called on duplicate IDs"),
+        )
+        .await
+        .expect_err("duplicate voter IDs must be rejected");
+        assert!(err.contains("stale voter list"), "{err}");
+
+        // Unsorted matching input [2, 1] is canonicalized to [1, 2] and written.
+        let unsorted = vec![current[1].clone(), current[0].clone()];
+        let w = written.clone();
+        apply_sync_voters(
+            Arc::clone(&lock),
+            &unsorted,
+            || async { Ok(()) },
+            || async { Ok(current.clone()) },
+            move |vs| {
+                w.lock().push(vs.to_vec());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*written.lock(), vec![current]);
+    }
+
+    #[tokio::test]
+    async fn sync_voters_serializes_in_flight_write_and_rejects_delayed_replay() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let old = vec![entry(1, None), entry(2, None), entry(3, None)];
+        let new = vec![entry(1, None), entry(2, None)];
+        let committed = Arc::new(Mutex::new(old.clone()));
+        let write_log = Arc::new(Mutex::new(Vec::<Vec<VoterEntry>>::new()));
+
+        let (entered_write_tx, entered_write_rx) = tokio::sync::oneshot::channel();
+        let (release_write_tx, release_write_rx) = std::sync::mpsc::channel();
+        let new_barrier_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Task 1: starts while committed == [1, 2, 3], pauses inside the blocking
+        // writer while holding `OwnedMutexGuard`.
+        let t1 = {
+            let lock = Arc::clone(&lock);
+            let old = old.clone();
+            let committed = committed.clone();
+            let write_log = write_log.clone();
+            tokio::spawn(async move {
+                apply_sync_voters(
+                    lock,
+                    &old,
+                    || async { Ok(()) },
+                    || {
+                        let c = committed.lock().clone();
+                        async move { Ok(c) }
+                    },
+                    move |vs| {
+                        let _ = entered_write_tx.send(());
+                        let _ = release_write_rx.recv();
+                        write_log.lock().push(vs.to_vec());
+                        Ok(())
+                    },
+                )
+                .await
+            })
+        };
+
+        entered_write_rx.await.unwrap();
+
+        // Membership advances to [1, 2], and Task 2 arrives with [1, 2].
+        *committed.lock() = new.clone();
+        let t2 = {
+            let lock = Arc::clone(&lock);
+            let committed = committed.clone();
+            let write_log = write_log.clone();
+            let started = new_barrier_started.clone();
+            apply_sync_voters(
+                lock,
+                &new,
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                move || {
+                    let c = committed.lock().clone();
+                    async move { Ok(c) }
+                },
+                move |vs| {
+                    write_log.lock().push(vs.to_vec());
+                    Ok(())
+                },
+            )
+        };
+        tokio::pin!(t2);
+
+        // Task 2 must stay Pending on the mutex until Task 1 finishes writing.
+        assert!(
+            futures::poll!(t2.as_mut()).is_pending(),
+            "newer sync must wait until in-flight sync releases lock"
+        );
+        assert!(
+            !new_barrier_started.load(Ordering::SeqCst),
+            "newer sync must not enter barrier while in-flight sync holds lock"
+        );
+
+        // Release Task 1: [1, 2, 3] lands first, then Task 2 runs barrier and
+        // overwrites with [1, 2].
+        release_write_tx.send(()).unwrap();
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap();
+        assert_eq!(*write_log.lock(), vec![old.clone(), new.clone()]);
+
+        // A delayed replay of [1, 2, 3] after Task 2 finished is rejected and
+        // never overwrites [1, 2].
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &old,
+            || async { Ok(()) },
+            || {
+                let c = committed.lock().clone();
+                async move { Ok(c) }
+            },
+            |_| panic!("delayed replay must not call writer"),
+        )
+        .await
+        .expect_err("delayed replay must fail");
+        assert!(err.contains("stale voter list"), "{err}");
+        assert_eq!(write_log.lock().last(), Some(&new));
+    }
+
+    #[tokio::test]
+    async fn sync_voters_cancelled_caller_keeps_lock_until_stalled_blocking_writer_finishes() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let file_lock = Arc::new(Mutex::new(()));
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+
+        let old = vec![entry(1, None), entry(2, None), entry(3, None)];
+        let new = vec![entry(1, None), entry(2, None)];
+        std::fs::write(&path, format_voters(&old)).unwrap();
+
+        let committed = Arc::new(Mutex::new(old.clone()));
+        let write_log = Arc::new(Mutex::new(Vec::<Vec<VoterEntry>>::new()));
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        // Caller 1 validates [1, 2, 3] and enters `spawn_blocking`, stalling
+        // right before acquiring the file lock.
+        let mut old_sync = Box::pin(apply_sync_voters(
+            Arc::clone(&lock),
+            &old,
+            || async { Ok(()) },
+            || {
+                let c = committed.lock().clone();
+                async move { Ok(c) }
+            },
+            {
+                let file_lock = file_lock.clone();
+                let path = path.clone();
+                let write_log = write_log.clone();
+                move |vs| {
+                    let _ = stalled_tx.send(());
+                    let _ = release_rx.recv();
+                    let _file_guard = file_lock.lock();
+                    std::fs::write(&path, format_voters(vs)).map_err(|e| e.to_string())?;
+                    write_log.lock().push(vs.to_vec());
+                    Ok(())
+                }
+            },
+        ));
+
+        tokio::select! {
+            res = &mut old_sync => panic!("stalled old sync unexpectedly finished: {res:?}"),
+            res = stalled_rx => res.unwrap(),
+        }
+        // Cancel the async caller (modelling CLI/HTTP disconnect) while the
+        // detached `spawn_blocking` writer is still stalled before the file lock.
+        drop(old_sync);
+
+        // Membership advances to [1, 2] and Caller 2 arrives with [1, 2].
+        *committed.lock() = new.clone();
+        let new_barrier_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let new_sync = apply_sync_voters(
+            Arc::clone(&lock),
+            &new,
+            {
+                let started = new_barrier_started.clone();
+                move || {
+                    started.store(true, Ordering::SeqCst);
+                    async { Ok(()) }
+                }
+            },
+            || {
+                let c = committed.lock().clone();
+                async move { Ok(c) }
+            },
+            {
+                let file_lock = file_lock.clone();
+                let path = path.clone();
+                let write_log = write_log.clone();
+                move |vs| {
+                    let _file_guard = file_lock.lock();
+                    std::fs::write(&path, format_voters(vs)).map_err(|e| e.to_string())?;
+                    write_log.lock().push(vs.to_vec());
+                    Ok(())
+                }
+            },
+        );
+        tokio::pin!(new_sync);
+
+        // Caller 2 must stay Pending because the detached blocking writer still
+        // holds `OwnedMutexGuard`.
+        tokio::task::yield_now().await;
+        assert!(
+            futures::poll!(new_sync.as_mut()).is_pending(),
+            "newer sync must wait until cancelled caller's detached writer finishes"
+        );
+        assert!(
+            !new_barrier_started.load(Ordering::SeqCst),
+            "newer sync must not start barrier before detached old writer finishes"
+        );
+
+        // Release the stalled old writer: [1, 2, 3] finishes first and drops
+        // `OwnedMutexGuard`, then Caller 2 writes [1, 2] as the final file.
+        release_tx.send(()).unwrap();
+        new_sync.await.unwrap();
+
+        assert_eq!(*write_log.lock(), vec![old, new.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format_voters(&new));
+    }
+
+    #[tokio::test]
+    async fn sync_voters_refuses_on_receiver_barrier_or_committed_voters_failure() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let voters = vec![entry(1, None), entry(2, None)];
+
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &voters,
+            || async { Err("confirming committed voters: no metadata quorum".into()) },
+            || async { panic!("must not read committed voters after barrier failure") },
+            |_| panic!("must not write after barrier failure"),
+        )
+        .await
+        .expect_err("barrier failure must abort sync");
+        assert!(err.contains("confirming committed voters"), "{err}");
+
+        let err = apply_sync_voters(
+            Arc::clone(&lock),
+            &voters,
+            || async { Ok(()) },
+            || async { Err("busy: cluster membership is in a joint configuration; retry".into()) },
+            |_| panic!("must not write when committed voters fails"),
+        )
+        .await
+        .expect_err("committed_voters failure must abort sync");
+        assert!(err.contains("joint configuration"), "{err}");
     }
 }
