@@ -36,6 +36,7 @@ case "${1:-}" in
     if command -v python3 >/dev/null && command -v cc >/dev/null; then
       python3 -m unittest discover -s tools/drop-page-cache -p 'test_*.py'
     fi
+    python3 -m unittest discover -s tools/fabric-qos -p 'test_*.py'
     python3 -m unittest discover -s tools/hf-fetch -p 'test_*.py'
     python3 -m unittest discover -s tools/rdma-counters -p 'test_*.py'
     bash -n scripts/add-offgrid.sh

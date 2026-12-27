@@ -59,8 +59,31 @@ state: roll it back first, so the state saved here is the NIC's original.
 reset loses them (raptor's on 2026-10-31 did). `persist` installs a
 root-owned copy in `/usr/local/sbin` and `sparknest-fabric-qos.service`, a
 oneshot after `network-online.target` (and before `sparknestd`). At boot it
-leaves a tuned NIC alone, reapplies over its saved original, and refuses
-(the unit fails, visibly) on any other state rather than overwrite it.
+leaves a tuned NIC alone, reapplies whenever every setting matches either
+our policy or its saved original, and refuses (the unit fails, visibly) on
+any foreign state rather than overwrite it. Accepting a mix of our policy
+and the saved original is needed on dual-function ConnectX ports (such as
+the Sparks' `enP2p1s0f0np0` and `enp1s0f0np0`), where both PCIe functions
+share one physical port's PFC, receive buffer, and pause registers while
+keeping separate trust and DSCP tables: tuning `enP2p1s0f0np0` first
+updates the shared registers before `boot` inspects `enp1s0f0np0` (and an
+interrupted run leaves a similar mix). Because a field reset to its saved
+original is treated as untuned and overwritten at the next run, use
+`rollback` rather than editing individual fields back by hand when you
+want to undo the tuning.
+
+**Missing or down saved ports.** Both `boot` and `check` compare the saved
+state files in `/var/lib/sparknest/fabric-qos/` against active RoCE fabric
+ports. If a saved port is missing or down, `boot` still tunes every present
+port, names the missing port(s), and exits non-zero so
+`sparknest-fabric-qos.service` fails visibly; `check` lists them as
+`MISSING (...) => NOT tuned` and exits non-zero whenever any port is
+untuned or missing (run `check` as root when `/var/lib/sparknest/fabric-qos/`
+is `0700`). Once the port is back up, rerun `boot` (or
+`systemctl restart sparknest-fabric-qos`) to tune it. If a port is
+permanently retired, remove only its saved state file
+(`rm /var/lib/sparknest/fabric-qos/<iface>.json`); do not use `rollback`,
+which undoes every saved port on the host.
 
 ```sh
 T=tools/fabric-qos/sparknest-fabric-qos
