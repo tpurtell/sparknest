@@ -362,6 +362,18 @@ async fn strided_shares(lanes: bool) {
     assert!(full.local_slots[i3] > 0, "{:?}", full.local_slots);
     let i2 = full.sources.iter().position(|s| s == "n2").unwrap();
     assert_eq!(full.local_slots[i2], 0, "n2 holds no rank");
+    // Each source said where its time went: it copied, and its waits and
+    // copies together took no longer than the load.
+    for i in [i2, i3] {
+        let t = full.source_times[i];
+        assert!(t.copy_us > 0, "{t:?}");
+        let all = t.read_wait_us + t.copy_us + t.credit_wait_us + t.send_wait_us;
+        assert!(
+            all / 1000 <= full.elapsed_ms + 1,
+            "{t:?} in {}",
+            full.elapsed_ms
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

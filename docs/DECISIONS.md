@@ -4582,3 +4582,31 @@ socket buffer, capped by `net.core.wmem_max` for an unprivileged engine).
 **Consequences.** Only the hub (the coordinator's host) needs sparknestd
 0.11.2+ for a manifest over 128 KiB; ranks, sources, and small manifests
 (<= 128 KiB) are unchanged.
+
+## ADR-122 — A push load's record says where each source spent its time (2026-12-28, amends ADR-063)
+
+**Context.** Loads from seven sources gave 3.1 to 4.5 GB/s per source on
+disks that read 5.5 to 12.8 GB/s (#1526). The record said how much each
+source sent and when it finished, not what held it up, and a sampler of
+the daemon's threads answered wrongly both ways (the fabric's completion
+threads spin; the source's task changes threads and waits for locks).
+Measured with a private cluster (benchmarks/M18-PUSH-SOURCE.md): alone, a
+source is as fast as its disk; holding two grants of a rank, a Spark
+source with a 12.3 GB/s disk sends 6.1 GB/s through its own NIC; beside
+other memory traffic, raptor's source copies at a third of its speed.
+
+**Decision.** Each source's one task times its waits for reads, its
+copying (packing a read, less the waits within it), its waits for a
+credit, and its waits for a send in flight (its place, or its staging
+slot). It reports them to the hub with every `Sent`, in a new message,
+`PushMsg::Times`; the record keeps them per source as `source_times`
+(microseconds, cumulative). The largest of them names the limit: the
+disk, the copying, or the rank hosts' grants.
+
+**Compatibility.** `Times` is appended to `PushMsg`. An older hub refuses
+it and the source goes on; an older source sends none and its times read
+zero. A record written before the field reads as one without times.
+
+**Not done.** Copying on several tasks was built and measured: no gain
+where copying was the limit, and more processor time (M18). The grants a
+source holds were not changed: `push-incast-mib` stays at 8 (ADR-086).

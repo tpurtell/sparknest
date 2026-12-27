@@ -206,6 +206,14 @@ pub(crate) enum PushMsg {
     /// Hub -> rank host: actual aggregate delivery advanced. Old hosts reject
     /// this appended variant without closing the RPC connection.
     GroupProgress { group: u64, done: u64, total: u64 },
+    /// Source → hub, with every `Sent`: where the stream's one task has
+    /// spent its time so far, in microseconds (for the load's record). An
+    /// older hub refuses this appended variant; the source does not mind.
+    Times {
+        group: u64,
+        source: Src,
+        times: crate::push_record::SourceTimes,
+    },
 }
 
 /// A rank's ring as its host sees it.
@@ -1176,6 +1184,14 @@ impl Push {
                     me.group_progress(from, group, done, total);
                     Ok(())
                 }
+                PushMsg::Times {
+                    group,
+                    source,
+                    times,
+                } => {
+                    me.times(group, source, times);
+                    Ok(())
+                }
                 PushMsg::End { group, reason } => {
                     // A rank or source can end the group: every host
                     // in it hears, so sources stop and other ranks are told.
@@ -1728,6 +1744,21 @@ impl Push {
             r.rdma_slots[i] = r.rdma_slots[i].max(rdma);
             r.rpc_slots[i] = r.rpc_slots[i].max(rpc);
             r.local_slots[i] = r.local_slots[i].max(local);
+        }
+    }
+
+    /// A source's times so far: into the load's record.
+    fn times(&self, group: u64, source: Src, times: crate::push_record::SourceTimes) {
+        let mut st = self.state.lock();
+        let State { hub, history, .. } = &mut *st;
+        let Some(i) = hub
+            .get(&group)
+            .and_then(|g| g.sources.iter().position(|s| *s == source))
+        else {
+            return;
+        };
+        if let Some(r) = history.get_mut(group) {
+            r.times(i, times);
         }
     }
 
@@ -2738,6 +2769,7 @@ impl Push {
                 pool,
                 bufs,
                 counters: counters.clone(),
+                waited: 0,
             };
             // What it has sent, to the hub every tick (the load's record).
             let ticker = {
@@ -2747,12 +2779,14 @@ impl Push {
                     loop {
                         t.tick().await;
                         let _ = me2.send(hub, c.msg(group, src)).await;
+                        let _ = me2.send(hub, c.times(group, src)).await;
                     }
                 })
             };
             let failed = s.run(&patterns, files).await;
             ticker.abort();
             let _ = me.send(hub, counters.msg(group, src)).await;
+            let _ = me.send(hub, counters.times(group, src)).await;
             let slots = std::mem::take(&mut s.sent);
             // After a whole load its buffers are free before the hub hears
             // that it is done. After a cancelled one, reads still running in
@@ -3064,6 +3098,13 @@ struct Counters {
     local: AtomicU64,
     /// A lane failure can flush many writes. Send one End per stream.
     ending: AtomicBool,
+    /// Where the stream's task has spent its time, in nanoseconds: waiting
+    /// for a read, copying into slots, waiting for a credit, and waiting
+    /// for a send in flight to finish (its place, or its staging slot).
+    read_wait: AtomicU64,
+    copy: AtomicU64,
+    credit_wait: AtomicU64,
+    send_wait: AtomicU64,
 }
 
 impl Counters {
@@ -3088,6 +3129,25 @@ impl Counters {
             local: self.local.load(Ordering::Relaxed),
         }
     }
+
+    fn times(&self, group: u64, source: Src) -> PushMsg {
+        let us = |a: &AtomicU64| a.load(Ordering::Relaxed) / 1000;
+        PushMsg::Times {
+            group,
+            source,
+            times: crate::push_record::SourceTimes {
+                read_wait_us: us(&self.read_wait),
+                copy_us: us(&self.copy),
+                credit_wait_us: us(&self.credit_wait),
+                send_wait_us: us(&self.send_wait),
+            },
+        }
+    }
+}
+
+/// Add the time since `since` to `to`.
+fn spent(to: &AtomicU64, since: std::time::Instant) {
+    to.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 struct Stream {
@@ -3118,6 +3178,10 @@ struct Stream {
     /// What it reads into, and packs slots for its own host's ranks in.
     bufs: Arc<Buffers>,
     counters: Arc<Counters>,
+    /// Nanoseconds this stream's task has waited (for a credit, or for a
+    /// send in flight) since it last began packing a read: taken off that
+    /// read's packing time, the rest is copying.
+    waited: u64,
 }
 
 /// Slot sends a source keeps in flight, at most: 8 capped a source near
@@ -3272,12 +3336,14 @@ impl Stream {
                 }));
                 next += 1;
             }
+            let waiting = std::time::Instant::now();
             let read = ahead
                 .pop_front()
                 .expect("a read in flight")
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
+            spent(&self.counters.read_wait, waiting);
             if reads.get(k + 1).is_none_or(|r| r.0 != i) {
                 objs[i] = Opened::default();
             }
@@ -3295,10 +3361,15 @@ impl Stream {
                 }
                 other => other,
             };
+            let packing = std::time::Instant::now();
+            self.waited = 0;
             let packed = match read {
                 Ok(buf) => self.pack(patterns, &index[i], at, end, &buf).await,
                 Err(e) => Err(e),
             };
+            // Packing is copying, but for the waits within it.
+            let copying = (packing.elapsed().as_nanos() as u64).saturating_sub(self.waited);
+            self.counters.copy.fetch_add(copying, Ordering::Relaxed);
             if let Err(e) = packed {
                 failed.push((files[i].index, e));
                 if self.cancelled() {
@@ -3365,7 +3436,12 @@ impl Stream {
                 let (host, len) = (self.ranks[ri].0, self.ranks[ri].1 as usize);
                 let buf = match &self.pool {
                     _ if host == self.me.host => SlotBuf::Local(self.bufs.slot(len)),
-                    Some(p) if len <= p.slot_bytes() => SlotBuf::Staged(p.acquire(len).await),
+                    Some(p) if len <= p.slot_bytes() => {
+                        let waiting = std::time::Instant::now();
+                        let slot = p.acquire(len).await;
+                        self.wait_over(waiting, false);
+                        SlotBuf::Staged(slot)
+                    }
                     _ => SlotBuf::Plain(vec![0u8; len]),
                 };
                 self.open[ri] = Some(slot::Packer::new(buf));
@@ -3417,10 +3493,22 @@ impl Stream {
             if self.n_parked <= keep {
                 return Ok(());
             }
-            if tokio::time::timeout(STALL, woken).await.is_err() {
+            let waiting = std::time::Instant::now();
+            let late = tokio::time::timeout(STALL, woken).await.is_err();
+            self.wait_over(waiting, true);
+            if late {
                 return Err("no credit came".into());
             }
         }
+    }
+
+    /// The task waited since `since`: for a credit, or for a send in flight.
+    fn wait_over(&mut self, since: std::time::Instant, credit: bool) {
+        let ns = since.elapsed().as_nanos() as u64;
+        self.waited += ns;
+        let c = &self.counters;
+        let to = if credit { &c.credit_wait } else { &c.send_wait };
+        to.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// Tell each rank's host whether this stream needs its grants: it does
@@ -3453,7 +3541,10 @@ impl Stream {
                 .unwrap_or(0),
         );
         while self.sends.len() >= limit {
-            if let Some(res) = self.sends.join_next().await {
+            let waiting = std::time::Instant::now();
+            let res = self.sends.join_next().await;
+            self.wait_over(waiting, false);
+            if let Some(res) = res {
                 res.map_err(|e| e.to_string())??;
             }
         }

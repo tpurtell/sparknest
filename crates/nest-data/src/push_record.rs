@@ -26,6 +26,21 @@ pub enum Outcome {
     Failed,
 }
 
+/// Where a source's one task spent its time, in microseconds (cumulative):
+/// what limits a source that is slower than its disk. The rest of its time
+/// is planning its reads and handing slots to their sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTimes {
+    /// Waiting for its next read: the disk is the limit.
+    pub read_wait_us: u64,
+    /// Copying what it read into slots.
+    pub copy_us: u64,
+    /// Waiting for a rank host's credit, with full slots set aside.
+    pub credit_wait_us: u64,
+    /// Waiting for a send in flight to finish: its place or its staging.
+    pub send_wait_us: u64,
+}
+
 /// One load, as the hub recorded it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Record {
@@ -66,6 +81,10 @@ pub struct Record {
     pub reorder_lookahead: u64,
     #[serde(default)]
     pub reorder_ms: Option<u64>,
+    /// Per source: where its task spent its time, as it last reported
+    /// (all zero from a source older than this field).
+    #[serde(default)]
+    pub source_times: Vec<SourceTimes>,
 }
 
 impl Record {
@@ -89,6 +108,7 @@ impl Record {
             local_slots: vec![0; s],
             source_done_ms: vec![None; s],
             rank_done_ms: vec![None; r],
+            source_times: vec![SourceTimes::default(); s],
             sources,
             ranks,
             ..Default::default()
@@ -114,6 +134,18 @@ impl Record {
             last[rank] = last[rank].max(now);
         }
         self.elapsed_ms = self.elapsed_ms.max(at_ms);
+    }
+
+    /// `source`'s times so far. Reports may arrive out of order: none of
+    /// its times goes backwards.
+    pub fn times(&mut self, source: usize, t: SourceTimes) {
+        let Some(now) = self.source_times.get_mut(source) else {
+            return;
+        };
+        now.read_wait_us = now.read_wait_us.max(t.read_wait_us);
+        now.copy_us = now.copy_us.max(t.copy_us);
+        now.credit_wait_us = now.credit_wait_us.max(t.credit_wait_us);
+        now.send_wait_us = now.send_wait_us.max(t.send_wait_us);
     }
 
     /// Bytes from each source to each rank over the whole load.
@@ -185,6 +217,27 @@ mod tests {
         assert_eq!(r.totals(), vec![vec![30, 5], vec![0, 40]]);
         assert_eq!(r.elapsed_ms, 320);
         assert!(r.summary().bins.is_empty());
+    }
+
+    #[test]
+    fn a_sources_times_never_go_backwards() {
+        let mut r = Record::new(1, "h".into(), 0, vec!["a".into(), "b".into()], vec![], 0);
+        let t = |read_wait_us, copy_us, credit_wait_us, send_wait_us| SourceTimes {
+            read_wait_us,
+            copy_us,
+            credit_wait_us,
+            send_wait_us,
+        };
+        r.times(1, t(10, 20, 30, 40));
+        r.times(1, t(5, 25, 0, 41));
+        // A source the load does not have is ignored.
+        r.times(2, t(1, 1, 1, 1));
+        assert_eq!(r.source_times, vec![t(0, 0, 0, 0), t(10, 25, 30, 41)]);
+        // A record written before the field reads as one without times.
+        let mut old = serde_json::to_value(&r).unwrap();
+        old.as_object_mut().unwrap().remove("source_times");
+        let old: Record = serde_json::from_value(old).unwrap();
+        assert!(old.source_times.is_empty());
     }
 
     #[test]
