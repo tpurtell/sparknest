@@ -975,12 +975,19 @@ async fn delete_during_capture_preserves_reused_object() {
     let old = capture("old", Default::default()).await.unwrap();
 
     // Suspend the real creator after it counts the shared object and before
-    // it publishes its manifest. No timing dependency on the transfer.
+    // it publishes its manifest.
     let suspend = |name: &str| {
         let progress = Arc::default();
         let mut next = Box::pin(capture(name, Arc::clone(&progress)));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
+        // It counts once its walk over the tree, on another thread, is done,
+        // and publishes only if it is polled again after that.
+        let t = std::time::Instant::now();
+        while progress.lock().done_files == 0 {
+            assert!(t.elapsed() < Duration::from_secs(30), "nothing counted");
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(progress.lock().done_files, 1);
         next
     };
