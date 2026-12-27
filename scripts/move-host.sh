@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Move a host between off-grid and the RDMA fabric (ADR-050, ADR-097), from
-# raptor. No other host's node.toml changes: off-grid hosts keep reaching it
-# at its recorded LAN address, fabric hosts at its fabric address.
+# raptor. Cutover installs the moved host's new node.toml, changes its role,
+# restarts it, and updates cluster.members in node.toml on all other reachable
+# hosts (naming any offline hosts whose node.toml still needs updating, #1429).
 #
-#   scripts/move-host.sh check   HOST fabric --addr 10.55.0.7   ready to move?
-#   scripts/move-host.sh render  HOST fabric --addr 10.55.0.7   print it, write nothing
-#   scripts/move-host.sh prepare HOST fabric --addr 10.55.0.7   write node.toml.fabric
-#   scripts/move-host.sh cutover HOST fabric --addr 10.55.0.7 --cleared
-#   scripts/move-host.sh verify  HOST fabric
+#   scripts/move-host.sh check        HOST fabric --addr 10.55.0.7   ready to move?
+#   scripts/move-host.sh render       HOST fabric --addr 10.55.0.7   print it, write nothing
+#   scripts/move-host.sh prepare      HOST fabric --addr 10.55.0.7   write node.toml.fabric
+#   scripts/move-host.sh cutover      HOST fabric --addr 10.55.0.7 --cleared
+#   scripts/move-host.sh verify       HOST fabric
+#   scripts/move-host.sh sync-configs                                sync node.toml voters on reachable hosts
 #
 # and the same with `offgrid` (no --addr: its LAN address from cluster.env)
 # to go back. Onto the fabric: cable it, set its fabric addresses, boot; it
@@ -15,40 +17,48 @@
 # CuteAFD has cleared the restart (containers binding the mount must be
 # recreated after it): cutover installs the new node.toml (the old one kept
 # as node.toml.<old role>), changes the role (the LAN address is recorded
-# first), restarts the daemon and verifies. A host can stay up on either
+# first), restarts the daemon, updates node.toml on all reachable hosts via
+# `nest cluster sync-configs`, and verifies. A host can stay up on either
 # config for as long as it takes between steps.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source scripts/cluster.env
+source "${SPARKNEST_ENV:-scripts/cluster.env}"
 
 CLUSTER=sparknest
 STATE=/srv/sparknest
 MOUNT=/mnt/sparknest
 PORT=7400
-BIN=/home/linuxbrew/.linuxbrew/opt/sparknest/bin
+BIN=${SPARKNEST_BIN:-/home/linuxbrew/.linuxbrew/opt/sparknest/bin}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 NEED=0.10.0
 
-usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+usage() { sed -n '2,22p' "$0" >&2; exit 2; }
 
-cmd=${1:-}; host=${2:-}; role=${3:-}
-[ -n "$cmd" ] && [ -n "$host" ] && [ -n "$role" ] || usage
-shift 3
-addr="" cleared=0
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --addr) addr=${2:?--addr needs the fabric IP}; shift 2 ;;
-    --cleared) cleared=1; shift ;;
-    *) usage ;;
-  esac
-done
-case "$role" in fabric|offgrid) ;; *) usage ;; esac
-[ "$role" = fabric ] && [ "$cmd" != verify ] && [ -z "$addr" ] && { echo "fabric needs --addr (its rail 0 fabric IP)" >&2; exit 2; }
-addr=${addr%%:*}
+cmd=${1:-}
+[ -n "$cmd" ] || usage
+host="" role="" addr="" cleared=0
+if [ "$cmd" != sync-configs ]; then
+  host=${2:-}; role=${3:-}
+  [ -n "$host" ] && [ -n "$role" ] || usage
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --addr) addr=${2:?--addr needs the fabric IP}; shift 2 ;;
+      --cleared) cleared=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  case "$role" in fabric|offgrid) ;; *) usage ;; esac
+  [ "$role" = fabric ] && [ "$cmd" != verify ] && [ -z "$addr" ] && { echo "fabric needs --addr (its rail 0 fabric IP)" >&2; exit 2; }
+  addr=${addr%%:*}
+fi
 
 lan_ip() { printf '%s\n' "${SPARKNEST_LAN[@]}" | sed -n "s/^$1://p"; }
-LAN=$(lan_ip "$host")
-[ -n "$LAN" ] || { echo "$host has no entry in SPARKNEST_LAN (scripts/cluster.env)" >&2; exit 2; }
+LAN=""
+if [ -n "$host" ]; then
+  LAN=$(lan_ip "$host")
+  [ -n "$LAN" ] || { echo "$host has no entry in SPARKNEST_LAN (scripts/cluster.env)" >&2; exit 2; }
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -236,6 +246,12 @@ print(f"scripts/cluster.env: {host} listed as {role}; commit it")
 EOF
 }
 
+# Update cluster.members in node.toml on every reachable host through the
+# running cluster (single power-cut-safe implementation in sparknestd, #1429).
+sync_configs() {
+  "$BIN/nest" cluster sync-configs
+}
+
 verify() {
   echo "verify $host as $role:"
   local c s n
@@ -301,8 +317,10 @@ case "$cmd" in
     "${SSH[@]}" "$host" "sudo -n systemctl restart sparknestd@$CLUSTER && $BIN/nest wait-ready" \
       || { echo "$host: restart or wait-ready failed; it keeps its new role: check it, or cutover back"; exit 1; }
     update_cluster_env
+    sync_configs
     sleep 5; verify
     [ $fail = 0 ] && echo "$host moved to $role" || { echo "moved, but verify found problems (above)"; exit 1; } ;;
+  sync-configs) sync_configs ;;
   verify) verify; [ $fail = 0 ] || exit 1 ;;
   *) usage ;;
 esac

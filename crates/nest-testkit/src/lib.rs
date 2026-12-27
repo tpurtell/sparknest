@@ -14,11 +14,13 @@ use std::time::Duration;
 pub use sparknestd;
 
 pub fn init_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
+    use tracing_subscriber::prelude::*;
+    let _ = tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
-        .with_test_writer()
+        .with(tracing_subscriber::fmt::layer().with_test_writer())
+        .with(nest_place::logs::RingLayer)
         .try_init();
 }
 
@@ -57,6 +59,7 @@ pub fn fast_tuning() -> Tuning {
             redial_every: Duration::from_millis(250),
             return_after: Duration::from_secs(1),
         },
+        config_path: None,
     }
 }
 
@@ -89,6 +92,12 @@ pub struct TestCluster {
     /// Whether fabric hosts' generated configs also list off-grid hosts
     /// (`voter = false`). Default false, matching `scripts/add-offgrid.sh`.
     list_offgrid: bool,
+    /// Frozen `cluster.members` snapshots per node (simulating stale
+    /// `node.toml` files on hosts that were offline during a move/removal).
+    frozen_members: BTreeMap<u64, Vec<Member>>,
+    /// Per-node `node.toml` paths wired into `Tuning::config_path` for tests
+    /// exercising `AdminReq::SyncVoters`.
+    config_paths: BTreeMap<u64, PathBuf>,
 }
 
 impl TestCluster {
@@ -130,6 +139,8 @@ impl TestCluster {
             split: Default::default(),
             disk_transfers: BTreeMap::new(),
             list_offgrid: false,
+            frozen_members: BTreeMap::new(),
+            config_paths: BTreeMap::new(),
         };
         // Pick every node's ports first, so each config names all the
         // standby addresses (they are only read at start).
@@ -242,6 +253,79 @@ impl TestCluster {
         self.list_offgrid = on;
     }
 
+    /// Freeze node `id`'s `cluster.members` as currently generated so later
+    /// moves/removals leave `id`'s startup config stale.
+    pub fn freeze_members(&mut self, id: u64) {
+        let members = self
+            .config(id, self.listen_addr(self.addrs[&id]))
+            .cluster
+            .members;
+        self.frozen_members.insert(id, members);
+    }
+
+    /// Write node `id`'s current `node.toml` to `<state_dir>/node.toml` and
+    /// bind it as `id`'s config path (both for the running node and future
+    /// restarts), so `AdminReq::SyncVoters` updates it on disk (#1429).
+    pub fn bind_config_file(&mut self, id: u64) -> PathBuf {
+        let cfg = self.config(id, self.listen_addr(self.addrs[&id]));
+        let path = self.state_dir(id).join("node.toml");
+        std::fs::create_dir_all(self.state_dir(id)).unwrap();
+        let mut lines = vec![
+            "[node]".to_string(),
+            format!("id = {}", cfg.node.id.0),
+            format!("name = {:?}", cfg.node.name),
+            format!("state_dir = {:?}", cfg.node.state_dir.to_string_lossy()),
+            format!("listen = {:?}", cfg.node.listen.to_string()),
+            format!("lanes = {}", cfg.node.lanes),
+            format!("lanes_fabric = {}", cfg.node.lanes_fabric),
+            format!("data_reserve_gib = {}", cfg.node.data_reserve_gib),
+        ];
+        if cfg.node.role == sparknestd::config::Role::Offgrid {
+            lines.push("role = \"offgrid\"".to_string());
+        }
+        if let Some(ll) = cfg.node.lanes_listen {
+            lines.push(format!("lanes_listen = {:?}", ll.to_string()));
+        }
+        lines.push(String::new());
+        lines.push("[cluster]".to_string());
+        lines.push(format!("name = {:?}", cfg.cluster.name));
+        lines.push(format!(
+            "secret_file = {:?}",
+            cfg.cluster.secret_file.to_string_lossy()
+        ));
+        lines.push("members = [".to_string());
+        for m in &cfg.cluster.members {
+            let mut row = format!(
+                "  {{ id = {}, name = {:?}, addr = {:?}",
+                m.id.0,
+                m.name,
+                m.addr.to_string()
+            );
+            if !m.voter {
+                row.push_str(", voter = false");
+            }
+            if let Some(l) = m.lanes {
+                row.push_str(&format!(", lanes = {:?}", l.to_string()));
+            }
+            if let Some(l) = m.lan {
+                row.push_str(&format!(", lan = {:?}", l.to_string()));
+            }
+            row.push_str(" },");
+            lines.push(row);
+        }
+        lines.push("]".to_string());
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        sparknestd::config::Config::load(&path).unwrap();
+        self.config_paths.insert(id, path.clone());
+        if let Some(node) = self.nodes.get(&id) {
+            let p = path.clone();
+            node.placer.set_sync_voters(std::sync::Arc::new(move |v| {
+                sparknestd::config::sync_voters_file(&p, v).map_err(|e| format!("{e:#}"))
+            }));
+        }
+        path
+    }
+
     /// Where node `id` listens for an address of it: every address when
     /// there is a standby.
     fn listen_addr(&self, a: SocketAddr) -> SocketAddr {
@@ -300,29 +384,32 @@ impl TestCluster {
                 // host and itself as a learner.
                 // With a standby, an off-grid host lists them at their "LAN"
                 // addresses, as on real hosts.
-                members: self
-                    .addrs
-                    .iter()
-                    .filter(|(i, _)| match self.listed.get(&id) {
-                        Some(l) => l.contains(i),
-                        None => self.list_offgrid || **i == id || !self.offgrid.contains(i),
-                    })
-                    .map(|(i, a)| {
-                        let on_lan = self.standby && self.offgrid.contains(&id);
-                        (i, if on_lan { lan_addr(*a) } else { *a }, on_lan)
-                    })
-                    .map(|(i, a, on_lan)| Member {
-                        id: NodeId(*i),
-                        name: format!("n{i}"),
-                        addr: a,
-                        voter: !self.offgrid.contains(i),
-                        lanes: self
-                            .lanes
-                            .get(i)
-                            .map(|l| if on_lan { lan_addr(*l) } else { *l }),
-                        lan: self.standby.then(|| lan_addr(a)),
-                    })
-                    .collect(),
+                members: match self.frozen_members.get(&id) {
+                    Some(frozen) => frozen.clone(),
+                    None => self
+                        .addrs
+                        .iter()
+                        .filter(|(i, _)| match self.listed.get(&id) {
+                            Some(l) => l.contains(i),
+                            None => self.list_offgrid || **i == id || !self.offgrid.contains(i),
+                        })
+                        .map(|(i, a)| {
+                            let on_lan = self.standby && self.offgrid.contains(&id);
+                            (i, if on_lan { lan_addr(*a) } else { *a }, on_lan)
+                        })
+                        .map(|(i, a, on_lan)| Member {
+                            id: NodeId(*i),
+                            name: format!("n{i}"),
+                            addr: a,
+                            voter: !self.offgrid.contains(i),
+                            lanes: self
+                                .lanes
+                                .get(i)
+                                .map(|l| if on_lan { lan_addr(*l) } else { *l }),
+                            lan: self.standby.then(|| lan_addr(a)),
+                        })
+                        .collect(),
+                },
             },
             fabric: FabricSection::default(),
             fuse: FuseSection {
@@ -353,6 +440,7 @@ impl TestCluster {
         let cfg = self.config(id, listen);
         let mut tuning = self.tuning.clone();
         tuning.boot_id = Some(self.boot_id(id));
+        tuning.config_path = self.config_paths.get(&id).cloned();
         let node = start_node(cfg, tuning).await;
         if self.lan_only.contains(&id) {
             node.rpc.filter().refuse_ip([127, 0, 0, 1].into());
@@ -402,6 +490,7 @@ impl TestCluster {
                 let cfg = self.config(id, self.listen_addr(self.addrs[&id]));
                 let mut tuning = self.tuning.clone();
                 tuning.boot_id = Some(self.boot_id(id));
+                tuning.config_path = self.config_paths.get(&id).cloned();
                 async move { (id, start_node(cfg, tuning).await) }
             })
             .collect();

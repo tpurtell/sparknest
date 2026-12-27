@@ -144,7 +144,11 @@ async fn main() -> Result<()> {
     // wait minutes for a majority). Dependents use `nest wait-ready`.
     sparknestd::sdnotify::notify("READY=1");
     sparknestd::sdnotify::status("starting");
-    let node = Node::start(cfg, secret, Tuning::default(), args.bootstrap).await?;
+    let tuning = Tuning {
+        config_path: Some(args.config.clone()),
+        ..Tuning::default()
+    };
+    let node = Node::start(cfg, secret, tuning, args.bootstrap).await?;
     tracing::info!("sparknestd running");
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let node = std::sync::Arc::new(node);

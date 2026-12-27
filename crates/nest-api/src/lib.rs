@@ -246,6 +246,7 @@ pub fn router(api: Api) -> Router {
         .route("/v1/cluster/remove", post(cluster_remove))
         .route("/v1/cluster/role", post(cluster_role))
         .route("/v1/cluster/add", post(cluster_add))
+        .route("/v1/cluster/sync-configs", post(cluster_sync_configs))
         .route("/v1/cluster/activate-listings", post(activate_listings))
         .route("/v1/cluster/release", post(cluster_release))
         .with_state(api)
@@ -1829,6 +1830,15 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
         }
         forgot = json!(retired);
     }
+    let was_voter = api
+        .vfs
+        .data()
+        .meta()
+        .metrics()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .any(|v| v == h.node.0);
     api.placer
         .change_membership(nest_place::admin::MembershipChange::Remove { node: h.node })
         .await?;
@@ -1836,7 +1846,38 @@ async fn cluster_remove(State(api): State<Api>, Json(r): Json<RemoveReq>) -> R<s
     if recorded_lan(&api, h.node)?.is_some() {
         record_lan(&api, h.node, None).await?;
     }
-    Ok(Json(json!({ "removed": h.name, "forgot_copies": forgot })))
+    let (node_toml_updated, node_toml_unreachable) = if was_voter {
+        let _ = api.vfs.data().meta().barrier().await;
+        match api.placer.sync_voters().await {
+            Ok((u, r)) => (u, r),
+            Err(e) => (Vec::new(), vec![(api.host.clone(), e.to_string())]),
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let unreachable_json: Vec<serde_json::Value> = node_toml_unreachable
+        .into_iter()
+        .map(|(host, reason)| json!({ "host": host, "reason": reason }))
+        .collect();
+    Ok(Json(json!({
+        "removed": h.name,
+        "forgot_copies": forgot,
+        "node_toml_updated": node_toml_updated,
+        "node_toml_unreachable": unreachable_json,
+    })))
+}
+
+async fn cluster_sync_configs(State(api): State<Api>) -> R<serde_json::Value> {
+    let _ = api.vfs.data().meta().barrier().await;
+    let (node_toml_updated, node_toml_unreachable) = api.placer.sync_voters().await?;
+    let unreachable_json: Vec<serde_json::Value> = node_toml_unreachable
+        .into_iter()
+        .map(|(host, reason)| json!({ "host": host, "reason": reason }))
+        .collect();
+    Ok(Json(json!({
+        "node_toml_updated": node_toml_updated,
+        "node_toml_unreachable": unreachable_json,
+    })))
 }
 
 #[derive(Deserialize)]

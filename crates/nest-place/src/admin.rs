@@ -127,6 +127,20 @@ pub struct JobProgress {
     pub partial_bytes: u64,
 }
 
+/// One committed voting member, used to keep peers' `node.toml`
+/// `cluster.members` aligned after membership changes (#1429).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoterEntry {
+    pub id: u64,
+    pub name: String,
+    pub addr: String,
+    pub lan: Option<String>,
+}
+
+/// Callback registered by `sparknestd` to rewrite its local `node.toml`
+/// `cluster.members` block atomically.
+pub type SyncVotersFn = Arc<dyn Fn(&[VoterEntry]) -> Result<(), String> + Send + Sync>;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum AdminReq {
     Info,
@@ -287,6 +301,12 @@ pub(crate) enum AdminReq {
     Release {
         dry_run: bool,
     },
+    /// Update `cluster.members` in this host's `node.toml` to match the
+    /// current committed voters (#1429). Answers `Started`; older hosts
+    /// refuse with an error.
+    SyncVoters {
+        voters: Vec<VoterEntry>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -405,9 +425,20 @@ pub struct Admin {
     pub(crate) placer: std::sync::OnceLock<std::sync::Weak<crate::placer::Placer>>,
     /// The host's push service, for its loads' records.
     pub(crate) push: std::sync::OnceLock<std::sync::Weak<nest_data::push::Push>>,
+    /// Callback that rewrites this host's `node.toml` `cluster.members` (#1429).
+    pub(crate) sync_voters: std::sync::OnceLock<SyncVotersFn>,
 }
 
 impl Admin {
+    /// Update this host's `node.toml` `cluster.members` if a config path was
+    /// registered by the daemon.
+    pub(crate) fn sync_voters_here(&self, voters: &[VoterEntry]) -> Result<(), String> {
+        let Some(f) = self.sync_voters.get() else {
+            return Err("no node.toml path configured on this daemon".into());
+        };
+        f(voters)
+    }
+
     /// This host's push records (none without a push service).
     pub(crate) fn push_loads(&self, group: Option<u64>) -> Vec<nest_data::push_record::Record> {
         self.push
@@ -430,6 +461,7 @@ impl Admin {
             copying: Mutex::new(HashMap::new()),
             placer: std::sync::OnceLock::new(),
             push: std::sync::OnceLock::new(),
+            sync_voters: std::sync::OnceLock::new(),
         });
         rpc.register(service::ADMIN, Arc::new(AdminService(Arc::downgrade(&a))));
         a
@@ -1087,6 +1119,14 @@ impl Handler for AdminService {
                     Ok(r) => AdminResp::Released(r),
                     Err(e) => AdminResp::Err(e.to_string()),
                 },
+                AdminReq::SyncVoters { voters } => {
+                    let a2 = a.clone();
+                    match tokio::task::spawn_blocking(move || a2.sync_voters_here(&voters)).await {
+                        Ok(Ok(())) => AdminResp::Started,
+                        Ok(Err(e)) => AdminResp::Err(e),
+                        Err(e) => AdminResp::Err(e.to_string()),
+                    }
+                }
                 AdminReq::StartReplicate {
                     job,
                     files,

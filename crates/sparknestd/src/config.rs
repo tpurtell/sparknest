@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use nest_types::NodeId;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -392,6 +393,257 @@ impl Config {
     }
 }
 
+/// Compare this host's `node.toml` voters against the running cluster's
+/// committed Raft voters (`id -> BasicNode.addr`). Returns `None` when they
+/// agree (or before a cluster has any voters), else a concise summary of the
+/// drift (#1429).
+///
+/// Fabric hosts compare both voter ids and fabric addresses; off-grid hosts
+/// list voters at their LAN addresses, so they compare voter ids only.
+pub fn voter_config_drift(cfg: &Config, raft_voters: &BTreeMap<u64, String>) -> Option<String> {
+    if raft_voters.is_empty() {
+        return None;
+    }
+    let cfg_voters: BTreeMap<u64, String> = cfg
+        .cluster
+        .members
+        .iter()
+        .filter(|m| m.voter)
+        .map(|m| (m.id.0, m.addr.to_string()))
+        .collect();
+    let cfg_ids: BTreeSet<u64> = cfg_voters.keys().copied().collect();
+    let raft_ids: BTreeSet<u64> = raft_voters.keys().copied().collect();
+    let missing: Vec<u64> = raft_ids.difference(&cfg_ids).copied().collect();
+    let extra: Vec<u64> = cfg_ids.difference(&raft_ids).copied().collect();
+    let mut changed: Vec<String> = Vec::new();
+    if cfg.node.role == Role::Fabric {
+        for (&id, raft_addr) in raft_voters {
+            if let Some(cfg_addr) = cfg_voters.get(&id)
+                && cfg_addr != raft_addr
+            {
+                changed.push(format!("{id}: node.toml={cfg_addr} cluster={raft_addr}"));
+            }
+        }
+    }
+    if missing.is_empty() && extra.is_empty() && changed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("missing voters {missing:?}"));
+    }
+    if !extra.is_empty() {
+        parts.push(format!("stale voters {extra:?}"));
+    }
+    if !changed.is_empty() {
+        parts.push(format!("address mismatch [{}]", changed.join(", ")));
+    }
+    Some(parts.join("; "))
+}
+
+/// Rewrite only the `members = [...]` block inside `[cluster]` of a
+/// `node.toml` string to match `voters`, validating the resulting `Config`
+/// before returning (#1429).
+pub fn sync_voters_text(text: &str, voters: &[nest_place::admin::VoterEntry]) -> Result<String> {
+    if voters.is_empty() {
+        bail!("refusing to write empty voter list to node.toml");
+    }
+    let cur: Config = toml::from_str(text).context("parsing current node.toml")?;
+    let existing: HashMap<u64, &Member> = cur.cluster.members.iter().map(|m| (m.id.0, m)).collect();
+    let mut sorted = voters.to_vec();
+    sorted.sort_by_key(|v| v.id);
+    let mut lines = Vec::with_capacity(sorted.len() + 3);
+    lines.push("members = [".to_string());
+    for v in &sorted {
+        let prev = existing.get(&v.id).copied();
+        let lanes = prev.and_then(|m| m.lanes);
+        let name = if v.name.is_empty() || v.name == format!("node{}", v.id) {
+            prev.map(|m| m.name.as_str()).unwrap_or(&v.name)
+        } else {
+            v.name.as_str()
+        };
+        if cur.node.role == Role::Offgrid {
+            let addr = match v.lan.as_deref() {
+                Some(l) => l.to_string(),
+                None => match prev.filter(|m| m.voter) {
+                    Some(m) => m.addr.to_string(),
+                    None => bail!(
+                        "no LAN address known for voter {name} (id {}); update this off-grid host's node.toml manually",
+                        v.id
+                    ),
+                },
+            };
+            let mut row = format!("  {{ id = {}, name = {:?}, addr = {:?}", v.id, name, addr);
+            if let Some(l) = lanes {
+                row.push_str(&format!(", lanes = {:?}", l.to_string()));
+            }
+            row.push_str(" },");
+            lines.push(row);
+        } else {
+            let lan = v
+                .lan
+                .clone()
+                .or_else(|| prev.and_then(|m| m.lan).map(|a| a.to_string()));
+            let mut row = format!("  {{ id = {}, name = {:?}, addr = {:?}", v.id, name, v.addr);
+            if let Some(l) = lanes {
+                row.push_str(&format!(", lanes = {:?}", l.to_string()));
+            }
+            if let Some(l) = lan {
+                row.push_str(&format!(", lan = {:?}", l));
+            }
+            row.push_str(" },");
+            lines.push(row);
+        }
+    }
+    if cur.node.role == Role::Offgrid
+        && let Some(self_entry) = cur
+            .cluster
+            .members
+            .iter()
+            .find(|m| m.id == cur.node.id && !m.voter)
+    {
+        let mut row = format!(
+            "  {{ id = {}, name = {:?}, addr = {:?}, voter = false",
+            self_entry.id.0,
+            self_entry.name,
+            self_entry.addr.to_string()
+        );
+        if let Some(l) = self_entry.lanes {
+            row.push_str(&format!(", lanes = {:?}", l.to_string()));
+        }
+        row.push_str(" },");
+        lines.push(row);
+    }
+    lines.push("]".to_string());
+    let updated = replace_members_block(text, &lines.join("\n"))?;
+    let parsed: Config = toml::from_str(&updated).context("validating updated node.toml")?;
+    parsed
+        .validate()
+        .context("validating updated node.toml constraints")?;
+    Ok(updated)
+}
+
+/// Atomically rewrite `cluster.members` in `path` to match `voters`, leaving
+/// the file untouched if unchanged or invalid (#1429). Syncs the temp file
+/// before renaming and syncs the parent directory after so a power cut cannot
+/// leave an empty or torn `node.toml`.
+pub fn sync_voters_file(path: &Path, voters: &[nest_place::admin::VoterEntry]) -> Result<()> {
+    use std::io::Write;
+    let current =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated = sync_voters_text(&current, voters)?;
+    if updated == current {
+        return Ok(());
+    }
+    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("node.toml");
+    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let write_and_rename = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Some(p) = perms {
+            f.set_permissions(p)?;
+        }
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Replace the `members = [...]` assignment inside `[cluster]`.
+fn replace_members_block(text: &str, replacement: &str) -> Result<String> {
+    let mut in_cluster = false;
+    let mut start = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let header = trimmed.split('#').next().unwrap_or("").trim();
+            if header == "[cluster]" {
+                in_cluster = true;
+            } else if in_cluster {
+                break;
+            }
+        } else if in_cluster
+            && let Some(rest) = trimmed.strip_prefix("members")
+            && rest.trim_start().starts_with('=')
+        {
+            start = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let Some(start) = start else {
+        bail!("no `members = [...]` entry found in [cluster]");
+    };
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != b'[' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        bail!("unterminated `members` array in [cluster]");
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut in_comment = false;
+    let mut end = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+        } else if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'#' => in_comment = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(end) = end else {
+        bail!("unclosed `members = [...]` array in [cluster]");
+    };
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..start]);
+    out.push_str(replacement);
+    out.push_str(&text[end..]);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +717,199 @@ mod tests {
         let cfg: Config = toml::from_str(text).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.cluster.members.len(), 7);
+    }
+
+    #[test]
+    fn voter_config_drift_detects_missing_extra_and_changed_addresses() {
+        let fabric_text = r#"
+            [node]
+            id = 1
+            name = "raptor"
+            state_dir = "/tmp/x"
+            listen = "0.0.0.0:7400"
+            [cluster]
+            name = "c"
+            secret_file = "/tmp/s"
+            members = [
+              { id = 1, name = "raptor", addr = "10.55.0.22:7400", lan = "172.22.2.12:7400" },
+              { id = 2, name = "ostrich", addr = "10.55.0.1:7400", lan = "172.22.2.1:7400" },
+              { id = 3, name = "dodo", addr = "10.55.0.2:7400", lan = "172.22.2.2:7400" },
+            ]
+        "#;
+        let fabric: Config = toml::from_str(fabric_text).unwrap();
+        // Empty Raft membership (pre-bootstrap): no warning.
+        assert_eq!(voter_config_drift(&fabric, &BTreeMap::new()), None);
+        // Exact match: no warning.
+        let exact: BTreeMap<u64, String> = [
+            (1, "10.55.0.22:7400".into()),
+            (2, "10.55.0.1:7400".into()),
+            (3, "10.55.0.2:7400".into()),
+        ]
+        .into();
+        assert_eq!(voter_config_drift(&fabric, &exact), None);
+        // Promoted voter 8, removed voter 3, changed address on 2.
+        let drifted: BTreeMap<u64, String> = [
+            (1, "10.55.0.22:7400".into()),
+            (2, "10.55.0.99:7400".into()),
+            (8, "10.55.0.8:7400".into()),
+        ]
+        .into();
+        let msg = voter_config_drift(&fabric, &drifted).unwrap();
+        assert!(msg.contains("missing voters [8]"), "{msg}");
+        assert!(msg.contains("stale voters [3]"), "{msg}");
+        assert!(
+            msg.contains("2: node.toml=10.55.0.1:7400 cluster=10.55.0.99:7400"),
+            "{msg}"
+        );
+
+        // Off-grid host lists voters at their LAN addresses: matching voter ids
+        // must NOT warn even though Raft stores fabric addresses.
+        let offgrid_text = r#"
+            [node]
+            id = 8
+            name = "kakapo"
+            role = "offgrid"
+            state_dir = "/tmp/x"
+            listen = "0.0.0.0:7400"
+            [cluster]
+            name = "c"
+            secret_file = "/tmp/s"
+            members = [
+              { id = 1, name = "raptor", addr = "172.22.2.12:7400" },
+              { id = 2, name = "ostrich", addr = "172.22.2.1:7400" },
+              { id = 3, name = "dodo", addr = "172.22.2.2:7400" },
+            ]
+        "#;
+        let offgrid: Config = toml::from_str(offgrid_text).unwrap();
+        assert_eq!(voter_config_drift(&offgrid, &exact), None);
+        let msg = voter_config_drift(&offgrid, &drifted).unwrap();
+        assert!(msg.contains("missing voters [8]"), "{msg}");
+        assert!(msg.contains("stale voters [3]"), "{msg}");
+        assert!(!msg.contains("address mismatch"), "{msg}");
+    }
+
+    #[test]
+    fn sync_voters_updates_fabric_and_offgrid_configs_preserving_settings() {
+        use nest_place::admin::VoterEntry;
+        let fabric_in = "# Keep this header\n\
+[node]\n\
+id = 1\n\
+name = \"raptor\"\n\
+state_dir = \"/tmp/x\"\n\
+listen = \"0.0.0.0:7400\"\n\
+\n\
+[cluster]\n\
+name = \"sparknest\"\n\
+secret_file = \"/tmp/s\"\n\
+members = [\n\
+  { id = 1, name = \"raptor\", addr = \"10.55.0.22:7400\", lan = \"172.22.2.12:7400\" },\n\
+  { id = 2, name = \"ostrich\", addr = \"10.55.0.1:7400\", lanes = \"10.55.0.1:7402\", lan = \"172.22.2.1:7400\" },\n\
+  { id = 3, name = \"dodo\", addr = \"10.55.0.2:7400\", lan = \"172.22.2.2:7400\" },\n\
+]\n\
+\n\
+[fabric]\n\
+mode = \"auto\"\n";
+        // Remove 3, promote 8 (with recorded LAN addr); 1 and 2 have no Raft
+        // lan@<id> record so their existing node.toml `lan` and `lanes` stay.
+        let voters = vec![
+            VoterEntry {
+                id: 1,
+                name: "raptor".into(),
+                addr: "10.55.0.22:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 2,
+                name: "ostrich".into(),
+                addr: "10.55.0.1:7400".into(),
+                lan: None,
+            },
+            VoterEntry {
+                id: 8,
+                name: "kakapo".into(),
+                addr: "10.55.0.8:7400".into(),
+                lan: Some("172.22.2.7:7400".into()),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+        std::fs::write(&path, fabric_in).unwrap();
+        sync_voters_file(&path, &voters).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("# Keep this header\n"), "{after}");
+        assert!(after.contains("[fabric]\nmode = \"auto\"\n"), "{after}");
+        let cfg = Config::load(&path).unwrap();
+        let ids: Vec<u64> = cfg.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 8]);
+        assert_eq!(
+            cfg.cluster.members[0].lan,
+            Some("172.22.2.12:7400".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.cluster.members[1].lanes,
+            Some("10.55.0.1:7402".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.cluster.members[2].lan,
+            Some("172.22.2.7:7400".parse().unwrap())
+        );
+        // Second call is an exact no-op, and no temp files are left behind.
+        sync_voters_file(&path, &voters).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
+
+        // Off-grid node.toml uses LAN addresses and preserves its own voter=false entry.
+        let og_in = "[node]\n\
+id = 10\n\
+name = \"cassowary\"\n\
+role = \"offgrid\"\n\
+state_dir = \"/tmp/x\"\n\
+listen = \"0.0.0.0:7400\"\n\
+\n\
+[cluster]\n\
+name = \"sparknest\"\n\
+secret_file = \"/tmp/s\"\n\
+members = [\n\
+  { id = 1, name = \"raptor\", addr = \"172.22.2.12:7400\" },\n\
+  { id = 2, name = \"ostrich\", addr = \"172.22.2.1:7400\" },\n\
+  { id = 3, name = \"dodo\", addr = \"172.22.2.2:7400\" },\n\
+  { id = 10, name = \"cassowary\", addr = \"172.22.2.8:7400\", voter = false },\n\
+]\n";
+        let og_out = sync_voters_text(og_in, &voters).unwrap();
+        let og_cfg: Config = toml::from_str(&og_out).unwrap();
+        og_cfg.validate().unwrap();
+        let addrs: Vec<(u64, String, bool)> = og_cfg
+            .cluster
+            .members
+            .iter()
+            .map(|m| (m.id.0, m.addr.to_string(), m.voter))
+            .collect();
+        assert_eq!(
+            addrs,
+            vec![
+                (1, "172.22.2.12:7400".into(), true),
+                (2, "172.22.2.1:7400".into(), true),
+                (8, "172.22.2.7:7400".into(), true),
+                (10, "172.22.2.8:7400".into(), false),
+            ]
+        );
+
+        // Off-grid refuses a newly promoted voter with no known LAN address
+        // (never silently writes a fabric IP into an off-grid node.toml).
+        let no_lan = vec![
+            voters[0].clone(),
+            VoterEntry {
+                id: 9,
+                name: "mystery".into(),
+                addr: "10.55.0.9:7400".into(),
+                lan: None,
+            },
+        ];
+        assert!(sync_voters_text(og_in, &no_lan).is_err());
     }
 }

@@ -312,3 +312,374 @@ async fn without_the_record_an_offgrid_host_loses_a_host_moved_onto_the_fabric()
         Some(fabric.ip())
     );
 }
+
+/// Send an HTTP POST with JSON body over a node's local management Unix socket.
+async fn post_api(
+    socket: &std::path::Path,
+    path: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let payload = serde_json::to_vec(body).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(&payload).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    (status, json)
+}
+
+/// Wait until a host's `node.toml` startup drift check runs and inspect the
+/// in-memory `RingLayer` for warnings logged since `after_seq` for `state_dir`.
+fn drift_warnings(after_seq: u64, state_dir: &std::path::Path) -> Vec<String> {
+    let needle = format!("state_dir={}", state_dir.display());
+    nest_place::logs::recent(&nest_place::logs::LogQuery {
+        level: Some("WARN".into()),
+        contains: Some("node.toml cluster.members differs".into()),
+        after: Some(after_seq),
+        since_ms: None,
+        limit: Some(100),
+    })
+    .into_iter()
+    .map(|l| l.message)
+    .filter(|m| m.contains(&needle))
+    .collect()
+}
+
+fn latest_log_seq() -> u64 {
+    nest_place::logs::recent(&nest_place::logs::LogQuery {
+        level: Some("TRACE".into()),
+        limit: Some(1),
+        ..Default::default()
+    })
+    .last()
+    .map_or(0, |l| l.seq)
+}
+
+/// On startup against a running cluster (outside recovery), a host whose
+/// `node.toml` voters differ from committed Raft membership logs ONE clear
+/// warning — covering hosts that were offline during a move or removal (#1429).
+/// An off-grid host whose `node.toml` matches voter ids (at LAN addresses)
+/// logs no false-positive warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn startup_warns_once_when_node_toml_voters_differ_from_cluster() {
+    let before_init = latest_log_seq();
+    let mut c = TestCluster::start_with_standby(4, nest_testkit::fast_tuning()).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=4).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(5, false).await;
+    c.eventually("off-grid serving", Duration::from_secs(10), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    // Wait past one peer-loop tick: neither the fabric hosts nor off-grid 5
+    // (which lists voters at LAN addresses) should warn when aligned.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for id in 1..=5 {
+        let dir = c.state_dir(id);
+        assert!(
+            drift_warnings(before_init, &dir).is_empty(),
+            "aligned host n{id} must not warn: {:?}",
+            drift_warnings(before_init, &dir)
+        );
+    }
+
+    // Freeze node 2's config (lists voters {1, 2, 3, 4}), take 2 offline,
+    // promote 5 onto the fabric ({1, 3, 4} = 3 of 4 quorum -> voters
+    // {1, 2, 3, 4, 5}), then stop and remove voter 4 ({1, 3, 5} = 3 of 5
+    // quorum -> voters {1, 2, 3, 5}), and restart 2 cleanly.
+    c.freeze_members(2);
+    c.stop(2).await;
+    let lan5 = c.lan_of(5);
+    let fabric5 = c.fabric_addr(5);
+    record_lan(&c, 5, Some(lan5)).await;
+    let leader = c.wait_leader().await;
+    c.node(leader)
+        .meta
+        .set_role(NodeId(5), fabric5.to_string())
+        .await
+        .unwrap();
+    c.stop(5).await;
+    c.set_offgrid(5, false);
+    c.set_lan_only(5, false);
+    c.restart(5).await;
+    c.eventually("n5 serving as voter", Duration::from_secs(15), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    c.stop(4).await;
+    let leader = c.wait_leader().await;
+    c.node(leader).meta.remove_node(NodeId(4)).await.unwrap();
+    c.converge().await;
+
+    let before = latest_log_seq();
+    c.restart(2).await;
+    c.eventually("n2 caught up", Duration::from_secs(15), |c| {
+        c.node(2).data.caught_up() && c.node(2).data.session().is_some()
+    })
+    .await;
+    let dir2 = c.state_dir(2);
+    c.eventually("n2 startup drift warning", Duration::from_secs(6), |_| {
+        !drift_warnings(before, &dir2).is_empty()
+    })
+    .await;
+    // Wait past a second peer-loop tick (2 s) to verify the warning fires ONCE.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let warns = drift_warnings(before, &dir2);
+    assert_eq!(
+        warns.len(),
+        1,
+        "expected exactly one warning, got {warns:?}"
+    );
+    assert!(warns[0].contains("missing voters [5]"), "{warns:?}");
+    assert!(warns[0].contains("stale voters [4]"), "{warns:?}");
+}
+
+/// `POST /v1/cluster/remove` (backing `nest cluster remove`) updates
+/// `cluster.members` in `node.toml` on all reachable hosts and clearly names
+/// any offline host it could not reach; when that offline host later starts
+/// with its stale `node.toml`, it logs the startup drift warning (#1429).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_remove_updates_reachable_node_tomls_and_names_unreachable() {
+    let mut c = TestCluster::start_with_standby(4, nest_testkit::fast_tuning()).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=4).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(5, false).await;
+    c.eventually("off-grid serving", Duration::from_secs(10), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    // Ensure host names are registered in metadata before calling /v1/cluster/remove.
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 5 && ns.iter().all(|h| h.name.starts_with('n')))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+    let cfg5 = c.bind_config_file(5);
+
+    // Take voter 4 down (to be removed) and off-grid 5 down (offline during removal).
+    c.freeze_members(5);
+    c.stop(4).await;
+    c.stop(5).await;
+
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/remove",
+        &serde_json::json!({ "host": "n4", "forget_copies": false }),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected API response: {resp}");
+    assert_eq!(resp["removed"].as_str(), Some("n4"));
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n3"], "{resp}");
+    let unreachable = resp["node_toml_unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 1, "{resp}");
+    assert_eq!(unreachable[0]["host"].as_str(), Some("n5"), "{resp}");
+
+    // Reachable hosts' node.toml files were atomically rewritten without n4.
+    for p in [&cfg1, &cfg2, &cfg3] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(p).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 3], "{} still has stale members", p.display());
+    }
+    // Offline host 5's node.toml still has stale n4, and restarting 5 warns.
+    let stale5 = nest_testkit::sparknestd::config::Config::load(&cfg5).unwrap();
+    assert!(stale5.cluster.members.iter().any(|m| m.id == NodeId(4)));
+    let before5 = latest_log_seq();
+    c.restart(5).await;
+    c.eventually("n5 caught up", Duration::from_secs(15), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    let dir5 = c.state_dir(5);
+    c.eventually("n5 startup drift warning", Duration::from_secs(6), |_| {
+        !drift_warnings(before5, &dir5).is_empty()
+    })
+    .await;
+    assert!(
+        drift_warnings(before5, &dir5)[0].contains("stale voters [4]"),
+        "{:?}",
+        drift_warnings(before5, &dir5)
+    );
+}
+
+/// `POST /v1/cluster/sync-configs` (backing `nest cluster sync-configs` and
+/// `scripts/move-host.sh`) updates `cluster.members` in `node.toml` on all
+/// reachable fabric and off-grid hosts after a host move — preserving `lanes`
+/// overrides and an off-grid host's own `voter = false` entry — and clearly
+/// names any unreachable host (#1429).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_sync_configs_updates_reachable_fabric_and_offgrid_and_names_unreachable() {
+    let mut c = TestCluster::start_with_standby(3, nest_testkit::fast_tuning()).await;
+    c.eventually("fabric serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.add_offgrid_lan(4, false).await;
+    c.add_offgrid_lan(5, false).await;
+    c.add_offgrid_lan(6, false).await;
+    c.eventually("off-grid serving", Duration::from_secs(10), |c| {
+        [4, 5, 6]
+            .iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    c.eventually("host names registered", Duration::from_secs(10), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.len() == 6 && ns.iter().all(|h| h.name.starts_with('n')))
+    })
+    .await;
+
+    let cfg1 = c.bind_config_file(1);
+    let cfg2 = c.bind_config_file(2);
+    let cfg3 = c.bind_config_file(3);
+    let cfg4 = c.bind_config_file(4);
+    let cfg6 = c.bind_config_file(6);
+
+    // Promote 5 onto the fabric (`lan@5` recorded first, as `move-host.sh` does),
+    // while off-grid 6 is offline during the sync.
+    let lan5 = c.lan_of(5);
+    let fabric5 = c.fabric_addr(5);
+    record_lan(&c, 5, Some(lan5)).await;
+    let leader = c.wait_leader().await;
+    c.node(leader)
+        .meta
+        .set_role(NodeId(5), fabric5.to_string())
+        .await
+        .unwrap();
+    c.stop(5).await;
+    c.set_offgrid(5, false);
+    c.set_lan_only(5, false);
+    c.restart(5).await;
+    c.eventually("n5 serving as voter", Duration::from_secs(15), |c| {
+        c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+    })
+    .await;
+    let cfg5 = c.bind_config_file(5);
+    c.stop(6).await;
+
+    let (status, resp) = post_api(
+        &c.node_config(1).api_socket(),
+        "/v1/cluster/sync-configs",
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected API response: {resp}");
+    let updated: Vec<&str> = resp["node_toml_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(updated, vec!["n1", "n2", "n3", "n4", "n5"], "{resp}");
+    let unreachable = resp["node_toml_unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 1, "{resp}");
+    assert_eq!(unreachable[0]["host"].as_str(), Some("n6"), "{resp}");
+
+    // Reachable fabric hosts gained voter 5 with its fabric addr + LAN standby
+    // and preserved existing `lanes` overrides.
+    for p in [&cfg1, &cfg2, &cfg3, &cfg5] {
+        let loaded = nest_testkit::sparknestd::config::Config::load(p).unwrap();
+        let ids: Vec<u64> = loaded.cluster.members.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 2, 3, 5], "{} members", p.display());
+        let m5 = loaded
+            .cluster
+            .members
+            .iter()
+            .find(|m| m.id == NodeId(5))
+            .unwrap();
+        assert_eq!(m5.addr, fabric5);
+        assert_eq!(m5.lan, Some(lan5));
+        assert!(loaded.cluster.members[0].lanes.is_some());
+    }
+    // Reachable off-grid host 4 gained voter 5 at its LAN address and kept its
+    // own `voter = false` entry + existing `lanes` overrides.
+    let og4 = nest_testkit::sparknestd::config::Config::load(&cfg4).unwrap();
+    let m5_og = og4
+        .cluster
+        .members
+        .iter()
+        .find(|m| m.id == NodeId(5))
+        .unwrap();
+    assert_eq!(m5_og.addr, lan5);
+    assert!(m5_og.voter);
+    let self4 = og4
+        .cluster
+        .members
+        .iter()
+        .find(|m| m.id == NodeId(4))
+        .unwrap();
+    assert!(!self4.voter);
+    // Offline off-grid host 6 was untouched and still misses voter 5.
+    let og6 = nest_testkit::sparknestd::config::Config::load(&cfg6).unwrap();
+    assert!(!og6.cluster.members.iter().any(|m| m.id == NodeId(5)));
+}
+
+/// `scripts/move-host.sh sync-configs` delegates directly to
+/// `nest cluster sync-configs` (single implementation, #1429).
+#[test]
+fn move_host_script_sync_configs_delegates_to_nest_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let nest_bin = bin.join("nest");
+    std::fs::write(
+        &nest_bin,
+        "#!/usr/bin/env bash\n\
+         echo \"called: $*\"\n\
+         echo \"WARNING: could not update node.toml on 1 hosts: rhea (unreachable)\" >&2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&nest_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let out = std::process::Command::new(repo_root.join("scripts/move-host.sh"))
+        .arg("sync-configs")
+        .env("SPARKNEST_BIN", &bin)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "called: cluster sync-configs");
+    assert!(stderr.contains("rhea"), "stderr={stderr}");
+}

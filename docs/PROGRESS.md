@@ -21,6 +21,18 @@ before), 7.5 to 7.8 from its main disk (4.3 to 4.4 before), and no byte left
 in the page cache (benchmarks/M17-PUSH-LOCAL.md). Not measured yet: a real
 engine, and ranks on Sparks.
 
+## 2026-12-27 — Keep `node.toml` voters aligned and warn on startup drift (after 0.11.0; #1429)
+
+`nest cluster remove`, `nest cluster sync-configs` (`POST /v1/cluster/sync-configs`),
+and `scripts/move-host.sh` (which calls `nest cluster sync-configs` after
+`cutover` and for `sync-configs`) now update `cluster.members` in `node.toml`
+on all reachable hosts through one power-cut-safe Rust writer (`sync_all` on
+temp file + atomic rename + parent directory sync) and clearly name any hosts
+they could not reach. Outside the recovery path, `sparknestd` compares its
+`node.toml` voters against committed Raft membership once caught up on startup
+and logs one clear warning if they differ, catching hosts that were offline
+during a move or removal without touching `recovery.rs`.
+
 ## 2026-12-27 — Carry off-grid hosts across a re-found (after 0.11.0; #1422, ADR-118)
 
 A re-found seed now preserves the cluster's committed non-voting learners
@@ -29,7 +41,7 @@ reinstates them alongside the voters when founding the new Raft group.
 Off-grid hosts rejoin automatically after a power cut — including hosts
 that were offline during the outage — while off-grid hosts removed with
 `nest cluster remove` stay out. Ships in the release after 0.11.0
-(0.11.0 remains frozen at `2ab0ca3`); a re-found seeded by 0.10.3 or
+(0.11.0 is `5b133fc`); a re-found seeded by 0.10.3 or
 0.11.0 still requires `nest cluster add --offgrid` and triggers a warning
 on upgraded voters.
 

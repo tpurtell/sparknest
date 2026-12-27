@@ -430,6 +430,12 @@ impl Placer {
         let _ = self.admin.push.set(Arc::downgrade(push));
     }
 
+    /// Register the callback that rewrites this host's `node.toml`
+    /// `cluster.members` on `AdminReq::SyncVoters` (#1429).
+    pub fn set_sync_voters(&self, f: admin::SyncVotersFn) {
+        let _ = self.admin.sync_voters.set(f);
+    }
+
     /// Every host's push loads (ADR-063), newest first; the time bins of
     /// `group` only. Hosts that do not answer are left out.
     pub async fn push_loads(
@@ -4450,6 +4456,94 @@ impl Placer {
         Ok(
             serde_json::json!({ "leader": m.current_leader, "term": m.current_term, "nodes": nodes, "listing_ids_active": query::listing_ids_enabled(&self.conn()?).map_err(sql)? }),
         )
+    }
+
+    /// Current committed voters with their names, fabric addresses, and any
+    /// recorded LAN addresses (`lan@<id>`), sorted by node id.
+    pub fn voters(&self) -> NestResult<Vec<admin::VoterEntry>> {
+        let m = self.vfs.data().meta().metrics();
+        let names: HashMap<NodeId, String> = self
+            .nodes()?
+            .into_iter()
+            .map(|h| (h.node, h.name))
+            .collect();
+        let lans: HashMap<NodeId, String> = self
+            .vfs
+            .data()
+            .with_reader(nest_meta::query::settings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let n = nest_types::LanAddr::node_of(&k)?;
+                Some((n, nest_types::LanAddr::decode(v).to_string()))
+            })
+            .collect();
+        let mc = m.membership_config.membership();
+        let mut out: Vec<admin::VoterEntry> = mc
+            .voter_ids()
+            .filter_map(|id| {
+                let n = mc.get_node(&id)?;
+                Some(admin::VoterEntry {
+                    id,
+                    name: names
+                        .get(&NodeId(id))
+                        .cloned()
+                        .unwrap_or_else(|| format!("node{id}")),
+                    addr: n.addr.clone(),
+                    lan: lans.get(&NodeId(id)).cloned(),
+                })
+            })
+            .collect();
+        out.sort_by_key(|v| v.id);
+        Ok(out)
+    }
+
+    /// Update `cluster.members` in `node.toml` on every reachable member of
+    /// the cluster to match the current committed voters (#1429). Returns
+    /// `(updated_hosts, unreachable_hosts_with_reasons)`.
+    pub async fn sync_voters(&self) -> NestResult<(Vec<String>, Vec<(String, String)>)> {
+        let voters = self.voters()?;
+        let nodes = self.nodes()?;
+        let me = self.vfs.data().id();
+        let results = futures::future::join_all(nodes.into_iter().map(|h| {
+            let voters = voters.clone();
+            async move {
+                let res = if h.node == me {
+                    let a = self.admin.clone();
+                    tokio::task::spawn_blocking(move || a.sync_voters_here(&voters))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                } else {
+                    match admin::call(
+                        self.rpc(),
+                        h.node,
+                        &AdminReq::SyncVoters { voters },
+                        Duration::from_secs(4),
+                    )
+                    .await
+                    {
+                        Ok(AdminResp::Started) => Ok(()),
+                        Ok(AdminResp::Err(e)) => Err(e),
+                        Ok(other) => Err(format!("unexpected reply {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    }
+                };
+                (h.name, res)
+            }
+        }))
+        .await;
+        let mut updated = Vec::new();
+        let mut unreachable = Vec::new();
+        for (name, res) in results {
+            match res {
+                Ok(()) => updated.push(name),
+                Err(reason) => unreachable.push((name, reason)),
+            }
+        }
+        updated.sort();
+        unreachable.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((updated, unreachable))
     }
 
     /// Drop every copy recorded on a host that is gone for good (its disk

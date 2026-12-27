@@ -934,6 +934,9 @@ enum ClusterCmd {
         #[arg(long, conflicts_with = "learner")]
         offgrid: bool,
     },
+    /// Update `cluster.members` in `node.toml` on every reachable host to
+    /// match the current committed voters, naming any unreachable hosts (#1429).
+    SyncConfigs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2333,11 +2336,17 @@ async fn main() -> Result<()> {
                 host,
                 forget_copies,
             } => {
-                c.post(
-                    "/v1/cluster/remove",
-                    json!({ "host": host, "forget_copies": forget_copies }),
-                )
-                .await?
+                let v = c
+                    .post(
+                        "/v1/cluster/remove",
+                        json!({ "host": host, "forget_copies": forget_copies }),
+                    )
+                    .await?;
+                if !cli.json {
+                    print_cluster_remove(&v);
+                    return Ok(());
+                }
+                v
             }
             ClusterCmd::Role {
                 host,
@@ -2364,6 +2373,14 @@ async fn main() -> Result<()> {
                     json!({ "id": id, "addr": addr, "voter": voter }),
                 )
                 .await?
+            }
+            ClusterCmd::SyncConfigs => {
+                let v = c.post("/v1/cluster/sync-configs", json!({})).await?;
+                if !cli.json {
+                    print_voter_sync(&v);
+                    return Ok(());
+                }
+                v
             }
         },
         Cmd::Reconcile { name, wait } => {
@@ -3301,5 +3318,112 @@ fn print_rules_removed(v: &serde_json::Value) {
             "rules removed (what they held was deleted): {}",
             names.join(", ")
         );
+    }
+}
+
+fn format_voter_sync(v: &serde_json::Value) -> (String, Option<String>) {
+    let mut out = String::new();
+    let updated: Vec<&str> = v["node_toml_updated"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .collect();
+    if !updated.is_empty() {
+        out.push_str(&format!(
+            "updated node.toml on {} hosts: {}\n",
+            updated.len(),
+            updated.join(", ")
+        ));
+    }
+    let unreachable: Vec<String> = v["node_toml_unreachable"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| {
+            let h = x["host"].as_str()?;
+            let r = x["reason"].as_str().unwrap_or("unreachable");
+            Some(format!("{h} ({r})"))
+        })
+        .collect();
+    let warn = if unreachable.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "WARNING: could not update node.toml on {} hosts: {} — update cluster.members in their node.toml manually\n",
+            unreachable.len(),
+            unreachable.join(", ")
+        ))
+    };
+    (out, warn)
+}
+
+fn print_voter_sync(v: &serde_json::Value) {
+    let (out, warn) = format_voter_sync(v);
+    print!("{out}");
+    if let Some(w) = warn {
+        eprint!("{w}");
+    }
+}
+
+fn format_cluster_remove(v: &serde_json::Value) -> (String, Option<String>) {
+    let host = v["removed"].as_str().unwrap_or("");
+    let mut out = match v["forgot_copies"].as_u64() {
+        Some(n) => format!("removed {host} (forgot {n} copies)\n"),
+        None => format!("removed {host}\n"),
+    };
+    let (sync_out, warn) = format_voter_sync(v);
+    out.push_str(&sync_out);
+    (out, warn)
+}
+
+fn print_cluster_remove(v: &serde_json::Value) {
+    let (out, warn) = format_cluster_remove(v);
+    print!("{out}");
+    if let Some(w) = warn {
+        eprint!("{w}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_cluster_remove_and_sync_report_updated_and_unreachable() {
+        let v = json!({
+            "removed": "emu",
+            "forgot_copies": null,
+            "node_toml_updated": ["dodo", "ostrich", "raptor"],
+            "node_toml_unreachable": [
+                { "host": "cassowary", "reason": "peer 10 unreachable" }
+            ]
+        });
+        let (out, warn) = format_cluster_remove(&v);
+        assert!(out.contains("removed emu"), "{out}");
+        assert!(
+            out.contains("updated node.toml on 3 hosts: dodo, ostrich, raptor"),
+            "{out}"
+        );
+        let warn = warn.expect("warning for unreachable host");
+        assert!(warn.contains("cassowary (peer 10 unreachable)"), "{warn}");
+        assert!(warn.contains("update cluster.members"), "{warn}");
+
+        let (sync_out, sync_warn) = format_voter_sync(&v);
+        assert_eq!(
+            sync_out,
+            "updated node.toml on 3 hosts: dodo, ostrich, raptor\n"
+        );
+        assert_eq!(sync_warn, Some(warn));
+
+        let clean = json!({
+            "removed": "kakapo",
+            "forgot_copies": 4,
+            "node_toml_updated": [],
+            "node_toml_unreachable": []
+        });
+        let (out, warn) = format_cluster_remove(&clean);
+        assert!(out.contains("removed kakapo (forgot 4 copies)"), "{out}");
+        assert_eq!(warn, None);
     }
 }

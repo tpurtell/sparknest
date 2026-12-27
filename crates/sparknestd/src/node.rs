@@ -36,6 +36,9 @@ pub struct Tuning {
     /// When control requests move to a peer's LAN standby and back
     /// (ADR-057).
     pub standby: nest_rpc::StandbyConfig,
+    /// Path to this daemon's `node.toml` file, when loaded from disk (used to
+    /// update `cluster.members` on `nest cluster remove`, #1429).
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 impl Default for Tuning {
@@ -59,6 +62,7 @@ impl Default for Tuning {
             recovery_grace: Duration::from_secs(10),
             handoff: nest_raft::HandoffConfig::default(),
             standby: nest_rpc::StandbyConfig::default(),
+            config_path: None,
         }
     }
 }
@@ -478,12 +482,35 @@ impl Node {
                         .collect()
                 };
             let (per_peer, per_fabric) = (cfg.node.lanes.max(1), cfg.node.lanes_fabric);
+            let cfg_for_drift = cfg.clone();
             tokio::spawn(async move {
+                let mut checked_voters = false;
                 loop {
                     let Some(lanes) = l.upgrade() else { return };
                     let mc = m.metrics().membership_config.clone();
                     let voters: std::collections::HashSet<u64> =
                         mc.membership().voter_ids().collect();
+                    if !checked_voters && d.caught_up() && !voters.is_empty() {
+                        let raft_voters: BTreeMap<u64, String> = mc
+                            .membership()
+                            .voter_ids()
+                            .filter_map(|v| {
+                                mc.membership().get_node(&v).map(|n| (v, n.addr.clone()))
+                            })
+                            .collect();
+                        if let Some(diff) =
+                            crate::config::voter_config_drift(&cfg_for_drift, &raft_voters)
+                        {
+                            tracing::warn!(
+                                host = %cfg_for_drift.node.name,
+                                state_dir = %cfg_for_drift.node.state_dir.display(),
+                                %diff,
+                                "node.toml cluster.members differs from committed Raft voters; \
+                                 update node.toml so a full-outage re-found uses the current voters"
+                            );
+                        }
+                        checked_voters = true;
+                    }
                     let records: std::collections::HashMap<
                         nest_types::NodeId,
                         std::net::SocketAddr,
@@ -561,6 +588,11 @@ impl Node {
             .map(|p| p.to_string_lossy().into_owned());
         let placer =
             nest_place::Placer::start(vfs.clone(), cfg.node.name.clone(), mountpoint.clone());
+        if let Some(config_path) = tuning.config_path.clone() {
+            placer.set_sync_voters(Arc::new(move |voters| {
+                crate::config::sync_voters_file(&config_path, voters).map_err(|e| format!("{e:#}"))
+            }));
+        }
         let push = nest_data::push::Push::new(&vfs);
         placer.set_push(&push);
         // Control traffic on the LAN, the fabric the fallback (ADR-068):
