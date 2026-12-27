@@ -43,8 +43,15 @@ switch configuration (`tools/fabric-qos/`).
 ## Install
 
 ```sh
+brew tap tpurtell/local-ai https://github.com/tpurtell/local-ai-tap.git
+brew trust tpurtell/local-ai
 brew install tpurtell/local-ai/sparknest
 ```
+
+The first two lines are needed once. The tap needs its address because its
+repository is not named `homebrew-...`, and Homebrew loads formulae only
+from taps you trust (an older Homebrew without `brew trust` does not need
+that line).
 
 Linux x86_64 and arm64. Binary tarballs are on the releases page. Setup,
 configuration and service units: [`docs/INSTALL.md`](docs/INSTALL.md).

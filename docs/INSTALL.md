@@ -17,8 +17,15 @@ own hosts.
 ## Install
 
 ```sh
+brew tap tpurtell/local-ai https://github.com/tpurtell/local-ai-tap.git
+brew trust tpurtell/local-ai
 brew install tpurtell/local-ai/sparknest
 ```
+
+The first two lines are needed once. The tap needs its address because its
+repository is not named `homebrew-...`, and Homebrew loads formulae only
+from taps you trust (an older Homebrew without `brew trust` does not need
+that line).
 
 Or unpack a release tarball and put `bin/sparknestd` and `bin/nest` on your
 PATH; the tarball's binaries use the system `libibverbs`. For a NAS or
@@ -166,6 +173,11 @@ from sparknest. A snapshot entry is a symlink: `getxattr` follows it to
 the blob.
 
 ## Upgrades
+
+With Homebrew: `brew update && brew upgrade tpurtell/local-ai/sparknest`, once
+the tap is trusted (`brew trust tpurtell/local-ai`); without that, a plain
+`brew upgrade` leaves sparknest out with only a warning. A running daemon
+keeps its old version until it restarts.
 
 Stop every daemon, replace the binaries, start them again. Our metadata
 schema migrates on start. When a release changes the Raft format, the

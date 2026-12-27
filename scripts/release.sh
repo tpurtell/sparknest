@@ -109,6 +109,8 @@ sparknest $version ($commit)
 
 Install with Homebrew (Linux x86_64 and arm64):
 
+    brew tap tpurtell/local-ai https://github.com/tpurtell/local-ai-tap.git
+    brew trust tpurtell/local-ai
     brew install tpurtell/local-ai/sparknest
 
 or unpack a binary tarball; binaries need glibc $GLIBC_CEILING or newer and
