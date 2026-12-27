@@ -277,3 +277,205 @@ fn a_plan_with_a_single_blocking_thread() {
     }
     rt.block_on(async { drop(c) });
 }
+
+#[cfg(debug_assertions)]
+fn live_stores_of(c: &TestCluster, f: FileId) -> Vec<StoreId> {
+    let r = c.node(1).meta.open_reader().unwrap();
+    nest_meta::query::replicas(&r, f)
+        .unwrap()
+        .iter()
+        .filter(|r| r.state == ReplicaState::Live)
+        .map(|r| r.store)
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+async fn set_new_files(c: &TestCluster, host: &str, mode: &str, node: u64) {
+    c.node(1).placer.set_new_files(host, mode).await.unwrap();
+    c.eventually("policy applied", Duration::from_secs(5), |c| {
+        c.node(node).placer.new_files(NodeId(node)).ok()
+            == c.node(1).placer.new_files(NodeId(node)).ok()
+    })
+    .await;
+}
+
+/// A cancel confirmed while `settle_onto` walks the snapshot leaves every
+/// file on its original store: no `MoveLocal` starts and nothing is evicted.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cancelled_download_settle_moves_nothing_after_the_walk() {
+    let c = ready(3).await;
+    let p = c.node(1).placer.clone();
+    let d = c.state_dir(2).join("nvme1");
+    std::fs::create_dir_all(&d).unwrap();
+    let s = p.add_disk("n2", d.to_str().unwrap(), None).await.unwrap();
+    set_new_files(&c, "n2", "n2", 2).await;
+
+    let v2 = &c.node(2).vfs;
+    let hub = v2.mkdir(FileId::ROOT, b"hub", 0o755).await.unwrap().id;
+    let repo = v2.mkdir(hub, b"models--o--m", 0o755).await.unwrap().id;
+    let blobs = v2.mkdir(repo, b"blobs", 0o755).await.unwrap().id;
+    let snaps = v2.mkdir(repo, b"snapshots", 0o755).await.unwrap().id;
+    let snap = v2.mkdir(snaps, b"abc", 0o755).await.unwrap().id;
+    let mut files = Vec::new();
+    for (i, n) in ["a.safetensors", "b.safetensors"].iter().enumerate() {
+        let blob = format!("e{i}");
+        let (a, fh, _) = v2
+            .create(blobs, blob.as_bytes(), 0o644, oflags::WRONLY)
+            .await
+            .unwrap();
+        v2.write(fh, 0, vec![i as u8 + 1; 1 << 20]).await.unwrap();
+        v2.release(fh, None).await;
+        v2.symlink(snap, n.as_bytes(), format!("../../blobs/{blob}").as_bytes())
+            .await
+            .unwrap();
+        files.push(a.id);
+    }
+    for f in &files {
+        c.eventually("stable", Duration::from_secs(5), |c| {
+            c.attr(1, *f)
+                .is_some_and(|x| x.gen_state == GenState::Stable)
+        })
+        .await;
+        assert_eq!(stores_of(&c, *f), [2]);
+    }
+
+    let h = hold(&c, "settle_onto");
+    let id = p.settle_onto_job(
+        NodeId(2),
+        "/hub/models--o--m/snapshots/abc".into(),
+        vec!["a.safetensors".into(), "b.safetensors".into()],
+        s,
+    );
+    let j = cancel_held(&c, id, h).await;
+    assert!(
+        j.error.as_deref().is_some_and(|e| e.contains("cancelled")),
+        "{j:?}"
+    );
+    assert!(j.host_jobs().is_empty(), "{j:?}");
+    c.converge().await;
+    for f in &files {
+        assert_eq!(stores_of(&c, *f), [2], "{j:?}");
+    }
+}
+
+/// A cancel confirmed while `settle_onto` already has a `MoveLocal` running
+/// reaches that host job via `host_jobs`, stops it from evicting the copy in
+/// flight, skips later source stores, and deregisters `host_jobs`.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cancelled_download_settle_cancels_an_in_flight_move_via_host_jobs() {
+    let c = ready(3).await;
+    let p = c.node(1).placer.clone();
+    let d2 = c.state_dir(2).join("nvme1");
+    let d3 = c.state_dir(2).join("nvme2");
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::create_dir_all(&d3).unwrap();
+    let s2 = p.add_disk("n2", d2.to_str().unwrap(), None).await.unwrap();
+    let s3 = p.add_disk("n2", d3.to_str().unwrap(), None).await.unwrap();
+
+    let v2 = &c.node(2).vfs;
+    let hub = v2.mkdir(FileId::ROOT, b"hub", 0o755).await.unwrap().id;
+    let repo = v2.mkdir(hub, b"models--o--m", 0o755).await.unwrap().id;
+    let blobs = v2.mkdir(repo, b"blobs", 0o755).await.unwrap().id;
+    let snaps = v2.mkdir(repo, b"snapshots", 0o755).await.unwrap().id;
+    let snap = v2.mkdir(snaps, b"abc", 0o755).await.unwrap().id;
+
+    // One file on n2's primary disk (moves first because StoreId(2) < s3).
+    set_new_files(&c, "n2", "n2", 2).await;
+    let (a0, fh, _) = v2
+        .create(blobs, b"e0", 0o644, oflags::WRONLY)
+        .await
+        .unwrap();
+    v2.write(fh, 0, vec![1u8; 1 << 20]).await.unwrap();
+    v2.release(fh, None).await;
+    v2.symlink(snap, b"f0.safetensors", b"../../blobs/e0")
+        .await
+        .unwrap();
+
+    // Two files on n2's third disk s3 (would be moved in a second MoveLocal).
+    set_new_files(&c, "n2", "n2 (D3)", 2).await;
+    let mut on_s3 = Vec::new();
+    for (i, n) in ["f1.safetensors", "f2.safetensors"].iter().enumerate() {
+        let blob = format!("e{}", i + 1);
+        let (a, fh, _) = v2
+            .create(blobs, blob.as_bytes(), 0o644, oflags::WRONLY)
+            .await
+            .unwrap();
+        v2.write(fh, 0, vec![i as u8 + 2; 1 << 20]).await.unwrap();
+        v2.release(fh, None).await;
+        v2.symlink(snap, n.as_bytes(), format!("../../blobs/{blob}").as_bytes())
+            .await
+            .unwrap();
+        on_s3.push(a.id);
+    }
+
+    for f in std::iter::once(a0.id).chain(on_s3.iter().copied()) {
+        c.eventually("stable", Duration::from_secs(5), |c| {
+            c.attr(1, f)
+                .is_some_and(|x| x.gen_state == GenState::Stable)
+        })
+        .await;
+    }
+    assert_eq!(stores_of(&c, a0.id), [2]);
+    for f in &on_s3 {
+        assert_eq!(stores_of(&c, *f), [s3.0]);
+    }
+
+    // Pause the first MoveLocal while copying a0 onto s2 (before eviction).
+    let (there, is_there) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    *c.node(2)
+        .data
+        .disk(s2)
+        .unwrap()
+        .store
+        .after_rename
+        .0
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        there.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+
+    let id = p.settle_onto_job(
+        NodeId(2),
+        "/hub/models--o--m/snapshots/abc".into(),
+        vec![
+            "f0.safetensors".into(),
+            "f1.safetensors".into(),
+            "f2.safetensors".into(),
+        ],
+        s2,
+    );
+    held(is_there).await;
+
+    // While MoveLocal is active on n2, it must be tracked in host_jobs.
+    let active = p.job(id).unwrap();
+    assert_eq!(active.host_jobs().len(), 1, "{active:?}");
+    assert_eq!(active.host_jobs()[0].0, NodeId(2), "{active:?}");
+
+    p.cancel_job(id).await.unwrap();
+    drop(go_on);
+
+    let j = wait_job(&c, id).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    c.converge().await;
+
+    assert!(j.cancelled, "{j:?}");
+    assert!(
+        j.error.as_deref().is_some_and(|e| e.contains("cancelled")),
+        "{j:?}"
+    );
+    assert!(j.host_jobs().is_empty(), "{j:?}");
+    // The copy in flight was cancelled before evicting its original on D1.
+    assert!(
+        live_stores_of(&c, a0.id).contains(&StoreId(2)),
+        "expected StoreId(2) to keep a0 after cancel, got {:?}",
+        live_stores_of(&c, a0.id)
+    );
+    // The second source store's MoveLocal never started.
+    for f in &on_s3 {
+        assert_eq!(stores_of(&c, *f), [s3.0], "{j:?}");
+    }
+}

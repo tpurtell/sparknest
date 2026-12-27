@@ -83,6 +83,12 @@ pub struct ClusterJob {
 }
 
 impl ClusterJob {
+    /// Active node-side host jobs tracked under this cluster job.
+    #[doc(hidden)]
+    pub fn host_jobs(&self) -> &[(NodeId, u64)] {
+        &self.host_jobs
+    }
+
     // Evictions and skips are recorded only after their outcome is known.
     // Only a copy still in flight can leave a plan host unfinished.
     fn plan_host(&mut self, name: String) -> &mut JobProgress {
@@ -222,6 +228,40 @@ fn cancelled(job: &Mutex<ClusterJob>) -> NestResult<()> {
         return Err(stopped());
     }
     Ok(())
+}
+
+/// Registers a node-side operation in `ClusterJob::host_jobs` while it is
+/// active and deregisters it on drop (normal return, error, cancel, panic,
+/// or task abort).
+struct HostJobGuard<'a> {
+    job: &'a Mutex<ClusterJob>,
+    entry: (NodeId, u64),
+}
+
+impl<'a> HostJobGuard<'a> {
+    fn register(job: &'a Mutex<ClusterJob>, node: NodeId, hid: u64) -> NestResult<Self> {
+        let mut j = job.lock();
+        if j.cancelled {
+            return Err(stopped());
+        }
+        // Known before it starts, so a cancel reaches it whatever becomes
+        // of the answer. Under the lock that found it not cancelled: one
+        // that comes later finds it in the list.
+        j.host_jobs.push((node, hid));
+        Ok(Self {
+            job,
+            entry: (node, hid),
+        })
+    }
+}
+
+impl Drop for HostJobGuard<'_> {
+    fn drop(&mut self) {
+        let mut j = self.job.lock();
+        if let Some(pos) = j.host_jobs.iter().rposition(|x| *x == self.entry) {
+            j.host_jobs.swap_remove(pos);
+        }
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -2679,7 +2719,7 @@ impl Placer {
             }
             let mut running: Vec<Running> = Vec::new();
             // Moves onto disks, each one fetch's files (ADR-075).
-            let mut moves: Vec<tokio::task::JoinHandle<Vec<String>>> = Vec::new();
+            let mut moves: Vec<tokio::task::JoinHandle<NestResult<Vec<String>>>> = Vec::new();
             let snap_ns = format!(
                 "{}/{}/snapshots/{}",
                 hub.trim_end_matches('/'),
@@ -2698,6 +2738,7 @@ impl Placer {
                     break;
                 }
                 while running.len() < in_flight
+                    && !job.lock().cancelled
                     && let Some((h, files)) = sched.next_batch()
                 {
                     match me
@@ -2720,10 +2761,16 @@ impl Placer {
                         }
                     }
                 }
+                if job.lock().cancelled {
+                    continue;
+                }
                 if running.is_empty() && sched.is_empty() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if job.lock().cancelled {
+                    continue;
+                }
                 let mut still = Vec::new();
                 for mut r in running.drain(..) {
                     let name = sched.hosts[r.host].name.clone();
@@ -2779,10 +2826,12 @@ impl Placer {
                     // put them (ADR-075, ADR-077).
                     if let Some(to) = onto[r.host]
                         && !landed.is_empty()
+                        && !job.lock().cancelled
                     {
-                        let (me, node, dir) = (me.clone(), nodes[r.host], snap_ns.clone());
+                        let (me, node, dir, job) =
+                            (me.clone(), nodes[r.host], snap_ns.clone(), job.clone());
                         moves.push(tokio::spawn(async move {
-                            me.settle_onto(node, &dir, landed, to).await
+                            me.settle_onto(Some(&job), node, &dir, landed, to).await
                         }));
                     }
                 }
@@ -2815,7 +2864,12 @@ impl Placer {
             }
             let mut unmoved = Vec::new();
             for m in moves {
-                unmoved.extend(m.await.unwrap_or_default());
+                match m.await {
+                    Ok(Ok(u)) => unmoved.extend(u),
+                    Ok(Err(e)) if e == stopped() => {}
+                    Ok(Err(e)) => unmoved.push(e.to_string()),
+                    Err(e) => tracing::warn!(error = %e, "settling downloaded files failed"),
+                }
             }
             // The branch's ref, once its snapshot exists: written up front, a
             // download that fetched nothing (cancelled, every file failed)
@@ -2923,36 +2977,42 @@ impl Placer {
                 }
             }
             if let Some(old) = replace_old {
-                // hf answers success when it finds nothing to remove; its
-                // count says whether the revision went.
-                let target = format!(
-                    "{}{repo}@{old}",
-                    if kind.starts_with("dataset") {
-                        "hf-dataset:"
-                    } else {
-                        "hf:"
-                    }
-                );
-                let rm = match crate::hfimport::find_hf() {
-                    Some(hf) => crate::hfimport::remove(&hf, &mount_hub, &[target], false)
-                        .await
-                        .and_then(|v| match v["revisions_deleted"].as_u64() {
-                            Some(n) if n > 0 => Ok(v),
-                            _ => Err(NestError::Invalid(format!("hf removed nothing: {v}"))),
-                        }),
-                    None => Err(NestError::Invalid(
-                        "hf is not installed on this host".into(),
-                    )),
-                };
-                update_notes.push(match rm {
-                    Ok(v) => format!(
-                        "removed the previous revision {old:.7} ({} freed)",
-                        v["freed"].as_str().unwrap_or("?")
-                    ),
-                    Err(e) => format!(
-                        "the previous revision {old:.7} is still here ({e}); Tidy hub or `nest hf rm` removes it"
-                    ),
-                });
+                if job.lock().cancelled {
+                    update_notes.push(format!(
+                        "the previous revision {old:.7} is still here (cancelled); Tidy hub or `nest hf rm` removes it"
+                    ));
+                } else {
+                    // hf answers success when it finds nothing to remove; its
+                    // count says whether the revision went.
+                    let target = format!(
+                        "{}{repo}@{old}",
+                        if kind.starts_with("dataset") {
+                            "hf-dataset:"
+                        } else {
+                            "hf:"
+                        }
+                    );
+                    let rm = match crate::hfimport::find_hf() {
+                        Some(hf) => crate::hfimport::remove(&hf, &mount_hub, &[target], false)
+                            .await
+                            .and_then(|v| match v["revisions_deleted"].as_u64() {
+                                Some(n) if n > 0 => Ok(v),
+                                _ => Err(NestError::Invalid(format!("hf removed nothing: {v}"))),
+                            }),
+                        None => Err(NestError::Invalid(
+                            "hf is not installed on this host".into(),
+                        )),
+                    };
+                    update_notes.push(match rm {
+                        Ok(v) => format!(
+                            "removed the previous revision {old:.7} ({} freed)",
+                            v["freed"].as_str().unwrap_or("?")
+                        ),
+                        Err(e) => format!(
+                            "the previous revision {old:.7} is still here ({e}); Tidy hub or `nest hf rm` removes it"
+                        ),
+                    });
+                }
             }
             let mut j = job.lock();
             j.notes.append(&mut update_notes);
@@ -2989,15 +3049,21 @@ impl Placer {
 
     /// Move freshly fetched files of a snapshot (`dir`, a namespace path)
     /// onto `node`'s store `to` from whichever of its other stores they
-    /// landed on (ADR-075, ADR-077). Returns the files that could not be
-    /// moved (they stay where they are).
+    /// landed on (ADR-075, ADR-077). When `job` is given, cancelling it
+    /// stops after the walk and before each `MoveLocal`, and cancels any
+    /// `MoveLocal` already in flight. Returns the files that could not be
+    /// moved (they stay where they are), or `Err` when `job` was cancelled.
     pub async fn settle_onto(
         self: &Arc<Self>,
+        job: Option<&Mutex<ClusterJob>>,
         node: NodeId,
         dir: &str,
         names: Vec<String>,
         to: StoreId,
-    ) -> Vec<String> {
+    ) -> NestResult<Vec<String>> {
+        if let Some(job) = job {
+            cancelled(job)?;
+        }
         let (dir, wanted) = (dir.to_string(), names.clone());
         let found = self.vfs.data().walk(move |c| {
             let mut unmoved = Vec::new();
@@ -3031,25 +3097,61 @@ impl Placer {
             }
             Ok((by_from, unmoved))
         });
-        let Ok((by_from, mut unmoved)) = found.await else {
-            return names;
+        let found = found.await;
+        if let Some(job) = job {
+            cancelled(job)?;
+        }
+        let Ok((by_from, mut unmoved)) = found else {
+            return Ok(names);
         };
         for (from, files) in by_from {
-            unmoved.extend(self.move_on(node, files, from, to).await);
+            if let Some(job) = job {
+                cancelled(job)?;
+            }
+            unmoved.extend(self.move_on(job, node, files, from, to).await?);
         }
-        unmoved
+        Ok(unmoved)
     }
 
-    /// One `MoveLocal` on `node`, waited for; the files not moved.
+    /// Run `settle_onto` as a cancellable `"hf download ..."` cluster job,
+    /// returning its job id (for tests driving cancellation through
+    /// `cancel_job`).
+    #[doc(hidden)]
+    pub fn settle_onto_job(
+        self: &Arc<Self>,
+        node: NodeId,
+        dir: String,
+        names: Vec<String>,
+        to: StoreId,
+    ) -> u64 {
+        let (id, job) = self.new_job(format!("hf download settle {dir}"));
+        let me = self.clone();
+        tokio::spawn(async move {
+            let r = me.settle_onto(Some(&job), node, &dir, names, to).await;
+            let mut j = job.lock();
+            j.finished = true;
+            j.finished_ms = Some(now_ms());
+            j.error = r.err().map(|e| e.to_string());
+        });
+        id
+    }
+
+    /// One `MoveLocal` on `node`, waited for; the files not moved, or `Err`
+    /// when `job` was cancelled.
     async fn move_on(
         &self,
+        job: Option<&Mutex<ClusterJob>>,
         node: NodeId,
         files: Vec<(FileId, u64)>,
         from: StoreId,
         to: StoreId,
-    ) -> Vec<String> {
+    ) -> NestResult<Vec<String>> {
         let mut unmoved = Vec::new();
         let hid = rand::random::<u64>();
+        let _guard = match job {
+            Some(job) => Some(HostJobGuard::register(job, node, hid)?),
+            None => None,
+        };
         let started = admin::call(
             self.rpc(),
             node,
@@ -3062,13 +3164,35 @@ impl Placer {
             Duration::from_secs(30),
         )
         .await;
+        let is_cancelled = || job.is_some_and(|j| j.lock().cancelled);
+        if started.is_err() || is_cancelled() {
+            // Cancelled while this host was starting: tell it too. Or no
+            // answer: it may have started all the same, watched by nobody.
+            let _ = admin::call(
+                self.rpc(),
+                node,
+                &AdminReq::CancelJob { job: hid },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
         if let Err(e) = started {
+            if is_cancelled() {
+                return Err(stopped());
+            }
             tracing::warn!(error = %e, store = to.0, "moving downloaded files onto the disk");
             unmoved.extend(files.iter().map(|(f, _)| format!("file {}", f.0)));
-            return unmoved;
+            return Ok(unmoved);
         }
+        let mut misses = 0u32;
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let wait = if is_cancelled() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(500)
+            };
+            tokio::time::sleep(wait).await;
+            let cancelled_now = is_cancelled();
             match admin::call(
                 self.rpc(),
                 node,
@@ -3078,14 +3202,43 @@ impl Placer {
             .await
             {
                 Ok(AdminResp::Job(p)) if p.finished => {
+                    if cancelled_now || is_cancelled() || p.cancelled {
+                        return Err(stopped());
+                    }
                     for (f, why) in p.failed {
                         tracing::warn!(file = f.0, error = %why, "downloaded file not moved onto its disk");
                         unmoved.push(format!("file {}", f.0));
                     }
-                    return unmoved;
+                    return Ok(unmoved);
+                }
+                Ok(AdminResp::Job(p)) => {
+                    misses = 0;
+                    if (cancelled_now || is_cancelled()) && !p.cancelled {
+                        let _ = admin::call(
+                            self.rpc(),
+                            node,
+                            &AdminReq::CancelJob { job: hid },
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    }
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "polling a move onto a disk"),
+                Err(NestError::Io(e)) if e.starts_with("no job ") => {
+                    tracing::warn!(node = node.0, job = hid, error = %e, "move onto disk lost on host");
+                    if cancelled_now || is_cancelled() {
+                        return Err(stopped());
+                    }
+                    unmoved.extend(files.iter().map(|(f, _)| format!("file {}", f.0)));
+                    return Ok(unmoved);
+                }
+                Err(e) => {
+                    misses += 1;
+                    tracing::warn!(error = %e, "polling a move onto a disk");
+                    if (cancelled_now || is_cancelled()) && misses >= 3 {
+                        return Err(stopped());
+                    }
+                }
             }
         }
     }
@@ -4972,5 +5125,50 @@ mod tests {
             say(&[("n1", Some((2, &mixed)))]).await,
             "copies removed before it stopped: at least 2 on n1"
         );
+    }
+
+    #[tokio::test]
+    async fn host_job_guard_deregisters_on_drop_panic_and_abort() {
+        let job = Arc::new(Mutex::new(ClusterJob::default()));
+        {
+            let _a = HostJobGuard::register(&job, NodeId(2), 11).unwrap();
+            let _b = HostJobGuard::register(&job, NodeId(3), 22).unwrap();
+            assert_eq!(job.lock().host_jobs, vec![(NodeId(2), 11), (NodeId(3), 22)]);
+            drop(_a);
+            assert_eq!(job.lock().host_jobs, vec![(NodeId(3), 22)]);
+        }
+        assert!(job.lock().host_jobs.is_empty());
+
+        // Panic unwind still deregisters.
+        let job_panic = job.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = HostJobGuard::register(&job_panic, NodeId(4), 33).unwrap();
+            assert_eq!(job_panic.lock().host_jobs, vec![(NodeId(4), 33)]);
+            panic!("simulated panic");
+        }));
+        assert!(caught.is_err());
+        assert!(job.lock().host_jobs.is_empty());
+
+        // Aborted async task still deregisters.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let job_abort = job.clone();
+        let handle = tokio::spawn(async move {
+            let _g = HostJobGuard::register(&job_abort, NodeId(5), 44).unwrap();
+            let _ = entered_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        entered_rx.await.unwrap();
+        assert_eq!(job.lock().host_jobs, vec![(NodeId(5), 44)]);
+        handle.abort();
+        let _ = handle.await;
+        assert!(job.lock().host_jobs.is_empty());
+
+        // Cancelled job refuses registration without modifying host_jobs.
+        job.lock().cancelled = true;
+        assert_eq!(
+            HostJobGuard::register(&job, NodeId(6), 55).err(),
+            Some(stopped())
+        );
+        assert!(job.lock().host_jobs.is_empty());
     }
 }

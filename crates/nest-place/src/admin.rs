@@ -413,11 +413,59 @@ fn together(files: &[(FileId, u64)]) -> Vec<&[(FileId, u64)]> {
     out
 }
 
+#[derive(Default)]
+struct AdminJobs {
+    active: HashMap<u64, Arc<Mutex<JobProgress>>>,
+    /// Job ids cancelled before their start request reached this host, so a
+    /// racing start sees the cancel and does nothing.
+    cancelled_early: std::collections::VecDeque<u64>,
+}
+
+impl AdminJobs {
+    const MAX_EARLY_CANCELS: usize = 256;
+
+    /// Register a node-side job. Returns `true` if a `CancelJob` for this id
+    /// already arrived before the start request (the job is marked cancelled
+    /// and finished so the caller starts nothing).
+    fn register(&mut self, job: u64, progress: Arc<Mutex<JobProgress>>) -> bool {
+        if self.active.len() > 256 {
+            self.active.retain(|_, p| !p.lock().finished);
+        }
+        if let Some(pos) = self.cancelled_early.iter().position(|&id| id == job) {
+            self.cancelled_early.remove(pos);
+            let mut p = progress.lock();
+            p.cancelled = true;
+            p.finished = true;
+            drop(p);
+            self.active.insert(job, progress);
+            return true;
+        }
+        self.active.insert(job, progress);
+        false
+    }
+
+    /// Cancel `job` if present; otherwise remember its id so a racing start
+    /// sees the cancel immediately. Returns whether `job` was already active.
+    fn cancel(&mut self, job: u64) -> bool {
+        if let Some(p) = self.active.get(&job) {
+            p.lock().cancelled = true;
+            return true;
+        }
+        if !self.cancelled_early.contains(&job) {
+            if self.cancelled_early.len() >= Self::MAX_EARLY_CANCELS {
+                self.cancelled_early.pop_front();
+            }
+            self.cancelled_early.push_back(job);
+        }
+        false
+    }
+}
+
 pub struct Admin {
     pub(crate) vfs: Arc<Vfs>,
     pub(crate) name: String,
     pub(crate) mountpoint: Option<String>,
-    jobs: Mutex<HashMap<u64, Arc<Mutex<JobProgress>>>>,
+    jobs: Mutex<AdminJobs>,
     /// Per replication job, a counter per file in flight: bytes landed so
     /// far, summed into `partial_bytes` when the status is read.
     copying: Mutex<HashMap<u64, Vec<std::sync::Weak<AtomicU64>>>>,
@@ -457,7 +505,7 @@ impl Admin {
             vfs,
             name,
             mountpoint,
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(AdminJobs::default()),
             copying: Mutex::new(HashMap::new()),
             placer: std::sync::OnceLock::new(),
             push: std::sync::OnceLock::new(),
@@ -720,7 +768,9 @@ impl Admin {
             total_bytes: files.iter().map(|(_, s)| s).sum(),
             ..Default::default()
         }));
-        self.jobs.lock().insert(job, progress.clone());
+        if self.jobs.lock().register(job, progress.clone()) {
+            return;
+        }
         let vfs = self.vfs.clone();
         tokio::spawn(async move {
             let d = vfs.data().clone();
@@ -755,7 +805,14 @@ impl Admin {
                         if progress.lock().cancelled {
                             return (f, size, None);
                         }
-                        (f, size, Some(vfs.move_between(f, from, dst).await))
+                        match vfs
+                            .move_between_until(f, from, dst, || progress.lock().cancelled)
+                            .await
+                        {
+                            Ok(Some(n)) => (f, size, Some(Ok(n))),
+                            Ok(None) => (f, size, None),
+                            Err(e) => (f, size, Some(Err(e))),
+                        }
                     }
                 })
                 .buffer_unordered(8)
@@ -790,12 +847,12 @@ impl Admin {
         }));
         {
             let mut jobs = self.jobs.lock();
-            if jobs.len() > 256 {
-                jobs.retain(|_, p| !p.lock().finished);
-                let live: std::collections::HashSet<u64> = jobs.keys().copied().collect();
-                self.copying.lock().retain(|j, _| live.contains(j));
+            let early = jobs.register(job, progress.clone());
+            let live: std::collections::HashSet<u64> = jobs.active.keys().copied().collect();
+            self.copying.lock().retain(|j, _| live.contains(j));
+            if early {
+                return;
             }
-            jobs.insert(job, progress.clone());
         }
         let vfs = self.vfs.clone();
         let me = self.clone();
@@ -937,7 +994,7 @@ impl Admin {
     /// Job `job`'s progress as reported: with `partial_bytes`, the bytes
     /// its files in flight have landed so far.
     fn job_status(&self, job: u64) -> Option<JobProgress> {
-        let mut p = self.jobs.lock().get(&job)?.lock().clone();
+        let mut p = self.jobs.lock().active.get(&job)?.lock().clone();
         if let Some(c) = self.copying.lock().get_mut(&job) {
             c.retain(|w| w.strong_count() > 0);
             p.partial_bytes = c
@@ -968,7 +1025,7 @@ impl Admin {
 
     fn track_job(&self, job: u64) -> Arc<Mutex<JobProgress>> {
         let p = Arc::new(Mutex::new(JobProgress::default()));
-        self.jobs.lock().insert(job, p.clone());
+        self.jobs.lock().register(job, p.clone());
         p
     }
 
@@ -1248,13 +1305,13 @@ impl Handler for AdminService {
                         Err(e) => AdminResp::Err(e.to_string()),
                     }
                 }
-                AdminReq::CancelJob { job } => match a.jobs.lock().get(&job) {
-                    Some(p) => {
-                        p.lock().cancelled = true;
+                AdminReq::CancelJob { job } => {
+                    if a.jobs.lock().cancel(job) {
                         AdminResp::Started
+                    } else {
+                        AdminResp::Err(format!("no job {job}"))
                     }
-                    None => AdminResp::Err(format!("no job {job}")),
-                },
+                }
                 AdminReq::EvictExact { files, store } => {
                     let mut removed = 0;
                     let mut refused = Vec::new();
@@ -1385,5 +1442,29 @@ mod tests {
         assert!(lens(&[]).is_empty());
         assert_eq!(lens(&sizes(600, 1)), [256, 256, 88]);
         assert_eq!(lens(&sizes(9, TOGETHER_MAX)), [8, 1]);
+    }
+
+    #[test]
+    fn early_cancel_stops_a_racing_job_before_it_starts() {
+        let mut jobs = AdminJobs::default();
+        assert!(!jobs.cancel(42));
+        let p = Arc::new(Mutex::new(JobProgress {
+            total_files: 3,
+            ..Default::default()
+        }));
+        assert!(jobs.register(42, p.clone()));
+        assert!(p.lock().cancelled);
+        assert!(p.lock().finished);
+        // Active jobs still cancel normally.
+        let live = Arc::new(Mutex::new(JobProgress::default()));
+        assert!(!jobs.register(99, live.clone()));
+        assert!(jobs.cancel(99));
+        assert!(live.lock().cancelled);
+        assert!(!live.lock().finished);
+        // Tombstone list stays bounded.
+        for id in 1000..1500 {
+            assert!(!jobs.cancel(id));
+        }
+        assert_eq!(jobs.cancelled_early.len(), AdminJobs::MAX_EARLY_CANCELS);
     }
 }

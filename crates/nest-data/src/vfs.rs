@@ -4785,16 +4785,37 @@ impl Vfs {
         from: nest_types::StoreId,
         to: nest_types::StoreId,
     ) -> NestResult<u64> {
+        self.move_between_until(file, from, to, || false)
+            .await
+            .map(|n| n.unwrap_or(0))
+    }
+
+    /// `move_between`, stopping without removing `from`'s copy if `stop()`
+    /// becomes true before the copy or before its eviction. Returns `Ok(None)`
+    /// when stopped.
+    pub async fn move_between_until(
+        &self,
+        file: FileId,
+        from: nest_types::StoreId,
+        to: nest_types::StoreId,
+        stop: impl Fn() -> bool,
+    ) -> NestResult<Option<u64>> {
         if from.host() != Some(self.me()) || to.host() != Some(self.me()) {
             return Err(NestError::Invalid("both stores must be this host's".into()));
         }
         let a = self.raw_attr(file)?;
         if !self.q(|c| query::has_live_replica(c, file, a.generation, from))? {
-            return Ok(0);
+            return Ok(Some(0));
+        }
+        if stop() {
+            return Ok(None);
         }
         let n = self.replicate_into(file, to).await?;
+        if stop() {
+            return Ok(None);
+        }
         self.evict_generation(file, a.generation, from).await?;
-        Ok(n)
+        Ok(Some(n))
     }
 
     // ------------------------------------------------------------ misc
