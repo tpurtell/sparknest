@@ -26,8 +26,13 @@ The settings live in the NIC, so a reboot or NIC reset loses them. persist
 installs a root-owned copy of this script in /usr/local/sbin and a oneshot
 unit, sparknest-fabric-qos.service, that runs `boot` after the network is
 up: for each fabric NIC with saved state, it does nothing if the NIC is
-tuned, reapplies if it is back at its saved original, and otherwise refuses
-(and fails the unit) rather than overwrite a state it does not know.
+tuned, reapplies if every setting matches either our policy or its saved
+original (handling dual-function ports that share PFC, receive buffer, and
+pause registers across PCIe functions, such as enP2p1s0f0np0 and enp1s0f0np0,
+as well as reruns after an interrupted apply), and otherwise refuses (and
+fails the unit) rather than overwrite a foreign state it does not know.
+Reverting an individual field back to its saved original will be overwritten
+at the next run; use `rollback` to undo.
 Needs mlnx_qos (mlnx-tools), dcb (iproute2) and ethtool. Run it as root
 (agent-sudo) only with no load running: changing a NIC's buffers drops the
 link for a moment.
@@ -63,6 +68,10 @@ DSCP_PRIO = {18: 2, 26: 3, 48: 6}
 PFC = "0,0,1,1,0,0,0,0"
 # Lossy traffic in buffer 0, SparkNest's class in 1, the engine's in 2.
 PRIO2BUFFER = "0,0,1,2,0,0,0,0"
+TUNED_TRUST = "dscp"
+TUNED_PFC = PFC.split(",")
+TUNED_BUFFERS = PRIO2BUFFER.split(",")
+TUNED_PAUSE = {"autoneg": "off", "rx": "off", "tx": "off"}
 
 
 def run(*argv):
@@ -98,30 +107,71 @@ def fabric_ports():
 def state(netdev):
     text = run("mlnx_qos", "-i", netdev)
 
-    def field(pattern):
-        m = re.search(pattern, text, re.M)
+    def field(src, pattern, cmd):
+        m = re.search(pattern, src, re.M)
         if not m:
-            raise SystemExit(f"{netdev}: unexpected mlnx_qos output ({pattern})")
+            raise SystemExit(f"{netdev}: unexpected {cmd} output ({pattern})")
         return m.group(1)
 
     pause = run("ethtool", "-a", netdev)
     return {
         "netdev": netdev,
         "dcbx_os": "DCBX mode: OS controlled" in text,
-        "trust": field(r"^Priority trust state: (pcp|dscp)$"),
-        "pfc": field(r"^\s*enabled\s+([01](?:\s+[01]){7})\s*$").split(),
-        "buffers": field(r"^\s*buffer\s+([0-7](?:\s+[0-7]){7})\s*$").split(),
-        "sizes": field(r"^Receive buffer size \(bytes\): ([0-9,]+)").rstrip(",").split(","),
+        "trust": field(text, r"^Priority trust state: (pcp|dscp)$", "mlnx_qos"),
+        "pfc": field(text, r"^\s*enabled\s+([01](?:\s+[01]){7})\s*$", "mlnx_qos").split(),
+        "buffers": field(text, r"^\s*buffer\s+([0-7](?:\s+[0-7]){7})\s*$", "mlnx_qos").split(),
+        "sizes": field(text, r"^Receive buffer size \(bytes\): ([0-9,]+)", "mlnx_qos").rstrip(",").split(","),
         "app": json.loads(run("dcb", "-j", "-N", "app", "show", "dev", netdev) or "{}"),
-        "pause": {k: re.search(rf"^{label}:\s+(on|off)", pause, re.M).group(1)
+        "pause": {k: field(pause, rf"^{label}:\s+(on|off)", "ethtool")
                   for k, label in (("autoneg", "Autonegotiate"), ("rx", "RX"), ("tx", "TX"))},
     }
+
+
+def _parse_int(v):
+    if isinstance(v, bool):
+        raise ValueError(f"invalid integer {v!r}")
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and v.isascii() and v.isdecimal():
+        return int(v)
+    raise ValueError(f"invalid integer {v!r}")
+
+
+def parse_sizes(raw):
+    """Parse an 8-element receive buffer size list into non-negative ints."""
+    if not isinstance(raw, list) or len(raw) != 8:
+        raise ValueError(f"expected 8 buffer sizes, got {raw!r}")
+    out = []
+    for v in raw:
+        n = _parse_int(v)
+        if n < 0:
+            raise ValueError(f"negative buffer size {v!r}")
+        out.append(n)
+    return out
 
 
 def dscp_prio(s):
     """{dscp: priority} from `dcb -j app show`; newer iproute2 adds a third
     field (the selector's name) to each entry."""
-    return {int(e[0]): int(e[1]) for e in s["app"].get("dscp_prio", [])}
+    app = s.get("app")
+    if not isinstance(app, dict):
+        raise ValueError("app must be a dict")
+    entries = app.get("dscp_prio", [])
+    if not isinstance(entries, list):
+        raise ValueError("app.dscp_prio must be a list")
+    out = {}
+    for e in entries:
+        if not isinstance(e, (list, tuple)) or len(e) not in (2, 3):
+            raise ValueError(f"invalid dscp_prio entry: {e!r}")
+        if len(e) == 3 and not isinstance(e[2], str):
+            raise ValueError(f"invalid dscp_prio selector flag: {e!r}")
+        d, p = _parse_int(e[0]), _parse_int(e[1])
+        if not (0 <= d <= 63 and 0 <= p <= 7):
+            raise ValueError(f"out-of-range dscp_prio entry: {e!r}")
+        if d in out and out[d] != p:
+            raise ValueError(f"conflicting dscp_prio entries for DSCP {d}: {out[d]} vs {p}")
+        out[d] = p
+    return out
 
 
 def mutate(dry, *argv):
@@ -130,19 +180,105 @@ def mutate(dry, *argv):
         run(*argv)
 
 
+def sizes_tuned(sizes):
+    """Three equal positive receive buffers (lossy, SparkNest, engine), rest 0."""
+    return (len(sizes) == 8
+            and sizes[0] == sizes[1] == sizes[2] > 0
+            and sizes[3:] == [0, 0, 0, 0, 0])
+
+
+def policy_mismatches(now, saved=None):
+    """Return {field: detail} for fields in `now` that do not match our tuned
+    policy (or, when `saved` is given, neither our tuned policy nor `saved`).
+
+    Both `check` (via `tuned`) and `boot` use this single rule so they always
+    agree on what counts as tuned. For saved buffer sizes, compare which
+    buffers are in use so NIC firmware default-size changes still match while
+    foreign buffer splits are refused.
+    """
+    bad = {}
+
+    if now.get("dcbx_os") is not True:
+        bad["dcbx_os"] = repr(now.get("dcbx_os"))
+
+    trust = now.get("trust")
+    if trust != TUNED_TRUST and (saved is None or trust != saved["trust"]):
+        bad["trust"] = repr(trust)
+
+    pfc = now.get("pfc")
+    if pfc != TUNED_PFC and (saved is None or pfc != saved["pfc"]):
+        bad["pfc"] = ("".join(pfc) if isinstance(pfc, list) and all(isinstance(v, str) for v in pfc)
+                      else repr(pfc))
+
+    buffers = now.get("buffers")
+    if buffers != TUNED_BUFFERS and (saved is None or buffers != saved["buffers"]):
+        bad["buffers"] = ("".join(buffers) if isinstance(buffers, list) and all(isinstance(v, str) for v in buffers)
+                          else repr(buffers))
+
+    try:
+        now_sizes = parse_sizes(now.get("sizes"))
+    except ValueError as e:
+        bad["sizes"] = str(e)
+    else:
+        saved_ok = (saved is not None
+                    and [n > 0 for n in now_sizes] == [n > 0 for n in parse_sizes(saved["sizes"])])
+        if not sizes_tuned(now_sizes) and not saved_ok:
+            bad["sizes"] = ",".join(map(str, now_sizes))
+
+    pause = now.get("pause")
+    if pause != TUNED_PAUSE and (saved is None or pause != saved["pause"]):
+        bad["pause"] = (f"autoneg={pause['autoneg']},rx={pause['rx']},tx={pause['tx']}"
+                        if isinstance(pause, dict) and set(pause) == {"autoneg", "rx", "tx"}
+                        else repr(pause))
+
+    try:
+        now_dscp = dscp_prio(now)
+    except ValueError as e:
+        bad["dscp_prio"] = str(e)
+    else:
+        saved_dscp = dscp_prio(saved) if saved is not None else None
+        bad_dscps = [
+            f"{d}->{now_dscp.get(d, 0)}"
+            for d in range(64)
+            if now_dscp.get(d, 0) != DSCP_PRIO.get(d, 0)
+            and (saved_dscp is None or now_dscp.get(d, 0) != saved_dscp.get(d, 0))
+        ]
+        if bad_dscps:
+            bad["dscp_prio"] = ",".join(bad_dscps)
+
+    return bad
+
+
 def tuned(s):
-    mapped = dscp_prio(s)
-    return (s["trust"] == "dscp" and s["pfc"] == PFC.split(",")
-            and all(mapped.get(d, 0) == DSCP_PRIO.get(d, 0) for d in range(64))
-            and s["pause"]["rx"] == "off" and s["pause"]["tx"] == "off"
-            and s["buffers"] == PRIO2BUFFER.split(","))
+    return not policy_mismatches(s)
 
 
-def same_policy(a, b):
-    """The fields apply changes (buffer sizes aside: the driver sets those)."""
-    m = lambda s: sorted(dscp_prio(s).items())
-    return (a["trust"], a["pfc"], a["buffers"], a["pause"], m(a)) == \
-        (b["trust"], b["pfc"], b["buffers"], b["pause"], m(b))
+def validate_saved(saved, netdev):
+    """Validate a saved pre-apply NIC state dict before boot() trusts it."""
+    if not isinstance(saved, dict):
+        raise ValueError("saved state is not a JSON object")
+    if saved.get("netdev") != netdev:
+        raise ValueError(f"saved netdev {saved.get('netdev')!r} does not match {netdev!r}")
+    if saved.get("dcbx_os") is not True:
+        raise ValueError("saved state does not record OS-controlled DCBX")
+    if saved.get("trust") not in ("pcp", "dscp"):
+        raise ValueError(f"invalid saved trust {saved.get('trust')!r}")
+    pfc = saved.get("pfc")
+    if not isinstance(pfc, list) or len(pfc) != 8 or any(v not in ("0", "1") for v in pfc):
+        raise ValueError(f"invalid saved pfc {pfc!r}")
+    buffers = saved.get("buffers")
+    if (not isinstance(buffers, list) or len(buffers) != 8
+            or any(v not in ("0", "1", "2", "3", "4", "5", "6", "7") for v in buffers)):
+        raise ValueError(f"invalid saved buffers {buffers!r}")
+    sizes = parse_sizes(saved.get("sizes"))
+    if third_of({"sizes": sizes}) < 131072:
+        raise ValueError(f"saved receive buffer total {sum(sizes)} is too small")
+    pause = saved.get("pause")
+    if (not isinstance(pause, dict)
+            or set(pause.keys()) != {"autoneg", "rx", "tx"}
+            or any(pause[k] not in ("on", "off") for k in ("autoneg", "rx", "tx"))):
+        raise ValueError(f"invalid saved pause {pause!r}")
+    dscp_prio(saved)
 
 
 def other_owner():
@@ -156,11 +292,16 @@ def other_owner():
 def check(ports):
     for netdev, dev in ports:
         s = state(netdev)
-        mapped = dscp_prio(s)
         good = tuned(s)
+        try:
+            mapped = dscp_prio(s)
+        except ValueError as e:
+            dscp_info = f"dscp=INVALID({e})"
+        else:
+            dscp_info = f"dscp18->{mapped.get(18, '-')} dscp26->{mapped.get(26, '-')}"
         print(f"{netdev} ({dev}): trust={s['trust']} pfc={''.join(s['pfc'])} "
               f"buffers={''.join(s['buffers'])} sizes={','.join(s['sizes'])} "
-              f"dscp18->{mapped.get(18, '-')} dscp26->{mapped.get(26, '-')} "
+              f"{dscp_info} "
               f"global-pause rx={s['pause']['rx']} tx={s['pause']['tx']} "
               f"=> {'tuned' if good else 'NOT tuned'}")
 
@@ -202,7 +343,7 @@ def apply(ports, dry):
 
 
 def third_of(s):
-    return sum(map(int, s["sizes"])) // 3 // 1024 * 1024
+    return sum(parse_sizes(s["sizes"])) // 3 // 1024 * 1024
 
 
 def set_policy(netdev, third, dry):
@@ -218,25 +359,41 @@ def set_policy(netdev, third, dry):
 
 
 def boot(ports):
-    """Reapply after a reboot: only over a NIC's saved original, never over
-    a state this tool does not know."""
+    """Reapply after a reboot: over a NIC's saved original or a mix of our
+    policy and its saved original (e.g. a sibling PCIe function sharing
+    physical PFC/buffer/pause registers, or a rerun after an interrupted
+    apply), never over a foreign state."""
     if os.geteuid() != 0:
         raise SystemExit("boot runs as root, from sparknest-fabric-qos.service")
     refused = []
     for netdev, dev in ports:
         path = STATE / f"{netdev}.json"
+        if path.is_symlink():
+            print(f"{netdev}: invalid saved state ({path}: refusing symlink); not changing it")
+            refused.append(netdev)
+            continue
         if not path.exists():
             print(f"{netdev}: no saved state (never applied here); leaving it")
             continue
-        saved = json.loads(path.read_text())
+        try:
+            saved = json.loads(path.read_text())
+            validate_saved(saved, netdev)
+        except (OSError, json.JSONDecodeError, ValueError) as e:
+            print(f"{netdev}: invalid saved state ({path}: {e}); not changing it")
+            refused.append(netdev)
+            continue
         now = state(netdev)
-        if tuned(now):
+        missing = policy_mismatches(now)
+        if not missing:
             print(f"{netdev}: tuned")
-        elif same_policy(now, saved):
-            print(f"{netdev}: back at its saved original; reapplying")
+            continue
+        foreign = policy_mismatches(now, saved)
+        if not foreign:
+            print(f"{netdev}: not tuned ({', '.join(missing)}); reapplying")
             set_policy(netdev, third_of(saved), False)
         else:
-            print(f"{netdev}: neither tuned nor its saved original; not changing it")
+            detail = "; ".join(f"{k}={v}" for k, v in foreign.items())
+            print(f"{netdev}: neither tuned nor its saved original ({detail}); not changing it")
             refused.append(netdev)
     if refused:
         raise SystemExit(f"unknown NIC state on {', '.join(refused)}: inspect, then rollback or apply by hand")
