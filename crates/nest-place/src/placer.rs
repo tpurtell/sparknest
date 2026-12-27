@@ -2457,7 +2457,7 @@ impl Placer {
         in_flight: usize,
         update: Option<crate::hfimport::Previous>,
     ) -> NestResult<(u64, bool)> {
-        use crate::hfimport::{FetchHost, FetchState, Previous};
+        use crate::hfimport::{FetchHost, Previous};
         let mount_hub = self.mount_hub(&hub)?;
         let is_sha = |r: &str| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit());
         if update.is_some() && revision.as_deref().is_some_and(is_sha) {
@@ -2693,355 +2693,48 @@ impl Placer {
         self.add_job(id, job.clone());
         tracing::info!(job = id, %repo, sha = %plan.sha, files = missing.len(), hosts = fhosts.len(), in_flight, "hf download started");
 
-        let mut sched = crate::hfimport::Schedule::new(fhosts, &missing, &assigned);
-
+        let sched = crate::hfimport::Schedule::new(fhosts, &missing, &assigned);
+        let ref_path = branch.clone().map(|b| {
+            mount_hub
+                .join(crate::hfimport::repo_dir(&kind, &repo))
+                .join("refs")
+                .join(b)
+        });
+        let snap_ns = format!(
+            "{}/{}/snapshots/{}",
+            hub.trim_end_matches('/'),
+            crate::hfimport::repo_dir(&kind, &repo),
+            plan.sha
+        );
+        let plan_files = plan.files.iter().map(|f| f.name.clone()).collect();
+        let sha = plan.sha.clone();
+        let run = SpreadRun {
+            id,
+            repo: repo.clone(),
+            sha: sha.clone(),
+            plan_files,
+            snap,
+            snap_ns,
+            ref_path,
+            branch,
+            previous,
+            nodes,
+            onto,
+            in_flight,
+            sched,
+            job,
+        };
+        let ops = PlacerSpreadOps {
+            placer: self.clone(),
+            hub,
+            mount_hub,
+            repo,
+            kind,
+            sha,
+        };
         let me = self.clone();
         tokio::spawn(async move {
-            let ref_path = branch.clone().map(|b| {
-                mount_hub
-                    .join(crate::hfimport::repo_dir(&kind, &repo))
-                    .join("refs")
-                    .join(b)
-            });
-            /// A fetch with no new bytes for this long is given up on
-            /// (before its first byte, a shorter wait: the host may not
-            /// reach the Hub at all).
-            const STALL: Duration = Duration::from_secs(120);
-            const FIRST_BYTE: Duration = Duration::from_secs(90);
-            struct Running {
-                host: usize,
-                id: u64,
-                last: crate::hfimport::FetchProgress,
-                /// Status polls that failed in a row (the host is gone).
-                misses: u32,
-                bytes: u64,
-                moved: std::time::Instant,
-            }
-            let mut running: Vec<Running> = Vec::new();
-            // Moves onto disks, each one fetch's files (ADR-075).
-            let mut moves: Vec<tokio::task::JoinHandle<NestResult<Vec<String>>>> = Vec::new();
-            let snap_ns = format!(
-                "{}/{}/snapshots/{}",
-                hub.trim_end_matches('/'),
-                crate::hfimport::repo_dir(&kind, &repo),
-                plan.sha
-            );
-            let n = sched.hosts.len();
-            let mut done_bytes = vec![0u64; n];
-            let mut done_files = vec![0u64; n];
-            let in_flight = in_flight.max(1);
-            loop {
-                if job.lock().cancelled {
-                    for r in &running {
-                        let _ = me.hf_fetch_status(nodes[r.host], r.id, true).await;
-                    }
-                    break;
-                }
-                while running.len() < in_flight
-                    && !job.lock().cancelled
-                    && let Some((h, files)) = sched.next_batch()
-                {
-                    match me
-                        .hf_fetch_on(nodes[h], &hub, &repo, &kind, &plan.sha, files.clone())
-                        .await
-                    {
-                        Ok(fid) => running.push(Running {
-                            host: h,
-                            id: fid,
-                            last: crate::hfimport::FetchProgress::new(&files),
-                            misses: 0,
-                            bytes: 0,
-                            moved: std::time::Instant::now(),
-                        }),
-                        Err(e) => {
-                            let why = e.to_string();
-                            for f in files {
-                                sched.failed(h, f, &why);
-                            }
-                        }
-                    }
-                }
-                if job.lock().cancelled {
-                    continue;
-                }
-                if running.is_empty() && sched.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if job.lock().cancelled {
-                    continue;
-                }
-                let mut still = Vec::new();
-                for mut r in running.drain(..) {
-                    let name = sched.hosts[r.host].name.clone();
-                    match me.hf_fetch_status(nodes[r.host], r.id, false).await {
-                        Ok(p) => {
-                            r.last = p;
-                            r.misses = 0;
-                        }
-                        Err(e) => {
-                            r.misses += 1;
-                            tracing::warn!(error = %e, host = %name, "hf fetch status");
-                            // A minute without an answer: its files go again.
-                            if r.misses >= 60 {
-                                r.last.finished = true;
-                                r.last.error = Some(format!("no answer from {name}"));
-                            }
-                        }
-                    }
-                    let b = r.last.done_bytes();
-                    if b != r.bytes {
-                        r.bytes = b;
-                        r.moved = std::time::Instant::now();
-                    }
-                    let limit = if r.bytes == 0 { FIRST_BYTE } else { STALL };
-                    if !r.last.finished && r.moved.elapsed() > limit {
-                        tracing::warn!(host = %name, secs = limit.as_secs(), "hf fetch stalled");
-                        let _ = me.hf_fetch_status(nodes[r.host], r.id, true).await;
-                        r.last.finished = true;
-                        r.last.error = Some(format!("no progress for {} s", limit.as_secs()));
-                    }
-                    if !r.last.finished {
-                        still.push(r);
-                        continue;
-                    }
-                    let mut landed = Vec::new();
-                    for f in &r.last.files {
-                        if f.state == FetchState::Done {
-                            done_bytes[r.host] += f.size;
-                            done_files[r.host] += 1;
-                            sched.done(r.host);
-                            landed.push(f.name.clone());
-                        } else {
-                            let why = if f.error.is_empty() {
-                                r.last.error.clone().unwrap_or_else(|| "not fetched".into())
-                            } else {
-                                f.error.clone()
-                            };
-                            tracing::warn!(file = %f.name, host = %name, error = %why, "hf fetch failed");
-                            sched.failed(r.host, (f.name.clone(), f.size), &why);
-                        }
-                    }
-                    // Onto the place's own store, from wherever the mount
-                    // put them (ADR-075, ADR-077).
-                    if let Some(to) = onto[r.host]
-                        && !landed.is_empty()
-                        && !job.lock().cancelled
-                    {
-                        let (me, node, dir, job) =
-                            (me.clone(), nodes[r.host], snap_ns.clone(), job.clone());
-                        moves.push(tokio::spawn(async move {
-                            me.settle_onto(Some(&job), node, &dir, landed, to).await
-                        }));
-                    }
-                }
-                running = still;
-                // Progress per host: finished files plus what is arriving.
-                let mut j = job.lock();
-                for note in sched.notes.drain(..) {
-                    tracing::warn!(%repo, "{note}");
-                    j.notes.push(note);
-                }
-                for i in 0..n {
-                    let arriving: u64 = running
-                        .iter()
-                        .filter(|r| r.host == i)
-                        .map(|r| r.last.done_bytes())
-                        .sum();
-                    let total = sched.given[i];
-                    if total == 0
-                        && done_bytes[i] == 0
-                        && !j.hosts.contains_key(&sched.hosts[i].name)
-                    {
-                        continue;
-                    }
-                    let p = j.hosts.entry(sched.hosts[i].name.clone()).or_default();
-                    p.total_bytes = total.max(done_bytes[i] + arriving);
-                    p.done_bytes = done_bytes[i] + arriving;
-                    p.done_files = done_files[i];
-                    p.total_files = sched.given_files[i].max(done_files[i]);
-                }
-            }
-            let mut unmoved = Vec::new();
-            for m in moves {
-                match m.await {
-                    Ok(Ok(u)) => unmoved.extend(u),
-                    Ok(Err(e)) if e == stopped() => {}
-                    Ok(Err(e)) => unmoved.push(e.to_string()),
-                    Err(e) => tracing::warn!(error = %e, "settling downloaded files failed"),
-                }
-            }
-            // The branch's ref, once its snapshot exists: written up front, a
-            // download that fetched nothing (cancelled, every file failed)
-            // left a repo whose ref names a commit it does not have, which hf
-            // then ignores and cannot delete.
-            // An update moves its branch only once every file of the new
-            // commit is there (not cancelled, nothing failed): otherwise the
-            // old commit stays named and nothing is replaced (ADR-095).
-            let mut update_notes = Vec::new();
-            let mut replace_old = None;
-            // Why the branch does not name the new commit, if it should.
-            let mut unnamed = None;
-            if let Some(r) = ref_path.clone() {
-                let sha = plan.sha.clone();
-                let snap = snap.clone();
-                let names: Vec<String> = plan.files.iter().map(|f| f.name.clone()).collect();
-                let previous = previous.clone();
-                let cancelled = job.lock().cancelled;
-                let failed = !sched.failed.is_empty();
-                let refs_dir = r
-                    .ancestors()
-                    .find(|a| a.ends_with("refs"))
-                    .map(std::path::Path::to_path_buf);
-                let b = branch.clone().unwrap_or_default();
-                let res = tokio::task::spawn_blocking(move || {
-                    let mut notes = Vec::new();
-                    let mut replace = None;
-                    if !snap.is_dir() {
-                        return (notes, replace, None);
-                    }
-                    if let Some((u, old)) = &previous {
-                        let whole = !cancelled
-                            && !failed
-                            && names.iter().all(|n| std::fs::metadata(snap.join(n)).is_ok());
-                        if !whole {
-                            let why = format!(
-                                "refs/{b} still names {old:.7}: the new commit is not whole, so nothing was replaced; run it again to finish"
-                            );
-                            notes.push(why.clone());
-                            return (notes, replace, Some(why));
-                        }
-                        // A ref naming a commit with no snapshot (a plain
-                        // hf download that failed) keeps nothing: hf
-                        // ignores a repo with such a ref (ADR-076).
-                        let had = snap.parent().is_some_and(|d| d.join(old).is_dir());
-                        if !had {
-                            notes.push(format!(
-                                "refs/{b} named {old:.7}, which has no snapshot here: nothing to keep or remove"
-                            ));
-                        }
-                        if had
-                            && *u == Previous::Keep
-                            && let Some(refs) = &refs_dir
-                        {
-                            let k = refs.join(crate::hfimport::keep_ref(&b, old));
-                            if let Some(d) = k.parent() {
-                                let _ = std::fs::create_dir_all(d);
-                            }
-                            match std::fs::write(&k, old) {
-                                Ok(()) => notes.push(format!(
-                                    "kept {old:.7} as refs/{}",
-                                    crate::hfimport::keep_ref(&b, old)
-                                )),
-                                Err(e) => {
-                                    let why = format!(
-                                        "could not keep {old:.7} ({e}); refs/{b} left on it"
-                                    );
-                                    notes.push(why.clone());
-                                    return (notes, replace, Some(why));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(d) = r.parent() {
-                        let _ = std::fs::create_dir_all(d);
-                    }
-                    if let Err(e) = std::fs::write(&r, &sha) {
-                        let why = format!("writing refs/{b}: {e}");
-                        notes.push(why.clone());
-                        return (notes, replace, Some(why));
-                    }
-                    if let (Some((Previous::Replace, old)), Some(refs)) = (&previous, &refs_dir)
-                        && snap.parent().is_some_and(|d| d.join(old).is_dir())
-                    {
-                        // Another ref (a tag, someone's pin) still naming the
-                        // old commit keeps it: `hf cache rm` would drop that
-                        // ref too.
-                        let named = crate::hfimport::refs_naming(refs, old);
-                        if named.is_empty() {
-                            replace = Some(old.clone());
-                        } else {
-                            notes.push(format!(
-                                "{old:.7} not removed: refs/{} still names it",
-                                named.join(", refs/")
-                            ));
-                        }
-                    }
-                    (notes, replace, None)
-                })
-                .await;
-                if let Ok((n, rep, why)) = res {
-                    update_notes = n;
-                    replace_old = rep;
-                    unnamed = why;
-                }
-            }
-            if let Some(old) = replace_old {
-                if job.lock().cancelled {
-                    update_notes.push(format!(
-                        "the previous revision {old:.7} is still here (cancelled); Tidy hub or `nest hf rm` removes it"
-                    ));
-                } else {
-                    // hf answers success when it finds nothing to remove; its
-                    // count says whether the revision went.
-                    let target = format!(
-                        "{}{repo}@{old}",
-                        if kind.starts_with("dataset") {
-                            "hf-dataset:"
-                        } else {
-                            "hf:"
-                        }
-                    );
-                    let rm = match crate::hfimport::find_hf() {
-                        Some(hf) => crate::hfimport::remove(&hf, &mount_hub, &[target], false)
-                            .await
-                            .and_then(|v| match v["revisions_deleted"].as_u64() {
-                                Some(n) if n > 0 => Ok(v),
-                                _ => Err(NestError::Invalid(format!("hf removed nothing: {v}"))),
-                            }),
-                        None => Err(NestError::Invalid(
-                            "hf is not installed on this host".into(),
-                        )),
-                    };
-                    update_notes.push(match rm {
-                        Ok(v) => format!(
-                            "removed the previous revision {old:.7} ({} freed)",
-                            v["freed"].as_str().unwrap_or("?")
-                        ),
-                        Err(e) => format!(
-                            "the previous revision {old:.7} is still here ({e}); Tidy hub or `nest hf rm` removes it"
-                        ),
-                    });
-                }
-            }
-            let mut j = job.lock();
-            j.notes.append(&mut update_notes);
-            j.notes.append(&mut sched.notes);
-            if !unmoved.is_empty() {
-                j.notes.push(format!(
-                    "{} files stayed on their host's primary disk, not the disk picked (e.g. {}); `nest replicate` them there",
-                    unmoved.len(),
-                    unmoved[0]
-                ));
-            }
-            for p in j.hosts.values_mut() {
-                p.finished = true;
-            }
-            let failed = &sched.failed;
-            if !failed.is_empty() && j.error.is_none() {
-                j.error = Some(format!(
-                    "{} files failed (e.g. {}); run it again to fetch them",
-                    failed.len(),
-                    failed[0]
-                ));
-            }
-            if j.error.is_none() && !j.cancelled {
-                j.error = unnamed;
-            }
-            j.finished = true;
-            j.finished_ms = Some(now_ms());
-            tracing::info!(job = id, %repo, failed = failed.len(), cancelled = j.cancelled, "hf download finished");
-            drop(j);
+            run_hf_download_spread(run, ops).await;
             me.downloads.lock().release(&key, id);
         });
         Ok((id, false))
@@ -4997,6 +4690,471 @@ fn at_revision(repo: &str, revision: &Option<String>) -> String {
     }
 }
 
+trait SpreadOps {
+    fn poll_interval(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn start_fetch(
+        &self,
+        node: NodeId,
+        files: Vec<(String, u64)>,
+    ) -> impl Future<Output = NestResult<u64>> + Send;
+
+    fn fetch_status(
+        &self,
+        node: NodeId,
+        id: u64,
+        cancel: bool,
+    ) -> impl Future<Output = NestResult<crate::hfimport::FetchProgress>> + Send;
+
+    fn spawn_settle(
+        &self,
+        job: Arc<Mutex<ClusterJob>>,
+        node: NodeId,
+        dir: String,
+        landed: Vec<String>,
+        to: StoreId,
+    ) -> tokio::task::JoinHandle<NestResult<Vec<String>>>;
+
+    fn remove_old(&self, old: &str) -> impl Future<Output = NestResult<String>> + Send;
+}
+
+struct PlacerSpreadOps {
+    placer: Arc<Placer>,
+    hub: String,
+    mount_hub: std::path::PathBuf,
+    repo: String,
+    kind: String,
+    sha: String,
+}
+
+impl SpreadOps for PlacerSpreadOps {
+    async fn start_fetch(&self, node: NodeId, files: Vec<(String, u64)>) -> NestResult<u64> {
+        self.placer
+            .hf_fetch_on(node, &self.hub, &self.repo, &self.kind, &self.sha, files)
+            .await
+    }
+
+    async fn fetch_status(
+        &self,
+        node: NodeId,
+        id: u64,
+        cancel: bool,
+    ) -> NestResult<crate::hfimport::FetchProgress> {
+        self.placer.hf_fetch_status(node, id, cancel).await
+    }
+
+    fn spawn_settle(
+        &self,
+        job: Arc<Mutex<ClusterJob>>,
+        node: NodeId,
+        dir: String,
+        landed: Vec<String>,
+        to: StoreId,
+    ) -> tokio::task::JoinHandle<NestResult<Vec<String>>> {
+        let placer = self.placer.clone();
+        tokio::spawn(async move { placer.settle_onto(Some(&job), node, &dir, landed, to).await })
+    }
+
+    async fn remove_old(&self, old: &str) -> NestResult<String> {
+        let target = format!(
+            "{}{}@{old}",
+            if self.kind.starts_with("dataset") {
+                "hf-dataset:"
+            } else {
+                "hf:"
+            },
+            self.repo
+        );
+        // hf answers success when it finds nothing to remove; its
+        // count says whether the revision went.
+        match crate::hfimport::find_hf() {
+            Some(hf) => crate::hfimport::remove(&hf, &self.mount_hub, &[target], false)
+                .await
+                .and_then(|v| match v["revisions_deleted"].as_u64() {
+                    Some(n) if n > 0 => Ok(v["freed"].as_str().unwrap_or("?").to_string()),
+                    _ => Err(NestError::Invalid(format!("hf removed nothing: {v}"))),
+                }),
+            None => Err(NestError::Invalid(
+                "hf is not installed on this host".into(),
+            )),
+        }
+    }
+}
+
+struct SpreadRun {
+    id: u64,
+    repo: String,
+    sha: String,
+    plan_files: Vec<String>,
+    snap: std::path::PathBuf,
+    snap_ns: String,
+    ref_path: Option<std::path::PathBuf>,
+    branch: Option<String>,
+    previous: Option<(crate::hfimport::Previous, String)>,
+    nodes: Vec<NodeId>,
+    onto: Vec<Option<StoreId>>,
+    in_flight: usize,
+    sched: crate::hfimport::Schedule,
+    job: Arc<Mutex<ClusterJob>>,
+}
+
+async fn maybe_remove_previous<O: SpreadOps>(
+    job: &Mutex<ClusterJob>,
+    old: &str,
+    ops: &O,
+) -> String {
+    if job.lock().cancelled {
+        return format!(
+            "the previous revision {old:.7} is still here (cancelled); Tidy hub or `nest hf rm` removes it"
+        );
+    }
+    match ops.remove_old(old).await {
+        Ok(freed) => format!("removed the previous revision {old:.7} ({freed} freed)"),
+        Err(e) => format!(
+            "the previous revision {old:.7} is still here ({e}); Tidy hub or `nest hf rm` removes it"
+        ),
+    }
+}
+
+async fn run_hf_download_spread<O: SpreadOps + Sync>(run: SpreadRun, ops: O) {
+    use crate::hfimport::{FetchState, Previous};
+
+    let SpreadRun {
+        id,
+        repo,
+        sha,
+        plan_files,
+        snap,
+        snap_ns,
+        ref_path,
+        branch,
+        previous,
+        nodes,
+        onto,
+        in_flight,
+        mut sched,
+        job,
+    } = run;
+    /// A fetch with no new bytes for this long is given up on (before its
+    /// first byte, a shorter wait: the host may not reach the Hub at all).
+    const STALL: Duration = Duration::from_secs(120);
+    const FIRST_BYTE: Duration = Duration::from_secs(90);
+    struct Running {
+        host: usize,
+        id: u64,
+        last: crate::hfimport::FetchProgress,
+        /// Status polls that failed in a row (the host is gone).
+        misses: u32,
+        bytes: u64,
+        moved: std::time::Instant,
+    }
+    let mut running: Vec<Running> = Vec::new();
+    // Moves onto disks, each one fetch's files (ADR-075).
+    let mut moves: Vec<tokio::task::JoinHandle<NestResult<Vec<String>>>> = Vec::new();
+    let mut settle_stopped = false;
+    let mut settle_failed = false;
+    let n = sched.hosts.len();
+    let mut done_bytes = vec![0u64; n];
+    let mut done_files = vec![0u64; n];
+    let in_flight = in_flight.max(1);
+    loop {
+        if job.lock().cancelled {
+            for r in &running {
+                let _ = ops.fetch_status(nodes[r.host], r.id, true).await;
+                if onto[r.host].is_some()
+                    && r.last.files.iter().any(|f| f.state == FetchState::Done)
+                {
+                    settle_stopped = true;
+                }
+            }
+            break;
+        }
+        while running.len() < in_flight
+            && !job.lock().cancelled
+            && let Some((h, files)) = sched.next_batch()
+        {
+            match ops.start_fetch(nodes[h], files.clone()).await {
+                Ok(fid) => running.push(Running {
+                    host: h,
+                    id: fid,
+                    last: crate::hfimport::FetchProgress::new(&files),
+                    misses: 0,
+                    bytes: 0,
+                    moved: std::time::Instant::now(),
+                }),
+                Err(e) => {
+                    let why = e.to_string();
+                    for f in files {
+                        sched.failed(h, f, &why);
+                    }
+                }
+            }
+        }
+        if job.lock().cancelled {
+            continue;
+        }
+        if running.is_empty() && sched.is_empty() {
+            break;
+        }
+        tokio::time::sleep(ops.poll_interval()).await;
+        if job.lock().cancelled {
+            continue;
+        }
+        let mut still = Vec::new();
+        for mut r in running.drain(..) {
+            let name = sched.hosts[r.host].name.clone();
+            match ops.fetch_status(nodes[r.host], r.id, false).await {
+                Ok(p) => {
+                    r.last = p;
+                    r.misses = 0;
+                }
+                Err(e) => {
+                    r.misses += 1;
+                    tracing::warn!(error = %e, host = %name, "hf fetch status");
+                    // A minute without an answer: its files go again.
+                    if r.misses >= 60 {
+                        r.last.finished = true;
+                        r.last.error = Some(format!("no answer from {name}"));
+                    }
+                }
+            }
+            let b = r.last.done_bytes();
+            if b != r.bytes {
+                r.bytes = b;
+                r.moved = std::time::Instant::now();
+            }
+            let limit = if r.bytes == 0 { FIRST_BYTE } else { STALL };
+            if !r.last.finished && r.moved.elapsed() > limit {
+                tracing::warn!(host = %name, secs = limit.as_secs(), "hf fetch stalled");
+                let _ = ops.fetch_status(nodes[r.host], r.id, true).await;
+                r.last.finished = true;
+                r.last.error = Some(format!("no progress for {} s", limit.as_secs()));
+            }
+            if !r.last.finished {
+                still.push(r);
+                continue;
+            }
+            let mut landed = Vec::new();
+            for f in &r.last.files {
+                if f.state == FetchState::Done {
+                    done_bytes[r.host] += f.size;
+                    done_files[r.host] += 1;
+                    sched.done(r.host);
+                    landed.push(f.name.clone());
+                } else {
+                    let why = if f.error.is_empty() {
+                        r.last.error.clone().unwrap_or_else(|| "not fetched".into())
+                    } else {
+                        f.error.clone()
+                    };
+                    tracing::warn!(file = %f.name, host = %name, error = %why, "hf fetch failed");
+                    sched.failed(r.host, (f.name.clone(), f.size), &why);
+                }
+            }
+            // Onto the place's own store, from wherever the mount put them
+            // (ADR-075, ADR-077).
+            if let Some(to) = onto[r.host]
+                && !landed.is_empty()
+            {
+                if job.lock().cancelled {
+                    settle_stopped = true;
+                } else {
+                    moves.push(ops.spawn_settle(
+                        job.clone(),
+                        nodes[r.host],
+                        snap_ns.clone(),
+                        landed,
+                        to,
+                    ));
+                }
+            }
+        }
+        running = still;
+        // Progress per host: finished files plus what is arriving.
+        let mut j = job.lock();
+        for note in sched.notes.drain(..) {
+            tracing::warn!(%repo, "{note}");
+            j.notes.push(note);
+        }
+        for i in 0..n {
+            let arriving: u64 = running
+                .iter()
+                .filter(|r| r.host == i)
+                .map(|r| r.last.done_bytes())
+                .sum();
+            let total = sched.given[i];
+            if total == 0 && done_bytes[i] == 0 && !j.hosts.contains_key(&sched.hosts[i].name) {
+                continue;
+            }
+            let p = j.hosts.entry(sched.hosts[i].name.clone()).or_default();
+            p.total_bytes = total.max(done_bytes[i] + arriving);
+            p.done_bytes = done_bytes[i] + arriving;
+            p.done_files = done_files[i];
+            p.total_files = sched.given_files[i].max(done_files[i]);
+        }
+    }
+    let mut unmoved = Vec::new();
+    for m in moves {
+        match m.await {
+            Ok(Ok(u)) => unmoved.extend(u),
+            Ok(Err(e)) if e == stopped() => settle_stopped = true,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "settling downloaded files failed");
+                settle_failed = true;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "settling downloaded files failed");
+                settle_failed = true;
+            }
+        }
+    }
+    // The branch's ref, once its snapshot exists: written up front, a
+    // download that fetched nothing (cancelled, every file failed)
+    // left a repo whose ref names a commit it does not have, which hf
+    // then ignores and cannot delete.
+    // An update moves its branch only once every file of the new
+    // commit is there (not cancelled, nothing failed): otherwise the
+    // old commit stays named and nothing is replaced (ADR-095).
+    let mut update_notes = Vec::new();
+    let mut replace_old = None;
+    // Why the branch does not name the new commit, if it should.
+    let mut unnamed = None;
+    if let Some(r) = ref_path {
+        let names = plan_files;
+        let cancelled = job.lock().cancelled;
+        let failed = !sched.failed.is_empty();
+        let refs_dir = r
+            .ancestors()
+            .find(|a| a.ends_with("refs"))
+            .map(std::path::Path::to_path_buf);
+        let b = branch.unwrap_or_default();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut notes = Vec::new();
+            let mut replace = None;
+            if !snap.is_dir() {
+                return (notes, replace, None);
+            }
+            if let Some((u, old)) = &previous {
+                let whole = !cancelled
+                    && !failed
+                    && names.iter().all(|n| std::fs::metadata(snap.join(n)).is_ok());
+                if !whole {
+                    let why = format!(
+                        "refs/{b} still names {old:.7}: the new commit is not whole, so nothing was replaced; run it again to finish"
+                    );
+                    notes.push(why.clone());
+                    return (notes, replace, Some(why));
+                }
+                // A ref naming a commit with no snapshot (a plain
+                // hf download that failed) keeps nothing: hf
+                // ignores a repo with such a ref (ADR-076).
+                let had = snap.parent().is_some_and(|d| d.join(old).is_dir());
+                if !had {
+                    notes.push(format!(
+                        "refs/{b} named {old:.7}, which has no snapshot here: nothing to keep or remove"
+                    ));
+                }
+                if had
+                    && *u == Previous::Keep
+                    && let Some(refs) = &refs_dir
+                {
+                    let k = refs.join(crate::hfimport::keep_ref(&b, old));
+                    if let Some(d) = k.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    match std::fs::write(&k, old) {
+                        Ok(()) => notes.push(format!(
+                            "kept {old:.7} as refs/{}",
+                            crate::hfimport::keep_ref(&b, old)
+                        )),
+                        Err(e) => {
+                            let why = format!(
+                                "could not keep {old:.7} ({e}); refs/{b} left on it"
+                            );
+                            notes.push(why.clone());
+                            return (notes, replace, Some(why));
+                        }
+                    }
+                }
+            }
+            if let Some(d) = r.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if let Err(e) = std::fs::write(&r, &sha) {
+                let why = format!("writing refs/{b}: {e}");
+                notes.push(why.clone());
+                return (notes, replace, Some(why));
+            }
+            if let (Some((Previous::Replace, old)), Some(refs)) = (&previous, &refs_dir)
+                && snap.parent().is_some_and(|d| d.join(old).is_dir())
+            {
+                // Another ref (a tag, someone's pin) still naming the
+                // old commit keeps it: `hf cache rm` would drop that
+                // ref too.
+                let named = crate::hfimport::refs_naming(refs, old);
+                if named.is_empty() {
+                    replace = Some(old.clone());
+                } else {
+                    notes.push(format!(
+                        "{old:.7} not removed: refs/{} still names it",
+                        named.join(", refs/")
+                    ));
+                }
+            }
+            (notes, replace, None)
+        })
+        .await;
+        if let Ok((n, rep, why)) = res {
+            update_notes = n;
+            replace_old = rep;
+            unnamed = why;
+        }
+    }
+    if let Some(old) = replace_old {
+        update_notes.push(maybe_remove_previous(&job, &old, &ops).await);
+    }
+    let mut j = job.lock();
+    j.notes.append(&mut update_notes);
+    j.notes.append(&mut sched.notes);
+    if !unmoved.is_empty() {
+        j.notes.push(format!(
+            "{} files stayed on their host's primary disk, not the disk picked (e.g. {}); `nest replicate` them there",
+            unmoved.len(),
+            unmoved[0]
+        ));
+    }
+    if settle_stopped {
+        j.notes.push(
+            "stopped moving downloaded files onto the picked disk (cancelled); some files may still remain on another disk"
+                .into(),
+        );
+    } else if settle_failed {
+        j.notes.push(
+            "moving downloaded files onto the picked disk failed partway; some files may still remain on another disk"
+                .into(),
+        );
+    }
+    for p in j.hosts.values_mut() {
+        p.finished = true;
+    }
+    let failed = &sched.failed;
+    if !failed.is_empty() && j.error.is_none() {
+        j.error = Some(format!(
+            "{} files failed (e.g. {}); run it again to fetch them",
+            failed.len(),
+            failed[0]
+        ));
+    }
+    if j.error.is_none() && !j.cancelled {
+        j.error = unnamed;
+    }
+    j.finished = true;
+    j.finished_ms = Some(now_ms());
+    tracing::info!(job = id, %repo, failed = failed.len(), cancelled = j.cancelled, "hf download finished");
+}
+
 #[test]
 fn repeated_copy_destinations_keep_each_steps_progress() {
     let mut job = ClusterJob::default();
@@ -5170,5 +5328,366 @@ mod tests {
             Some(stopped())
         );
         assert!(job.lock().host_jobs.is_empty());
+    }
+
+    type StartHook = Box<dyn Fn(NodeId, &[(String, u64)]) -> NestResult<u64> + Send + Sync>;
+    type StatusHook =
+        Box<dyn Fn(NodeId, u64, bool) -> NestResult<crate::hfimport::FetchProgress> + Send + Sync>;
+    type SettleHook = Box<dyn Fn() -> NestResult<Vec<String>> + Send + Sync>;
+
+    type StartedFetch = (NodeId, Vec<(String, u64)>);
+    type SettledBatch = (NodeId, String, Vec<String>, StoreId);
+
+    #[derive(Default)]
+    struct FakeSpreadOps {
+        next_fid: AtomicU64,
+        started: Mutex<Vec<StartedFetch>>,
+        cancelled_fetches: Mutex<Vec<(NodeId, u64)>>,
+        settled: Mutex<Vec<SettledBatch>>,
+        removed_old: Mutex<Vec<String>>,
+        on_start: Option<StartHook>,
+        on_status: Option<StatusHook>,
+        on_settle: Option<SettleHook>,
+    }
+
+    impl SpreadOps for Arc<FakeSpreadOps> {
+        fn poll_interval(&self) -> Duration {
+            Duration::from_millis(5)
+        }
+
+        async fn start_fetch(&self, node: NodeId, files: Vec<(String, u64)>) -> NestResult<u64> {
+            let fid = if let Some(h) = &self.on_start {
+                h(node, &files)
+            } else {
+                Ok(self.next_fid.fetch_add(1, Ordering::Relaxed) + 1)
+            };
+            self.started.lock().push((node, files));
+            fid
+        }
+
+        async fn fetch_status(
+            &self,
+            node: NodeId,
+            id: u64,
+            cancel: bool,
+        ) -> NestResult<crate::hfimport::FetchProgress> {
+            if cancel {
+                self.cancelled_fetches.lock().push((node, id));
+            }
+            if let Some(h) = &self.on_status {
+                h(node, id, cancel)
+            } else {
+                Ok(crate::hfimport::FetchProgress {
+                    finished: true,
+                    cancelled: cancel,
+                    ..Default::default()
+                })
+            }
+        }
+
+        fn spawn_settle(
+            &self,
+            _job: Arc<Mutex<ClusterJob>>,
+            node: NodeId,
+            dir: String,
+            landed: Vec<String>,
+            to: StoreId,
+        ) -> tokio::task::JoinHandle<NestResult<Vec<String>>> {
+            self.settled.lock().push((node, dir, landed, to));
+            let res = if let Some(h) = &self.on_settle {
+                h()
+            } else {
+                Ok(Vec::new())
+            };
+            tokio::spawn(async move { res })
+        }
+
+        async fn remove_old(&self, old: &str) -> NestResult<String> {
+            self.removed_old.lock().push(old.to_string());
+            Ok("1 GiB".into())
+        }
+    }
+
+    fn spread_run(
+        files: &[(String, u64)],
+        assigned: &[Option<usize>],
+        onto: Vec<Option<StoreId>>,
+        in_flight: usize,
+        job: Arc<Mutex<ClusterJob>>,
+    ) -> SpreadRun {
+        let hosts = (0..onto.len())
+            .map(|i| crate::hfimport::FetchHost {
+                name: format!("n{}", i + 1),
+                room: 1 << 40,
+            })
+            .collect();
+        let nodes = (0..onto.len()).map(|i| NodeId(i as u64 + 1)).collect();
+        SpreadRun {
+            id: 1,
+            repo: "org/model".into(),
+            sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            plan_files: files.iter().map(|(n, _)| n.clone()).collect(),
+            snap: std::path::PathBuf::from("/nonexistent/snap"),
+            snap_ns: "/hub/models--org--model/snapshots/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .into(),
+            ref_path: None,
+            branch: None,
+            previous: None,
+            nodes,
+            onto,
+            in_flight,
+            sched: crate::hfimport::Schedule::new(hosts, files, assigned),
+            job,
+        }
+    }
+
+    fn done_progress(files: &[(&str, u64)]) -> crate::hfimport::FetchProgress {
+        crate::hfimport::FetchProgress {
+            files: files
+                .iter()
+                .map(|(name, size)| crate::hfimport::FetchFile {
+                    name: (*name).into(),
+                    size: *size,
+                    done: *size,
+                    state: crate::hfimport::FetchState::Done,
+                    error: String::new(),
+                })
+                .collect(),
+            finished: true,
+            cancelled: false,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn hf_download_spread_cancelled_launches_no_sibling_fetches_or_settle() {
+        let big = 100 << 20;
+        let files = vec![("a.safetensors".into(), big), ("b.safetensors".into(), big)];
+        let assigned = vec![Some(0), Some(1)];
+        let onto = vec![Some(NodeId(1).disk_store(1)), Some(NodeId(2).disk_store(1))];
+
+        // Already cancelled before loop start: zero fetches, zero settles.
+        let job = Arc::new(Mutex::new(ClusterJob {
+            cancelled: true,
+            ..Default::default()
+        }));
+        let ops = Arc::new(FakeSpreadOps::default());
+        run_hf_download_spread(
+            spread_run(&files, &assigned, onto.clone(), 2, job.clone()),
+            ops.clone(),
+        )
+        .await;
+        assert!(ops.started.lock().is_empty());
+        assert!(ops.settled.lock().is_empty());
+        assert!(ops.removed_old.lock().is_empty());
+        assert!(job.lock().finished);
+
+        // Cancelled while launching the first batch: sibling batch must not start,
+        // the first batch is cancelled via fetch_status, and settle_onto is never spawned.
+        let job = Arc::new(Mutex::new(ClusterJob::default()));
+        let job_cancel = job.clone();
+        let ops = Arc::new(FakeSpreadOps {
+            on_start: Some(Box::new(move |_, _| {
+                job_cancel.lock().cancelled = true;
+                Ok(42)
+            })),
+            ..Default::default()
+        });
+        run_hf_download_spread(
+            spread_run(&files, &assigned, onto, 2, job.clone()),
+            ops.clone(),
+        )
+        .await;
+        assert_eq!(ops.started.lock().len(), 1);
+        assert_eq!(*ops.cancelled_fetches.lock(), vec![(NodeId(1), 42)]);
+        assert!(ops.settled.lock().is_empty());
+        assert!(ops.removed_old.lock().is_empty());
+        let j = job.lock();
+        assert!(j.finished && j.cancelled, "{j:?}");
+    }
+
+    #[tokio::test]
+    async fn hf_download_spread_cancelled_skips_settle_and_records_adr075_note() {
+        let big = 100 << 20;
+        let files = vec![("a.safetensors".into(), big)];
+        let assigned = vec![Some(0)];
+        let onto = vec![Some(NodeId(1).disk_store(1))];
+
+        // 1. Cancel flips while fetch_status reports the batch finished:
+        //    settle_onto is not spawned, and an ADR-075 note is recorded.
+        let job = Arc::new(Mutex::new(ClusterJob::default()));
+        let job_cancel = job.clone();
+        let ops = Arc::new(FakeSpreadOps {
+            on_status: Some(Box::new(move |_, _, cancel| {
+                assert!(!cancel);
+                job_cancel.lock().cancelled = true;
+                Ok(done_progress(&[("a.safetensors", big)]))
+            })),
+            ..Default::default()
+        });
+        run_hf_download_spread(
+            spread_run(&files, &assigned, onto.clone(), 1, job.clone()),
+            ops.clone(),
+        )
+        .await;
+        assert!(ops.settled.lock().is_empty());
+        {
+            let j = job.lock();
+            assert!(
+                j.notes
+                    .iter()
+                    .any(|n| n.contains("cancelled") && n.contains("another disk")),
+                "expected ADR-075 cancelled settle note, got {:?}",
+                j.notes
+            );
+            assert!(
+                !j.notes.iter().any(|n| n.contains("primary disk")),
+                "unexpected unmoved filename note: {:?}",
+                j.notes
+            );
+        }
+
+        // 2. settle_onto was spawned before cancel and aborts with stopped():
+        //    an ADR-075 note is recorded and stopped() is not pushed into unmoved.
+        let two_files = vec![("a.safetensors".into(), big), ("b.safetensors".into(), big)];
+        let two_assigned = vec![Some(0), Some(0)];
+        let job = Arc::new(Mutex::new(ClusterJob::default()));
+        let job_cancel = job.clone();
+        let starts = Arc::new(AtomicU64::new(0));
+        let ops = Arc::new(FakeSpreadOps {
+            on_start: Some(Box::new(move |_, _| {
+                let n = starts.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 2 {
+                    job_cancel.lock().cancelled = true;
+                }
+                Ok(n)
+            })),
+            on_status: Some(Box::new(move |_, _, cancel| {
+                if cancel {
+                    Ok(crate::hfimport::FetchProgress {
+                        finished: true,
+                        cancelled: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(done_progress(&[("a.safetensors", big)]))
+                }
+            })),
+            on_settle: Some(Box::new(|| Err(stopped()))),
+            ..Default::default()
+        });
+        run_hf_download_spread(
+            spread_run(&two_files, &two_assigned, onto.clone(), 1, job.clone()),
+            ops.clone(),
+        )
+        .await;
+        assert_eq!(ops.settled.lock().len(), 1);
+        {
+            let j = job.lock();
+            assert!(
+                j.notes
+                    .iter()
+                    .any(|n| n.contains("cancelled") && n.contains("another disk")),
+                "expected ADR-075 cancelled settle note, got {:?}",
+                j.notes
+            );
+            assert!(
+                !j.notes.iter().any(|n| n.contains("primary disk")),
+                "stopped() must not be pushed into unmoved: {:?}",
+                j.notes
+            );
+        }
+
+        // 3. settle_onto fails partway with a non-cancel error:
+        //    ADR-075 failure note is recorded instead of stuffing the error into unmoved.
+        let job = Arc::new(Mutex::new(ClusterJob::default()));
+        let ops = Arc::new(FakeSpreadOps {
+            on_status: Some(Box::new(move |_, _, _| {
+                Ok(done_progress(&[("a.safetensors", big)]))
+            })),
+            on_settle: Some(Box::new(|| Err(NestError::Io("disk offline".into())))),
+            ..Default::default()
+        });
+        run_hf_download_spread(
+            spread_run(&files, &assigned, onto, 1, job.clone()),
+            ops.clone(),
+        )
+        .await;
+        let j = job.lock();
+        assert!(
+            j.notes
+                .iter()
+                .any(|n| n.contains("failed partway") && n.contains("another disk")),
+            "expected ADR-075 settle failure note, got {:?}",
+            j.notes
+        );
+        assert!(
+            !j.notes.iter().any(|n| n.contains("primary disk")),
+            "settle error must not be pushed into unmoved: {:?}",
+            j.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn hf_download_spread_cancelled_does_not_replace_old_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("models--org--model");
+        let old_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let old_snap = repo_dir.join("snapshots").join(old_sha);
+        let new_snap = repo_dir.join("snapshots").join(new_sha);
+        let refs_dir = repo_dir.join("refs");
+        std::fs::create_dir_all(&old_snap).unwrap();
+        std::fs::create_dir_all(&new_snap).unwrap();
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        std::fs::write(new_snap.join("a.safetensors"), b"data").unwrap();
+        let ref_path = refs_dir.join("main");
+        std::fs::write(&ref_path, old_sha).unwrap();
+
+        // 1. Cancelled before ref update: refs/main stays on old_sha and
+        //    hf rm is never invoked.
+        let job = Arc::new(Mutex::new(ClusterJob {
+            cancelled: true,
+            ..Default::default()
+        }));
+        let ops = Arc::new(FakeSpreadOps::default());
+        let mut run = spread_run(
+            &[("a.safetensors".into(), 4)],
+            &[Some(0)],
+            vec![None],
+            1,
+            job.clone(),
+        );
+        run.snap = new_snap;
+        run.ref_path = Some(ref_path.clone());
+        run.branch = Some("main".into());
+        run.previous = Some((crate::hfimport::Previous::Replace, old_sha.into()));
+        run_hf_download_spread(run, ops.clone()).await;
+
+        assert!(ops.removed_old.lock().is_empty());
+        assert_eq!(std::fs::read_to_string(&ref_path).unwrap(), old_sha);
+        assert!(
+            job.lock()
+                .notes
+                .iter()
+                .any(|n| n.contains("refs/main still names")),
+            "{:?}",
+            job.lock().notes
+        );
+
+        // 2. Cancelled after replace_old was decided (post-ref-update gate):
+        //    maybe_remove_previous skips hf rm and records the cancelled note.
+        let note = maybe_remove_previous(&job, old_sha, &ops).await;
+        assert!(ops.removed_old.lock().is_empty());
+        assert!(
+            note.contains("is still here (cancelled)"),
+            "unexpected note: {note}"
+        );
+
+        // 3. Control: when not cancelled, maybe_remove_previous invokes remove_old.
+        job.lock().cancelled = false;
+        let note = maybe_remove_previous(&job, old_sha, &ops).await;
+        assert_eq!(*ops.removed_old.lock(), vec![old_sha.to_string()]);
+        assert!(note.contains("removed the previous revision"), "{note}");
     }
 }
