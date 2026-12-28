@@ -2699,3 +2699,226 @@ async fn move_rejects_concurrent_move_on_same_or_overlapping_source() {
         b"concurrent-bytes"
     );
 }
+
+/// R3 Finding #1 (BLOCKER): when the only cluster copy lives on a peer that is
+/// offline (`n3` stopped) and `n1` has no local copy (source on another
+/// filesystem), `--move` MUST fail closed via 1-byte VFS readback (and peer
+/// liveness probe for 0-byte files) and leave the source directory intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_when_sole_remote_holder_is_offline() {
+    let shm = Path::new("/dev/shm");
+    assert!(shm.is_dir(), "/dev/shm required for cross-fs offline test");
+    let mut c = ready(3).await;
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(
+        std::fs::metadata(shm).unwrap().dev(),
+        std::fs::metadata(c.state_dir(1)).unwrap().dev(),
+        "/dev/shm must be a separate filesystem from state_dir"
+    );
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let mh = mp.join("hub");
+
+    // 1. Seed a non-empty model AND a 0-byte-only model (no refs/, so ONLY the
+    //    0-byte blob exercises the `size == 0` remote-holder probe) on node 3 ONLY.
+    let seed = c.root_dir().join("offline-seed/hub");
+    let payload = vec![7u8; 2 << 20];
+    simple_repo(&seed, "models--org--offbig", &payload);
+    let m_empty_seed = simple_repo(&seed, "models--org--offempty", b"");
+    std::fs::remove_dir_all(m_empty_seed.join("refs")).unwrap();
+    let j3 = c.node(3).placer.hf_import(opts(seed, false, None));
+    c.eventually("n3 seed", Duration::from_secs(60), |c| {
+        c.node(3).placer.job(j3).is_some_and(|j| j.finished)
+    })
+    .await;
+    assert_eq!(c.node(3).placer.job(j3).unwrap().error, None);
+    c.converge().await;
+    assert_eq!(
+        live_stores(&c, "/hub/models--org--offbig/blobs/etag-w"),
+        vec![3]
+    );
+    assert_eq!(
+        live_stores(&c, "/hub/models--org--offempty/blobs/etag-w"),
+        vec![3]
+    );
+
+    // 2. Stop node 3 so the sole holder of both models is offline.
+    c.stop(3).await;
+
+    // 3. Cross-fs `--move` on node 1 for the non-empty model -> MUST refuse and keep source!
+    let t_big = tempfile::tempdir_in(shm).unwrap();
+    let hub_big = t_big.path().join("hub");
+    simple_repo(&hub_big, "models--org--offbig", &payload);
+    let j_big_id = c
+        .node(1)
+        .placer
+        .hf_import(opts(hub_big.clone(), true, Some(mh.clone())));
+    c.eventually("offline big job", Duration::from_secs(60), |c| {
+        c.node(1).placer.job(j_big_id).is_some_and(|j| j.finished)
+    })
+    .await;
+    let j_big = c.node(1).placer.job(j_big_id).unwrap();
+    assert!(
+        j_big.error.as_deref().is_some_and(|e| {
+            e.contains("no online reachable copy") || e.contains("unreachable")
+        }),
+        "offline sole holder (non-empty) MUST refuse --move: {j_big:?}"
+    );
+    assert!(
+        hub_big.symlink_metadata().unwrap().is_dir(),
+        "source hub must stay a real dir when sole holder is offline"
+    );
+    assert_eq!(
+        std::fs::read(hub_big.join("models--org--offbig/blobs/etag-w")).unwrap(),
+        payload
+    );
+
+    // 4. Cross-fs `--move` on node 1 for the 0-byte-only model -> MUST ALSO refuse and keep source!
+    let t_empty = tempfile::tempdir_in(shm).unwrap();
+    let hub_empty = t_empty.path().join("hub");
+    let m_empty = simple_repo(&hub_empty, "models--org--offempty", b"");
+    std::fs::remove_dir_all(m_empty.join("refs")).unwrap();
+    let j_empty_id = c
+        .node(1)
+        .placer
+        .hf_import(opts(hub_empty.clone(), true, Some(mh.clone())));
+    c.eventually("offline empty job", Duration::from_secs(60), |c| {
+        c.node(1).placer.job(j_empty_id).is_some_and(|j| j.finished)
+    })
+    .await;
+    let j_empty = c.node(1).placer.job(j_empty_id).unwrap();
+    assert!(
+        j_empty.error.as_deref().is_some_and(|e| {
+            e.contains("w.bin")
+                && (e.contains("no online reachable copy") || e.contains("unreachable"))
+        }),
+        "offline sole holder (0-byte) MUST refuse --move: {j_empty:?}"
+    );
+    assert!(hub_empty.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(hub_empty.join("models--org--offempty/blobs/etag-w")).unwrap(),
+        b""
+    );
+
+    // 5. Meanwhile a model held on an ONLINE peer (`n2`) moves cleanly cross-fs.
+    let seed2 = c.root_dir().join("online-seed/hub");
+    simple_repo(&seed2, "models--org--onlinepeer", b"live-on-n2");
+    let j2 = c.node(2).placer.hf_import(opts(seed2, false, None));
+    c.eventually("n2 seed", Duration::from_secs(60), |c| {
+        c.node(2).placer.job(j2).is_some_and(|j| j.finished)
+    })
+    .await;
+    assert_eq!(c.node(2).placer.job(j2).unwrap().error, None);
+    c.converge().await;
+
+    let t_ok = tempfile::tempdir_in(shm).unwrap();
+    let hub_ok = t_ok.path().join("hub");
+    simple_repo(&hub_ok, "models--org--onlinepeer", b"live-on-n2");
+    let j_ok = wait_job(
+        &c,
+        c.node(1)
+            .placer
+            .hf_import(opts(hub_ok.clone(), true, Some(mh))),
+    )
+    .await;
+    assert_eq!(
+        j_ok.error, None,
+        "online remote holder must allow cross-fs --move: {j_ok:?}"
+    );
+    assert!(hub_ok.symlink_metadata().unwrap().file_type().is_symlink());
+
+    c.node(1).unmount();
+}
+
+/// R3 Finding #2 (IMPORTANT) & Finding #3:
+/// - When hub `refs/main` holds a different commit ID (`c1`) from the source
+///   (`c2`), `--move` MUST refuse with a clear error naming the ref, exact hub
+///   path, and both commit IDs, keeping the source intact (while plain
+///   non-`--move` import keeps `c1` without error).
+/// - When an interrupted run left an empty 0-byte `refs/main` or
+///   `trees/c1.json` in the hub, `--move` fails closed and names the exact hub
+///   path to remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_conflicting_ref_commit_and_names_empty_hub_files() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    // 1. Seed `models--org--refc` with `refs/main = c1`.
+    let s1 = base.join("refc-1/hub");
+    simple_repo(&s1, "models--org--refc", b"first-rev");
+    assert_eq!(
+        wait_job(&c, p.hf_import(opts(s1, false, Some(mh.clone()))))
+            .await
+            .error,
+        None
+    );
+
+    // 2. Source with `refs/main = c2` pointing to a second revision:
+    //    `--move` MUST refuse and name `refs/main`, hub path, `c2`, and `c1`.
+    let s2 = base.join("refc-2/hub");
+    let m2 = s2.join("models--org--refc");
+    write(&m2.join("blobs/etag-new"), b"second-rev");
+    std::fs::create_dir_all(m2.join("snapshots/c2")).unwrap();
+    symlink("../../blobs/etag-new", m2.join("snapshots/c2/w.bin")).unwrap();
+    write(&m2.join("refs/main"), b"c2");
+
+    let j = wait_job(&c, p.hf_import(opts(s2.clone(), true, Some(mh.clone())))).await;
+    let err = j.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("refs/main")
+            && err.contains("/hub/models--org--refc/refs/main")
+            && err.contains("c2")
+            && err.contains("c1"),
+        "conflicting refs/main must refuse naming ref, hub path, and both commits: {j:?}"
+    );
+    assert!(
+        s2.symlink_metadata().unwrap().is_dir(),
+        "source must stay intact on conflicting ref"
+    );
+    assert_eq!(std::fs::read(m2.join("refs/main")).unwrap(), b"c2");
+    assert_eq!(
+        read_path(&c, "/hub/models--org--refc/refs/main").await,
+        b"c1"
+    );
+
+    // Plain non-`--move` import still succeeds and keeps hub's existing `c1`.
+    let j_plain = wait_job(&c, p.hf_import(opts(s2.clone(), false, Some(mh.clone())))).await;
+    assert_eq!(j_plain.error, None, "{j_plain:?}");
+    assert_eq!(
+        read_path(&c, "/hub/models--org--refc/refs/main").await,
+        b"c1"
+    );
+
+    // 3. Empty 0-byte `refs/main` and empty 0-byte `trees/c1.json` in the hub
+    //    (e.g. left by a kill between create and write): `--move` refuses and
+    //    names the exact hub file path.
+    for (repo, what) in [
+        ("models--org--emptyref", "refs/main"),
+        ("models--org--emptytree", "trees/c1.json"),
+    ] {
+        let s = base.join(format!("empty-{repo}/hub"));
+        let m = simple_repo(&s, repo, b"abc");
+        write(&m.join("trees/c1.json"), b"{\"v\": 1}");
+        let target = mh.join(repo).join(what);
+        blk(move || {
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"").unwrap();
+        })
+        .await;
+        let expected_ns = format!("/hub/{repo}/{what}");
+        let j = wait_job(&c, p.hf_import(opts(s.clone(), true, Some(mh.clone())))).await;
+        let err = j.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains(&expected_ns) && err.contains("empty"),
+            "empty {what} must fail naming exact hub path {expected_ns}: {j:?}"
+        );
+        assert!(s.symlink_metadata().unwrap().is_dir());
+    }
+}

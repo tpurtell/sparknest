@@ -26,7 +26,7 @@ use nest_data::Vfs;
 use nest_store::ObjectKey;
 use nest_types::move_guard::{HOST_MARKER, STORE_MARKER, is_fuse_magic};
 use nest_types::{
-    FileId, FileKind, GenState, Generation, NestError, NestResult, ReplicaState, StoreId,
+    FileId, FileKind, GenState, Generation, NestError, NestResult, NodeId, ReplicaState, StoreId,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1922,9 +1922,126 @@ pub(crate) fn verify_pre_import_canary(
     check_fn().map_err(|e| NestError::Invalid(e.to_string()))
 }
 
+/// Confirm that a file with NO local copy on this host is actually readable
+/// right now from an online remote holder (or remote archive gateway), with
+/// zero content hashing:
+/// - For non-empty files (`size > 0`), reads 1 byte at `size - 1` through `Vfs`.
+/// - For 0-byte files (`size == 0`), where `Vfs::read` short-circuits locally
+///   at EOF without contacting any holder, pings holder host(s) via
+///   `AdminReq::Info` to confirm at least one holder is online.
+pub(crate) async fn confirm_remote_file_readable(
+    vfs: &Arc<Vfs>,
+    fid: FileId,
+    size: u64,
+    live_stores: &[StoreId],
+    owner: Option<NodeId>,
+) -> NestResult<()> {
+    if size > 0 {
+        let (fh, _) = vfs.open(fid, 0).await?;
+        let res = vfs.read(fh, size - 1, 1).await;
+        vfs.release(fh, None).await;
+        let got = res?;
+        if got.len() != 1 {
+            return Err(NestError::Unavailable(format!(
+                "remote copy returned {} byte(s) at offset {} (expected 1)",
+                got.len(),
+                size - 1
+            )));
+        }
+        return Ok(());
+    }
+
+    let me = vfs.data().id();
+    let mut hosts = Vec::new();
+    for &store in live_stores {
+        match store.host() {
+            Some(h) if h != me && !hosts.contains(&h) => hosts.push(h),
+            Some(_) => {}
+            None => {
+                if let Some((_, cfg)) = vfs.data().archive_row(store) {
+                    for h in cfg.gateways {
+                        if h != me && !hosts.contains(&h) {
+                            hosts.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(h) = owner
+        && h != me
+        && !hosts.contains(&h)
+    {
+        hosts.push(h);
+    }
+    if hosts.is_empty() {
+        return Err(NestError::Unavailable(
+            "no reachable holder for 0-byte file".into(),
+        ));
+    }
+    let rpc = vfs.data().meta().rpc();
+    for host in &hosts {
+        if crate::admin::call(
+            rpc,
+            *host,
+            &crate::admin::AdminReq::Info,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(NestError::Unavailable(format!(
+        "every host holding this file is unreachable: {hosts:?}"
+    )))
+}
+
+/// Read the trimmed commit ID string of a tiny Hugging Face `refs/*` file
+/// through `Vfs` (max 4 KiB). Also confirms remote reachability when the ref
+/// lives on another host.
+pub(crate) async fn read_vfs_ref_commit(
+    vfs: &Arc<Vfs>,
+    fid: FileId,
+    size: u64,
+    ns_path: &str,
+) -> NestResult<String> {
+    const MAX_REF_BYTES: u64 = 4096;
+    if size > MAX_REF_BYTES {
+        return Err(NestError::Invalid(format!(
+            "ref file at {ns_path} is unexpectedly large ({size} bytes)"
+        )));
+    }
+    if size == 0 {
+        return Ok(String::new());
+    }
+    let (fh, _) = vfs.open(fid, 0).await?;
+    let res: NestResult<Vec<u8>> = async {
+        let mut out = Vec::with_capacity(size as usize);
+        while (out.len() as u64) < size {
+            let want = (size - out.len() as u64).min(MAX_REF_BYTES) as u32;
+            let got = vfs.read(fh, out.len() as u64, want).await?;
+            if got.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&got);
+        }
+        Ok(out)
+    }
+    .await;
+    vfs.release(fh, None).await;
+    let bytes = res?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| NestError::Invalid(format!("ref file at {ns_path} is not valid UTF-8")))?;
+    Ok(text.trim().to_string())
+}
+
 /// Linearizable check that every verified file/tree/ref still resolves in the
 /// cluster namespace to the exact `(FileId, generation, size)` verified before
-/// swap and still holds at least one live replica (or active owner if mutable).
+/// swap, still holds at least one live replica (or active owner if mutable),
+/// and for any file with no local copy on this host, is still readable from an
+/// online remote holder.
 pub(crate) fn verify_cluster_targets_live(
     ctx: &MoveCtx,
     targets: &[VerifiedClusterTarget],
@@ -1935,10 +2052,20 @@ pub(crate) fn verify_cluster_targets_live(
     ctx.rt
         .block_on(ctx.vfs.data().meta().barrier())
         .map_err(|e| std::io::Error::other(format!("VFS barrier failed: {e}")))?;
-    let bad: Option<String> = ctx
+    let me = ctx.vfs.data().id();
+    type RemoteTarget = (
+        String,
+        FileId,
+        Generation,
+        u64,
+        Vec<StoreId>,
+        Option<NodeId>,
+    );
+    let check: Result<Vec<RemoteTarget>, String> = ctx
         .vfs
         .data()
         .with_reader(|c| {
+            let mut remote_only = Vec::new();
             for t in targets {
                 let mut p = t.ns_path.clone();
                 let mut resolved = None;
@@ -1972,14 +2099,14 @@ pub(crate) fn verify_cluster_targets_live(
                     }
                 }
                 let Some((id, a)) = resolved else {
-                    return Ok(Some(format!(
+                    return Ok(Err(format!(
                         "{} disappeared from the cluster before source cleanup",
                         t.ns_path
                     )));
                 };
                 if id != t.file_id || a.generation != t.generation || a.size != t.size || a.nlink == 0
                 {
-                    return Ok(Some(format!(
+                    return Ok(Err(format!(
                         "{} changed in the cluster before source cleanup (expected id={}/gen={}/size={}, got id={}/gen={}/size={}/nlink={})",
                         t.ns_path,
                         t.file_id.0,
@@ -1992,33 +2119,78 @@ pub(crate) fn verify_cluster_targets_live(
                     )));
                 }
                 if t.require_stable && a.gen_state != GenState::Stable {
-                    return Ok(Some(format!(
+                    return Ok(Err(format!(
                         "{} is no longer settled in the cluster",
                         t.ns_path
                     )));
                 }
-                let live = if a.gen_state == GenState::Stable {
+                let live_stores: Vec<StoreId> = if a.gen_state == GenState::Stable {
                     nest_meta::query::replicas(c, id)?
                         .into_iter()
-                        .any(|r| r.generation == t.generation && r.state == ReplicaState::Live)
+                        .filter(|r| r.generation == t.generation && r.state == ReplicaState::Live)
+                        .map(|r| r.store)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let live = if a.gen_state == GenState::Stable {
+                    !live_stores.is_empty()
                 } else {
                     a.owner.is_some()
                 };
                 if !live {
-                    return Ok(Some(format!(
+                    return Ok(Err(format!(
                         "{} has no live replica in the cluster",
                         t.ns_path
                     )));
                 }
+                let has_local = if a.gen_state == GenState::Stable {
+                    live_stores
+                        .iter()
+                        .any(|&s| ctx.vfs.data().store_for(s).is_some())
+                } else {
+                    a.owner == Some(me)
+                };
+                if !has_local {
+                    remote_only.push((
+                        t.ns_path.clone(),
+                        id,
+                        a.generation,
+                        a.size,
+                        live_stores,
+                        a.owner,
+                    ));
+                }
             }
-            Ok(None)
+            Ok(Ok(remote_only))
         })
         .map_err(|e| std::io::Error::other(format!("metadata: {e}")))?;
-    if let Some(why) = bad {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing hf import --move: {why}"),
-        ));
+    let remote_only = match check {
+        Ok(list) => list,
+        Err(why) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing hf import --move: {why}"),
+            ));
+        }
+    };
+    let mut probed: HashSet<(FileId, Generation)> = HashSet::new();
+    for (ns_path, fid, generation, size, live_stores, owner) in remote_only {
+        if !probed.insert((fid, generation)) {
+            continue;
+        }
+        if let Err(e) = ctx.rt.block_on(confirm_remote_file_readable(
+            &ctx.vfs,
+            fid,
+            size,
+            &live_stores,
+            owner,
+        )) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing hf import --move: {ns_path} has no online reachable copy ({e})"),
+            ));
+        }
     }
     Ok(())
 }

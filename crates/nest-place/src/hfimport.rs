@@ -42,8 +42,9 @@
 use crate::hfimport_move::{
     ActiveMoveGuard, EntryFp, ExpectedEntry, ExpectedTree, MoveCtx, SwapResult,
     VerifiedClusterTarget, VerifiedRepoData, audit_tree, check_distinct_mount_file,
-    leftover_asides, mount_root_of, rename_exchange, stat_source_regular_verified, swap_one_using,
-    sync_metadata_for_move, verify_local_store_links, verify_pre_import_canary,
+    confirm_remote_file_readable, leftover_asides, mount_root_of, read_vfs_ref_commit,
+    rename_exchange, stat_source_regular_verified, swap_one_using, sync_metadata_for_move,
+    verify_local_store_links, verify_pre_import_canary,
 };
 #[cfg(debug_assertions)]
 pub use crate::hfimport_move::{
@@ -55,7 +56,7 @@ use crate::selector;
 use nest_data::Vfs;
 use nest_types::move_guard::protected_dir_inode_set;
 use nest_types::{
-    FileId, FileKind, GenState, Generation, NestError, NestResult, ReplicaState, StoreId,
+    FileId, FileKind, GenState, Generation, NestError, NestResult, NodeId, ReplicaState, StoreId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -371,7 +372,9 @@ struct ResolvedRegular {
     generation: Generation,
     size: u64,
     live_stores: Vec<StoreId>,
+    owner: Option<NodeId>,
     has_live: bool,
+    has_local: bool,
 }
 
 /// Resolve a namespace path to a regular file, following symlinks.
@@ -383,6 +386,7 @@ fn resolve_regular_file(
     path: &str,
     require_stable: bool,
 ) -> NestResult<Option<ResolvedRegular>> {
+    let me = vfs.data().id();
     vfs.data()
         .with_reader(|c| {
             let mut p = path.to_string();
@@ -414,12 +418,21 @@ fn resolve_regular_file(
                         } else {
                             a.owner.is_some()
                         };
+                        let has_local = if a.gen_state == GenState::Stable {
+                            live_stores
+                                .iter()
+                                .any(|&s| vfs.data().store_for(s).is_some())
+                        } else {
+                            a.owner == Some(me)
+                        };
                         return Ok(Some(ResolvedRegular {
                             file_id: id,
                             generation: a.generation,
                             size: a.size,
                             live_stores,
+                            owner: a.owner,
                             has_live,
+                            has_local,
                         }));
                     }
                     FileKind::Symlink => {
@@ -522,6 +535,9 @@ async fn write_small(vfs: &Vfs, path: &str, body: &[u8]) -> NestResult<bool> {
                 r = Err(e);
             }
             vfs.release(fh, None).await;
+            if r.is_err() {
+                let _ = vfs.unlink(parent, name.as_bytes()).await;
+            }
             r
         }
         Err(NestError::Exists) => Ok(false),
@@ -1142,6 +1158,7 @@ async fn verify_all_for_move(
         let mut bad: Vec<String> = Vec::new();
         let mut data = VerifiedRepoData::default();
         let mut fp_cache: HashMap<(u64, u64, FileId), EntryFp> = HashMap::new();
+        let mut remote_confirmed: HashSet<(FileId, Generation)> = HashSet::new();
 
         'snaps: for (commit, files) in &r.snapshots {
             for (rel, f) in files {
@@ -1163,16 +1180,18 @@ async fn verify_all_for_move(
                 let ns_path = format!("{base}/snapshots/{commit}/{rel}");
                 let Some(resolved) = resolve_regular_file(vfs, &ns_path, true).ok().flatten()
                 else {
-                    bad.push(format!("{rel} (missing or unsettled in cluster)"));
+                    bad.push(format!(
+                        "{rel} (missing or unsettled in cluster at {ns_path})"
+                    ));
                     continue;
                 };
                 if !resolved.has_live {
-                    bad.push(format!("{rel} (no live replica in cluster)"));
+                    bad.push(format!("{rel} (no live replica in cluster at {ns_path})"));
                     continue;
                 }
                 if resolved.size != scan_fp.size {
                     bad.push(format!(
-                        "{rel} (size mismatch: source {}, cluster {})",
+                        "{rel} (size mismatch at {ns_path}: source {}, cluster {})",
                         scan_fp.size, resolved.size
                     ));
                     continue;
@@ -1212,7 +1231,7 @@ async fn verify_all_for_move(
                 let require_strict = !store_devs.contains(&scan_fp.dev);
                 let vfs_c = vfs.clone();
                 let src_path_c = src_path.clone();
-                let live_stores = resolved.live_stores;
+                let live_stores_check = resolved.live_stores.clone();
                 let (fid, generation, dst_size) =
                     (resolved.file_id, resolved.generation, resolved.size);
                 let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
@@ -1230,7 +1249,7 @@ async fn verify_all_for_move(
                         fid,
                         generation,
                         dst_size,
-                        &live_stores,
+                        &live_stores_check,
                         &src_path_c,
                         &cur_fp,
                     )?;
@@ -1245,6 +1264,26 @@ async fn verify_all_for_move(
                         continue;
                     }
                 };
+                // If this host does not hold a local copy, confirm an online
+                // remote holder actually answers with a 1-byte read (or peer
+                // probe for 0-byte files) before touching any source.
+                if !resolved.has_local && !remote_confirmed.contains(&(fid, generation)) {
+                    if let Err(e) = confirm_remote_file_readable(
+                        vfs,
+                        fid,
+                        dst_size,
+                        &resolved.live_stores,
+                        resolved.owner,
+                    )
+                    .await
+                    {
+                        bad.push(format!(
+                            "{rel} at {ns_path} (no online reachable copy: {e})"
+                        ));
+                        continue;
+                    }
+                    remote_confirmed.insert((fid, generation));
+                }
                 fp_cache.insert(cache_key, cur_fp);
                 data.files.insert(key, cur_fp);
                 data.targets.push(VerifiedClusterTarget {
@@ -1265,16 +1304,25 @@ async fn verify_all_for_move(
                 let ns_path = format!("{base}/trees/{name}");
                 let Some(resolved) = resolve_regular_file(vfs, &ns_path, false).ok().flatten()
                 else {
-                    bad.push(format!("trees/{name} (missing in cluster)"));
+                    bad.push(format!("trees/{name} (missing in cluster at {ns_path})"));
                     continue;
                 };
                 if !resolved.has_live {
-                    bad.push(format!("trees/{name} (no live replica in cluster)"));
+                    bad.push(format!(
+                        "trees/{name} (no live replica in cluster at {ns_path})"
+                    ));
+                    continue;
+                }
+                if resolved.size == 0 && scan_fp.size > 0 {
+                    bad.push(format!(
+                        "trees/{name} is empty in cluster at {ns_path} (source is {} bytes; remove the empty file in the hub and retry)",
+                        scan_fp.size
+                    ));
                     continue;
                 }
                 if resolved.size != scan_fp.size {
                     bad.push(format!(
-                        "trees/{name} (size mismatch: source {}, cluster {})",
+                        "trees/{name} (size mismatch at {ns_path}: source {}, cluster {})",
                         scan_fp.size, resolved.size
                     ));
                     continue;
@@ -1283,7 +1331,7 @@ async fn verify_all_for_move(
                 let vfs_c = vfs.clone();
                 let tree_path_c = tree_path.clone();
                 let scan_fp_c = *scan_fp;
-                let live_stores = resolved.live_stores;
+                let live_stores_check = resolved.live_stores.clone();
                 let (fid, generation, dst_size) =
                     (resolved.file_id, resolved.generation, resolved.size);
                 let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
@@ -1295,7 +1343,7 @@ async fn verify_all_for_move(
                         fid,
                         generation,
                         dst_size,
-                        &live_stores,
+                        &live_stores_check,
                         &tree_path_c,
                         &cur_fp,
                     )?;
@@ -1310,6 +1358,23 @@ async fn verify_all_for_move(
                         continue;
                     }
                 };
+                if !resolved.has_local && !remote_confirmed.contains(&(fid, generation)) {
+                    if let Err(e) = confirm_remote_file_readable(
+                        vfs,
+                        fid,
+                        dst_size,
+                        &resolved.live_stores,
+                        resolved.owner,
+                    )
+                    .await
+                    {
+                        bad.push(format!(
+                            "trees/{name} at {ns_path} (no online reachable copy: {e})"
+                        ));
+                        continue;
+                    }
+                    remote_confirmed.insert((fid, generation));
+                }
                 data.files
                     .insert(PathBuf::from(format!("trees/{name}")), cur_fp);
                 data.targets.push(VerifiedClusterTarget {
@@ -1330,18 +1395,26 @@ async fn verify_all_for_move(
                 let ns_path = format!("{base}/refs/{rel}");
                 let Some(resolved) = resolve_regular_file(vfs, &ns_path, false).ok().flatten()
                 else {
-                    bad.push(format!("refs/{rel} (missing in cluster)"));
+                    bad.push(format!("refs/{rel} (missing in cluster at {ns_path})"));
                     continue;
                 };
-                if !resolved.has_live || (resolved.size == 0 && !commit.is_empty()) {
-                    bad.push(format!("refs/{rel} (missing or empty in cluster)"));
+                if !resolved.has_live {
+                    bad.push(format!(
+                        "refs/{rel} (no live replica in cluster at {ns_path})"
+                    ));
+                    continue;
+                }
+                if resolved.size == 0 && !commit.is_empty() {
+                    bad.push(format!(
+                        "refs/{rel} is empty in cluster at {ns_path} (expected {commit}; remove the empty file in the hub and retry)"
+                    ));
                     continue;
                 }
                 let ref_path = r.dir.join("refs").join(rel);
                 let mount_file = mount_hub.join(&r.name).join("refs").join(rel);
                 let vfs_c = vfs.clone();
                 let scan_fp_c = *scan_fp;
-                let live_stores = resolved.live_stores;
+                let live_stores_check = resolved.live_stores.clone();
                 let (fid, generation, dst_size) =
                     (resolved.file_id, resolved.generation, resolved.size);
                 let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
@@ -1353,7 +1426,7 @@ async fn verify_all_for_move(
                         fid,
                         generation,
                         dst_size,
-                        &live_stores,
+                        &live_stores_check,
                         &ref_path,
                         &cur_fp,
                     )?;
@@ -1368,6 +1441,43 @@ async fn verify_all_for_move(
                         continue;
                     }
                 };
+                // Compare the hub's tiny commit-ID string against the source's
+                // ref (never silently drop a differing ref during `--move`).
+                // Reading through `Vfs` also confirms remote reachability when
+                // the ref lives on another host.
+                let hub_commit = match read_vfs_ref_commit(vfs, fid, dst_size, &ns_path).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        bad.push(format!("refs/{rel} at {ns_path} ({e})"));
+                        continue;
+                    }
+                };
+                if hub_commit != *commit {
+                    bad.push(format!(
+                        "refs/{rel} differs from cluster at {ns_path} (source: {commit}, cluster: {hub_commit})"
+                    ));
+                    continue;
+                }
+                if dst_size == 0
+                    && !resolved.has_local
+                    && !remote_confirmed.contains(&(fid, generation))
+                {
+                    if let Err(e) = confirm_remote_file_readable(
+                        vfs,
+                        fid,
+                        0,
+                        &resolved.live_stores,
+                        resolved.owner,
+                    )
+                    .await
+                    {
+                        bad.push(format!(
+                            "refs/{rel} at {ns_path} (no online reachable copy: {e})"
+                        ));
+                        continue;
+                    }
+                    remote_confirmed.insert((fid, generation));
+                }
                 data.files
                     .insert(PathBuf::from(format!("refs/{rel}")), cur_fp);
                 data.targets.push(VerifiedClusterTarget {
@@ -1791,11 +1901,29 @@ async fn fill_small_files(vfs: &Arc<Vfs>, base: &str, progress: &Mutex<ImportPro
                 && e.size <= SMALL
                 && !nest_meta::query::host_holds(c, e.file, e.generation, me).unwrap_or(true)
         });
-        Ok(m.entries)
+        let mut out = Vec::with_capacity(m.entries.len());
+        for e in m.entries {
+            let live_stores: Vec<StoreId> = nest_meta::query::replicas(c, e.file)
+                .map_err(sql)?
+                .into_iter()
+                .filter(|r| r.generation == e.generation && r.state == ReplicaState::Live)
+                .map(|r| r.store)
+                .collect();
+            out.push((e, live_stores));
+        }
+        Ok(out)
     });
-    for e in lacking.await.unwrap_or_default() {
+    for (e, live_stores) in lacking.await.unwrap_or_default() {
         if progress.lock().cancelled {
             break;
+        }
+        // Skip files whose only holders are offline instead of waiting
+        // `COPY_RECOVERY_WAIT` (120 s) per best-effort small file.
+        if let Err(err) =
+            confirm_remote_file_readable(vfs, e.file, e.size, &live_stores, None).await
+        {
+            tracing::debug!(path = %e.path, error = %err, "small file has no reachable holder; skipping fill");
+            continue;
         }
         if let Err(err) = vfs.replicate_here(e.file).await {
             tracing::debug!(path = %e.path, error = %err, "could not copy a small file here");
