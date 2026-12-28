@@ -437,6 +437,21 @@ impl ObjectStore {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        // Post-link verification: confirm the newly linked object holds the
+        // exact regular-file `(st_dev, st_ino)` verified before `linkat`
+        // (catches concurrent same-directory name swaps between check and link).
+        {
+            use std::os::unix::fs::MetadataExt;
+            let got = fs::symlink_metadata(&dst)?;
+            #[allow(clippy::unnecessary_cast)]
+            let want = (st.st_dev as u64, st.st_ino as u64);
+            if !got.file_type().is_file() || (got.dev(), got.ino()) != want {
+                let _ = fs::remove_file(&dst);
+                return Err(io::Error::other(
+                    "source file changed between check and link",
+                ));
+            }
+        }
         Ok(st.st_size as u64)
     }
 

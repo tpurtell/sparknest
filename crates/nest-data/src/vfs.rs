@@ -687,6 +687,17 @@ fn pread(f: &std::fs::File, offset: u64, len: u32) -> NestResult<Vec<u8>> {
     Ok(buf)
 }
 
+/// Source of a file for [`Vfs::adopt_local`] / [`Vfs::adopt_local_at`].
+#[derive(Clone)]
+enum AdoptSrc {
+    Path(std::path::PathBuf),
+    At {
+        dirfd: Arc<std::os::fd::OwnedFd>,
+        name: std::ffi::CString,
+        expect_dev_ino: Option<(u64, u64)>,
+    },
+}
+
 impl Vfs {
     /// Create the VFS, register it as this node's DATA service and as an
     /// observer of ownership and session effects.
@@ -4211,6 +4222,34 @@ impl Vfs {
         src: &std::path::Path,
         size: u64,
     ) -> NestResult<bool> {
+        self.adopt_local_with(file, AdoptSrc::Path(src.to_path_buf()), size)
+            .await
+    }
+
+    /// Fd-anchored [`Vfs::adopt_local`]: links `(dirfd, name)` directly via
+    /// `link_from_at` without path traversal and verifies `(st_dev, st_ino)`
+    /// when provided.
+    pub async fn adopt_local_at(
+        &self,
+        file: FileId,
+        dirfd: Arc<std::os::fd::OwnedFd>,
+        name: std::ffi::CString,
+        expect_dev_ino: Option<(u64, u64)>,
+        size: u64,
+    ) -> NestResult<bool> {
+        self.adopt_local_with(
+            file,
+            AdoptSrc::At {
+                dirfd,
+                name,
+                expect_dev_ino,
+            },
+            size,
+        )
+        .await
+    }
+
+    async fn adopt_local_with(&self, file: FileId, src: AdoptSrc, size: u64) -> NestResult<bool> {
         let a = self.raw_attr(file)?;
         if a.kind != FileKind::Regular {
             return Err(NestError::Invalid("not a regular file".into()));
@@ -4245,9 +4284,26 @@ impl Vfs {
                 Found::Listed => return Ok(false),
                 Found::Unanswered => {}
                 Found::Nothing => {
-                    let (c, src) = (claim.clone(), src.to_path_buf());
+                    let (c, src) = (claim.clone(), src.clone());
                     let linked = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        c.dest().link_from(&src, key)?;
+                        match &src {
+                            AdoptSrc::Path(p) => {
+                                c.dest().link_from(p, key)?;
+                            }
+                            AdoptSrc::At {
+                                dirfd,
+                                name,
+                                expect_dev_ino,
+                            } => {
+                                use std::os::fd::AsRawFd;
+                                c.dest().link_from_at(
+                                    dirfd.as_raw_fd(),
+                                    name,
+                                    *expect_dev_ino,
+                                    key,
+                                )?;
+                            }
+                        }
                         c.installed();
                         Ok(())
                     })

@@ -330,7 +330,8 @@ enum Cmd {
     Import {
         src: PathBuf,
         dst: String,
-        /// Remove the sources once imported.
+        /// Remove the sources once imported. Do not modify or rename files in
+        /// the source tree while --move is running.
         #[arg(long = "move")]
         mv: bool,
         /// none | all | blobs | auto (follow the destination's policy)

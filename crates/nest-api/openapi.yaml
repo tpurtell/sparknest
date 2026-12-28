@@ -747,6 +747,11 @@ paths:
                 move:
                   type: boolean
                   default: false
+                  description: >-
+                    Remove source files and empty directories once imported.
+                    Refused (400) for SparkNest store/state/data/mount paths or
+                    FUSE filesystems; do not modify or rename files in the
+                    source tree while move is running.
                 seal:
                   oneOf:
                     - $ref: "#/components/schemas/SealMode"

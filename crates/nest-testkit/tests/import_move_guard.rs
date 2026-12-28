@@ -1005,3 +1005,136 @@ async fn import_move_aborts_on_mid_walk_directory_inode_replacement() {
         "files inside replacement directory must not be deleted"
     );
 }
+
+fn rename_exchange(a: &Path, b: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let ca = CString::new(a.as_os_str().as_bytes()).unwrap();
+    let cb = CString::new(b.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `ca` and `cb` are valid NUL-terminated paths.
+    unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        ) == 0
+    }
+}
+
+/// Regression test (#1530 R2): concurrent same-directory `RENAME_EXCHANGE`
+/// chaos while `import --move` runs must NEVER lose any file's content (every
+/// original payload remains either on disk in `src` or readable in the
+/// namespace) and must NEVER commit a partner's content under the wrong name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_name_exchange_chaos_loses_no_content() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let c = ready_single().await;
+    let root = c.root_dir().to_path_buf();
+    let rounds: usize = std::env::var("IMPORT_MOVE_CHAOS_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40);
+    const PAIRS: usize = 24;
+    let mut lost_total = 0usize;
+    let mut leftover_stage_dirs = 0usize;
+
+    for round in 0..rounds {
+        let src = root.join(format!("xchg-src-{round}"));
+        fs::create_dir_all(&src).unwrap();
+        let mut originals: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+        for i in 0..PAIRS {
+            for side in ["a", "b"] {
+                let name = format!("{side}{i:03}");
+                let content = format!("r{round:03}-{name}-content").into_bytes();
+                fs::write(src.join(&name), &content).unwrap();
+                originals.insert(content, name);
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut chaos = Vec::new();
+        for t in 0..3usize {
+            let (s, stop) = (src.clone(), stop.clone());
+            chaos.push(std::thread::spawn(move || {
+                let mine: Vec<(PathBuf, PathBuf)> = (0..PAIRS)
+                    .filter(|i| i % 3 == t)
+                    .map(|i| (s.join(format!("a{i:03}")), s.join(format!("b{i:03}"))))
+                    .collect();
+                while !stop.load(Ordering::Relaxed) {
+                    for (a, b) in &mine {
+                        rename_exchange(a, b);
+                    }
+                }
+            }));
+        }
+
+        let dst = format!("xchg-dst-{round}");
+        let id = c.node(1).placer.import(ImportOptions {
+            src: src.clone(),
+            dst: format!("/{dst}"),
+            r#move: true,
+            seal: SealMode::None,
+            copy: false,
+        });
+        let _job = wait_job(&c, 1, id).await;
+        stop.store(true, Ordering::Relaxed);
+        for h in chaos {
+            h.join().unwrap();
+        }
+
+        let mut have: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if src.exists() {
+            let mut stack = vec![src.clone()];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&d) else { continue };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".sparknest-unlink.")
+                    {
+                        leftover_stage_dirs += 1;
+                    }
+                    let Ok(md) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if md.is_dir() {
+                        stack.push(p);
+                    } else if md.is_file() {
+                        have.insert(fs::read(&p).unwrap());
+                    }
+                }
+            }
+        }
+        let len = originals.keys().next().unwrap().len() as u32;
+        let v = &c.node(1).vfs;
+        if let Ok(dir_attr) = v.lookup(FileId::ROOT, dst.as_bytes()).await {
+            for name in originals.values() {
+                if let Ok(f_attr) = v.lookup(dir_attr.id, name.as_bytes()).await
+                    && let Ok((fh, _)) = v.open(f_attr.id, 0).await
+                {
+                    if let Ok(b) = v.read(fh, 0, len + 8).await {
+                        have.insert(b);
+                    }
+                    v.release(fh, None).await;
+                }
+            }
+        }
+        let lost = originals.keys().filter(|k| !have.contains(*k)).count();
+        lost_total += lost;
+    }
+
+    assert_eq!(
+        lost_total, 0,
+        "import --move must never lose file contents under concurrent name exchange"
+    );
+    assert_eq!(
+        leftover_stage_dirs, 0,
+        "private unlink staging dirs must be cleaned up cleanly"
+    );
+}

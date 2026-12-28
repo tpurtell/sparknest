@@ -56,6 +56,8 @@ pub struct ImportOptions {
     pub src: PathBuf,
     /// Namespace directory to import into (created if missing).
     pub dst: String,
+    /// Remove source files and empty directories once imported. Do not modify
+    /// or rename files in the source tree while `--move` is running.
     #[serde(default)]
     pub r#move: bool,
     #[serde(default = "auto")]
@@ -153,7 +155,7 @@ fn mutable_blob_sidecar(name: &[u8]) -> bool {
 /// `fstat` `(st_dev, st_ino)` identity so mid-walk symlink swaps or mounts
 /// appearing over queued directories cannot redirect reads or unlinks (#1530).
 struct VerifiedDir {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     dev: u64,
     ino: u64,
 }
@@ -297,7 +299,11 @@ fn verify_opened_dir(
             )));
         }
     }
-    Ok(VerifiedDir { fd, dev, ino })
+    Ok(VerifiedDir {
+        fd: Arc::new(fd),
+        dev,
+        ino,
+    })
 }
 
 fn open_dir_path(
@@ -512,48 +518,274 @@ fn readlink_at(parent: &VerifiedDir, name: &CStr) -> std::io::Result<Vec<u8>> {
     }
 }
 
+static STAGE_UNLINK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fstatat_nofollow_raw(dirfd: RawFd, name: &CStr) -> std::io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dirfd` is a valid directory fd, `name` is NUL-terminated, and
+    // `st` points to writable `libc::stat` storage.
+    let rc = unsafe {
+        libc::fstatat(
+            dirfd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0, so `st` is initialized.
+    Ok(unsafe { st.assume_init() })
+}
+
+/// Private `0700` staging directory created inside a verified source directory
+/// so each source entry is atomically isolated via `renameat2(..., RENAME_NOREPLACE)`,
+/// re-verified by `(st_dev, st_ino)` away from concurrent directory renames,
+/// and only then unlinked (or restored untouched on mismatch) (#1530).
+struct StageDir {
+    parent: Arc<VerifiedDir>,
+    name: CString,
+    fd: Option<OwnedFd>,
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        drop(self.fd.take());
+        // SAFETY: `self.parent` keeps the parent directory fd open, and
+        // `self.name` is a NUL-terminated single entry name; `AT_REMOVEDIR`
+        // removes the staging directory only if empty.
+        unsafe {
+            libc::unlinkat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+        }
+    }
+}
+
+impl StageDir {
+    fn create_in(parent: Arc<VerifiedDir>) -> std::io::Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = STAGE_UNLINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce: u64 = rand::random();
+            let raw_name = format!(".sparknest-unlink.{pid}.{seq}.{nonce:016x}");
+            let name = CString::new(raw_name).expect("ASCII name has no NUL");
+            // SAFETY: `parent.as_raw_fd()` is a valid directory fd and `name`
+            // is a NUL-terminated single entry name.
+            let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+            if rc != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(e);
+            }
+            // SAFETY: `parent.as_raw_fd()` is a valid directory fd and `name`
+            // is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` opens only the dir
+            // we just created.
+            let raw = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let e = std::io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                return Err(e);
+            }
+            // SAFETY: `raw >= 0` is a freshly opened descriptor owned here.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = match fstat_fd(fd.as_raw_fd()) {
+                Ok(st) => st,
+                Err(e) => {
+                    drop(fd);
+                    unsafe {
+                        libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+                    }
+                    return Err(e);
+                }
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (st.st_mode & 0o777) != 0o700 {
+                drop(fd);
+                unsafe {
+                    libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                return Err(std::io::Error::other(
+                    "staging unlink directory did not match expected private mode",
+                ));
+            }
+            return Ok(Self {
+                parent,
+                name,
+                fd: Some(fd),
+            });
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique staging unlink directory",
+        ))
+    }
+
+    fn stage_fd(&self) -> RawFd {
+        self.fd.as_ref().expect("StageDir open").as_raw_fd()
+    }
+
+    fn restore_entry(&self, slot: &CStr, orig_name: &CStr) {
+        // First try putting the mismatched entry straight back at its original
+        // name without overwriting anything (`RENAME_NOREPLACE`).
+        // SAFETY: both fds are valid open directories and both names are NUL-terminated.
+        let rc = unsafe {
+            libc::renameat2(
+                self.stage_fd(),
+                slot.as_ptr(),
+                self.parent.as_raw_fd(),
+                orig_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        // If another writer already created `orig_name`, preserve the isolated
+        // file under a unique sibling name rather than overwriting or dropping it.
+        let base = orig_name.to_bytes();
+        for _ in 0..16 {
+            let nonce: u64 = rand::random();
+            let mut candidate = base.to_vec();
+            candidate.extend_from_slice(format!(".sparknest-kept.{nonce:016x}").as_bytes());
+            if let Ok(c_cand) = CString::new(candidate) {
+                // SAFETY: valid directory fds and NUL-terminated single names.
+                let rc = unsafe {
+                    libc::renameat2(
+                        self.stage_fd(),
+                        slot.as_ptr(),
+                        self.parent.as_raw_fd(),
+                        c_cand.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if rc == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn unlink_verified(
+        &self,
+        name: &CStr,
+        display_path: &Path,
+        expect_dev: u64,
+        expect_ino: u64,
+        expect_mode_type: libc::mode_t,
+    ) -> NestResult<()> {
+        match fstatat_nofollow(&self.parent, name) {
+            Ok(st) => {
+                #[allow(clippy::unnecessary_cast)]
+                let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
+                if (st.st_mode & libc::S_IFMT) != expect_mode_type
+                    || (dev, ino) != (expect_dev, expect_ino)
+                {
+                    return Err(NestError::Invalid(format!(
+                        "refusing import --move: source entry {} changed before unlink",
+                        display_path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(NestError::Invalid(format!(
+                    "refusing import --move: cannot verify {} before unlink: {e}",
+                    display_path.display()
+                )));
+            }
+        }
+
+        let slot = c"0";
+        // Atomically move the entry into our private staging dir so concurrent
+        // renames in `self.parent` can no longer swap what `slot` names.
+        // SAFETY: both fds are valid directory fds and both names are NUL-terminated.
+        let rc = unsafe {
+            libc::renameat2(
+                self.parent.as_raw_fd(),
+                name.as_ptr(),
+                self.stage_fd(),
+                slot.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(NestError::Io(format!(
+                "staging {} for unlink: {e}",
+                display_path.display()
+            )));
+        }
+
+        // Re-verify the isolated entry inside the private staging directory.
+        let st = match fstatat_nofollow_raw(self.stage_fd(), slot) {
+            Ok(st) => st,
+            Err(e) => {
+                self.restore_entry(slot, name);
+                return Err(NestError::Invalid(format!(
+                    "refusing import --move: cannot verify staged {}: {e}",
+                    display_path.display()
+                )));
+            }
+        };
+        #[allow(clippy::unnecessary_cast)]
+        let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
+        if (st.st_mode & libc::S_IFMT) != expect_mode_type || (dev, ino) != (expect_dev, expect_ino)
+        {
+            self.restore_entry(slot, name);
+            return Err(NestError::Invalid(format!(
+                "refusing import --move: source entry {} changed before unlink (restored untouched)",
+                display_path.display()
+            )));
+        }
+
+        // SAFETY: `self.stage_fd()` is our private staging dir and `slot` has
+        // been verified to hold the exact `(expect_dev, expect_ino)` entry.
+        let rc = unsafe { libc::unlinkat(self.stage_fd(), slot.as_ptr(), 0) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::NotFound {
+                self.restore_entry(slot, name);
+                return Err(NestError::Io(format!(
+                    "unlinking {}: {e}",
+                    display_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn unlink_verified_entry(
-    parent: &VerifiedDir,
+    parent: &Arc<VerifiedDir>,
     name: &CStr,
     display_path: &Path,
     expect_dev: u64,
     expect_ino: u64,
     expect_mode_type: libc::mode_t,
 ) -> NestResult<()> {
-    match fstatat_nofollow(parent, name) {
-        Ok(st) => {
-            #[allow(clippy::unnecessary_cast)]
-            let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
-            if (st.st_mode & libc::S_IFMT) != expect_mode_type
-                || (dev, ino) != (expect_dev, expect_ino)
-            {
-                return Err(NestError::Invalid(format!(
-                    "refusing import --move: source entry {} changed before unlink",
-                    display_path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(NestError::Invalid(format!(
-                "refusing import --move: cannot verify {} before unlink: {e}",
-                display_path.display()
-            )));
-        }
-    }
-    // SAFETY: `parent.as_raw_fd()` is a verified directory fd and `name` is a
-    // NUL-terminated single entry name; flags=0 unlinks only the entry itself.
-    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(NestError::Io(format!(
-                "unlinking {}: {e}",
-                display_path.display()
-            )));
-        }
-    }
-    Ok(())
+    let stage = StageDir::create_in(parent.clone()).map_err(|e| {
+        NestError::Io(format!(
+            "creating unlink staging dir for {}: {e}",
+            display_path.display()
+        ))
+    })?;
+    stage.unlink_verified(name, display_path, expect_dev, expect_ino, expect_mode_type)
 }
 
 fn rmdir_verified_entry(
@@ -615,14 +847,17 @@ fn open_root_parent_for_removal(
         return Ok(None);
     }
     let empty = HashSet::new();
-    let parent_fd = open_dir_path(parent, false, None, false, &empty)?;
+    let parent_fd = match open_dir_path(parent, false, None, false, &empty) {
+        Ok(fd) => fd,
+        // Parent dir may not be readable (e.g. restricted container/home parent):
+        // skip root `rmdir` at the end rather than failing the import.
+        Err(_) => return Ok(None),
+    };
     let name_c = cstring_bytes(name.as_bytes(), root_path)?;
-    let st = fstatat_nofollow(&parent_fd, &name_c).map_err(|e| {
-        NestError::Invalid(format!(
-            "cannot verify import --move source {}: {e}",
-            root_path.display()
-        ))
-    })?;
+    let st = match fstatat_nofollow(&parent_fd, &name_c) {
+        Ok(st) => st,
+        Err(_) => return Ok(None),
+    };
     #[allow(clippy::unnecessary_cast)]
     let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (dev, ino) != (root_dev, root_ino) {
@@ -786,10 +1021,32 @@ pub async fn run_with_mountpoint(
             let real = check_move_source_with_roots(&check_src, &roots)?;
             let protected_inodes = protected_dir_inode_set(&roots)?;
             let root_dir = open_dir_path(&real, true, None, true, &protected_inodes)?;
-            check_move_tree_with_roots(&real, root_dir.dev, &roots)?;
-            let root_parent = open_root_parent_for_removal(&real, root_dir.dev, root_dir.ino)?;
+            // Re-verify the live kernel path of the already-opened `root_dir` fd
+            // so a path swap between check and open cannot bypass containment.
+            let opened = std::fs::read_link(format!("/proc/self/fd/{}", root_dir.as_raw_fd()))
+                .map_err(|e| {
+                    NestError::Invalid(format!(
+                        "cannot verify opened import --move source {}: {e}",
+                        real.display()
+                    ))
+                })?;
+            let verified = check_move_source_with_roots(&opened, &roots)?;
+            let vmd = std::fs::metadata(&verified).map_err(|e| {
+                NestError::Invalid(format!(
+                    "cannot verify opened import --move source {}: {e}",
+                    verified.display()
+                ))
+            })?;
+            if (vmd.dev(), vmd.ino()) != (root_dir.dev, root_dir.ino) {
+                return Err(NestError::Invalid(format!(
+                    "refusing import --move: source directory {} identity changed during open",
+                    real.display()
+                )));
+            }
+            check_move_tree_with_roots(&verified, root_dir.dev, &roots)?;
+            let root_parent = open_root_parent_for_removal(&verified, root_dir.dev, root_dir.ino)?;
             Ok::<_, NestError>(RunContext {
-                src: real,
+                src: verified,
                 root_dir: Arc::new(root_dir),
                 root_parent,
                 protected_inodes: Arc::new(protected_inodes),
@@ -976,19 +1233,28 @@ async fn run_checked(
                 if opts.r#move && edev != root_dir.dev {
                     // Cross-device child (e.g. a mount appearing mid-walk):
                     // verify it via `openat(O_NOFOLLOW | O_DIRECTORY)` + `fstatfs`
-                    // immediately before queuing.
+                    // immediately before queuing. Abort on tamper/FUSE (`Invalid`),
+                    // skip on benign I/O error.
                     let (p_fd, n_c, p_path, p_inodes) = (
                         dir_fd.clone(),
                         name_c.clone(),
                         path.clone(),
                         protected_inodes.clone(),
                     );
-                    tokio::task::spawn_blocking(move || {
+                    let checked = tokio::task::spawn_blocking(move || {
                         open_child_dir(&p_fd, &n_c, &p_path, Some((edev, eino)), true, &p_inodes)
                             .map(|_| ())
                     })
                     .await
-                    .map_err(|e| NestError::Io(e.to_string()))??;
+                    .map_err(|e| NestError::Io(e.to_string()))?;
+                    match checked {
+                        Ok(()) => {}
+                        Err(e @ NestError::Invalid(_)) => return Err(e),
+                        Err(e) => {
+                            progress.lock().errors.push(e.to_string());
+                            continue;
+                        }
+                    }
                 }
                 match ensure_dir(&vfs, item.id, &name).await {
                     Ok((child, created)) => {
@@ -1059,30 +1325,17 @@ async fn run_checked(
                         .with_reader(|c| query::lookup(c, item.id, &name))
                         .map_err(sql)?;
                     if let Some(file) = existing {
-                        if opts.r#move {
-                            // Verify `path` still resolves to the exact `(edev, eino)`
-                            // observed on `dir_fd` before handing it to `adopt_local`.
-                            let check_path = path.clone();
-                            let same = tokio::task::spawn_blocking(move || {
-                                std::fs::symlink_metadata(&check_path)
-                                    .ok()
-                                    .is_some_and(|m| {
-                                        m.file_type().is_file()
-                                            && m.dev() == edev
-                                            && m.ino() == eino
-                                    })
-                            })
-                            .await
-                            .map_err(|e| NestError::Io(e.to_string()))?;
-                            if !same {
-                                return Err(NestError::Invalid(format!(
-                                    "refusing import --move: source entry {} changed during move",
-                                    path.display()
-                                )));
-                            }
-                        }
                         let r = match stored_blob(&vfs, item.id, file) {
-                            Ok(file) => vfs.adopt_local(file, &path, size).await,
+                            Ok(file) => {
+                                vfs.adopt_local_at(
+                                    file,
+                                    dir_fd.fd.clone(),
+                                    name_c.clone(),
+                                    Some((edev, eino)),
+                                    size,
+                                )
+                                .await
+                            }
                             Err(e) => Err(e),
                         };
                         match r {
@@ -1160,19 +1413,37 @@ async fn run_checked(
     if opts.r#move {
         // Remove now-empty source directories deepest-first, verifying each
         // directory chain from `root_dir` and removing via `unlinkat(AT_REMOVEDIR)`.
+        // Abort on tamper/identity-mismatch (`NestError::Invalid`), but ignore
+        // benign I/O errors removing leftover directories after a finished move.
         child_dirs_seen.sort_by_key(|(_, chain)| std::cmp::Reverse(chain.len()));
         tokio::task::spawn_blocking(move || {
             for (path, chain) in child_dirs_seen {
                 let Some(((child_name, cdev, cino), parent_chain)) = chain.split_last() else {
                     continue;
                 };
-                let parent_fd =
-                    open_verified_chain(&root_dir, parent_chain, &path, true, &protected_inodes)?;
-                rmdir_verified_entry(&parent_fd, child_name, &path, *cdev, *cino)?;
+                let parent_fd = match open_verified_chain(
+                    &root_dir,
+                    parent_chain,
+                    &path,
+                    true,
+                    &protected_inodes,
+                ) {
+                    Ok(fd) => fd,
+                    Err(e @ NestError::Invalid(_)) => return Err(e),
+                    Err(_) => continue,
+                };
+                if let Err(e @ NestError::Invalid(_)) =
+                    rmdir_verified_entry(&parent_fd, child_name, &path, *cdev, *cino)
+                {
+                    return Err(e);
+                }
             }
             drop(root_dir);
-            if let Some((parent_fd, root_name, rdev, rino)) = root_parent {
-                rmdir_verified_entry(&parent_fd, &root_name, &src, rdev, rino)?;
+            if let Some((parent_fd, root_name, rdev, rino)) = root_parent
+                && let Err(e @ NestError::Invalid(_)) =
+                    rmdir_verified_entry(&parent_fd, &root_name, &src, rdev, rino)
+            {
+                return Err(e);
             }
             Ok::<_, NestError>(())
         })
@@ -1519,6 +1790,12 @@ async fn flush(
     }
     if !to_unlink.is_empty() {
         tokio::task::spawn_blocking(move || {
+            // Group by parent `VerifiedDir` fd so each directory gets one
+            // short-lived private `StageDir` (at most one extra fd open at a
+            // time), then drop it immediately after unlinking that dir's entries.
+            type UnlinkGroup = (Arc<VerifiedDir>, Vec<(PathBuf, AnchoredFile)>);
+            let mut by_dir: Vec<UnlinkGroup> = Vec::new();
+            let mut dir_idx: HashMap<RawFd, usize> = HashMap::new();
             for (s, anchored) in to_unlink {
                 let Some(a) = anchored else {
                     return Err(NestError::Invalid(format!(
@@ -1526,7 +1803,20 @@ async fn flush(
                         s.display()
                     )));
                 };
-                unlink_verified_entry(&a.dir, &a.name, &s, a.dev, a.ino, libc::S_IFREG)?;
+                let raw = a.dir.as_raw_fd();
+                if let Some(&idx) = dir_idx.get(&raw) {
+                    by_dir[idx].1.push((s, a));
+                } else {
+                    dir_idx.insert(raw, by_dir.len());
+                    by_dir.push((a.dir.clone(), vec![(s, a)]));
+                }
+            }
+            for (dir, items) in by_dir {
+                let stage = StageDir::create_in(dir)
+                    .map_err(|e| NestError::Io(format!("creating unlink staging dir: {e}")))?;
+                for (s, a) in items {
+                    stage.unlink_verified(&a.name, &s, a.dev, a.ino, libc::S_IFREG)?;
+                }
             }
             Ok::<_, NestError>(())
         })
