@@ -143,8 +143,10 @@ either re-run with `--move` (which verifies every file's cluster metadata
 and live replicas and runs pre-swap mount/alias canary and same-mount
 checks before atomically replacing clean caches with a symlink to the hub,
 keeping any unimported files intact) or remove the old cache directory
-manually. Never manually remove a directory if it is the SparkNest mount
-itself, a symlink to it, or a bind mount of it:
+manually. Note that between the final pre-unlink reachability check and the
+end of the unlinks, a sole remote holder that fails holds the only copy.
+Never manually remove a directory if it is the SparkNest mount itself, a
+symlink to it, or a bind mount of it:
 
 ```sh
 nest hf import ~/.cache/huggingface --move --wait

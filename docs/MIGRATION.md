@@ -64,8 +64,10 @@ Resume jobs, check that models load from `/mnt/sparknest/hf-home`, and then
 re-run with `--move` (which verifies cluster metadata, live replicas, and
 pre-swap mount/alias canary checks before atomically replacing clean caches
 with a symlink to the hub) or remove `~/.cache/huggingface/hub` manually
-once verified. Never manually remove a directory if it is the SparkNest
-mount itself, a symlink to it, or a bind mount of it.
+once verified. Between the final pre-unlink reachability check and the end
+of the unlinks, a failing sole remote holder holds the only copy. Never
+manually remove a directory if it is the SparkNest mount itself, a symlink
+to it, or a bind mount of it.
 
 ## 3. Adopt each Spark's cache (1.1 to 1.7 TB each)
 

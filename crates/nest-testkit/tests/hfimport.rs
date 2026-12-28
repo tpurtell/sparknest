@@ -2720,11 +2720,13 @@ async fn move_refuses_when_sole_remote_holder_is_offline() {
         .expect("FUSE (/dev/fuse) required for hf import --move tests");
     let mh = mp.join("hub");
 
-    // 1. Seed a non-empty model AND a 0-byte-only model (no refs/, so ONLY the
-    //    0-byte blob exercises the `size == 0` remote-holder probe) on node 3 ONLY.
+    // 1. Seed a non-empty model AND a 0-byte-only model (both with no refs/, so
+    //    `offbig` genuinely exercises the 1-byte remote readback probe and
+    //    `offempty` exercises the `size == 0` peer liveness probe) on node 3 ONLY.
     let seed = c.root_dir().join("offline-seed/hub");
     let payload = vec![7u8; 2 << 20];
-    simple_repo(&seed, "models--org--offbig", &payload);
+    let m_big_seed = simple_repo(&seed, "models--org--offbig", &payload);
+    std::fs::remove_dir_all(m_big_seed.join("refs")).unwrap();
     let m_empty_seed = simple_repo(&seed, "models--org--offempty", b"");
     std::fs::remove_dir_all(m_empty_seed.join("refs")).unwrap();
     let j3 = c.node(3).placer.hf_import(opts(seed, false, None));
@@ -2749,7 +2751,8 @@ async fn move_refuses_when_sole_remote_holder_is_offline() {
     // 3. Cross-fs `--move` on node 1 for the non-empty model -> MUST refuse and keep source!
     let t_big = tempfile::tempdir_in(shm).unwrap();
     let hub_big = t_big.path().join("hub");
-    simple_repo(&hub_big, "models--org--offbig", &payload);
+    let m_big = simple_repo(&hub_big, "models--org--offbig", &payload);
+    std::fs::remove_dir_all(m_big.join("refs")).unwrap();
     let j_big_id = c
         .node(1)
         .placer
@@ -2761,9 +2764,10 @@ async fn move_refuses_when_sole_remote_holder_is_offline() {
     let j_big = c.node(1).placer.job(j_big_id).unwrap();
     assert!(
         j_big.error.as_deref().is_some_and(|e| {
-            e.contains("no online reachable copy") || e.contains("unreachable")
+            e.contains("w.bin")
+                && (e.contains("no online reachable copy") || e.contains("unreachable"))
         }),
-        "offline sole holder (non-empty) MUST refuse --move: {j_big:?}"
+        "offline sole holder (non-empty) MUST refuse --move via remote blob probe: {j_big:?}"
     );
     assert!(
         hub_big.symlink_metadata().unwrap().is_dir(),
@@ -2920,5 +2924,165 @@ async fn move_refuses_conflicting_ref_commit_and_names_empty_hub_files() {
             "empty {what} must fail naming exact hub path {expected_ns}: {j:?}"
         );
         assert!(s.symlink_metadata().unwrap().is_dir());
+    }
+}
+
+/// Repeated reachability check in `verify_cluster_targets_live` (#1524):
+/// when the sole remote holder (`n3`) is partitioned after `n1` has warmed the
+/// file through its mount, `--move` must still refuse:
+/// - before swap (`swap`): source stays untouched as a real directory;
+/// - before unlink (`unlink`): source is restored intact via `swap_back`;
+/// - before unlink with `swap_back` denied (`unlink+noback`): old tree stays
+///   complete at `.hub.sparknest-moved-*`, error and notes name that path, and
+///   a second run refuses both while `n3` is down and after it heals.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_rechecks_remote_holder_reachability_before_swap_and_unlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let shm = Path::new("/dev/shm");
+    assert!(shm.is_dir(), "/dev/shm required for cross-fs move test");
+
+    for mode in ["swap", "unlink", "unlink+noback"] {
+        let c = ready(3).await;
+        let mp = c
+            .mount(1)
+            .expect("FUSE (/dev/fuse) required for hf import --move tests");
+        let _u = UnmountGuard(&c, 1);
+        let mh = mp.join("hub");
+        let seed = c.root_dir().join("recheck-seed/hub");
+        let body = vec![7u8; 20 << 20];
+        simple_repo(&seed, "models--org--a", &body);
+        let seed_id = c.node(3).placer.hf_import(opts(seed, false, None));
+        c.eventually("n3 seed", Duration::from_secs(60), |c| {
+            c.node(3).placer.job(seed_id).is_some_and(|j| j.finished)
+        })
+        .await;
+        assert_eq!(c.node(3).placer.job(seed_id).unwrap().error, None);
+        c.converge().await;
+        assert_eq!(live_stores(&c, "/hub/models--org--a/blobs/etag-w"), vec![3]);
+
+        // Warm mount/page caches on n1 so a false cache hit would be exposed.
+        let mounted_file = mh.join("models--org--a/snapshots/c1/w.bin");
+        let warm = blk(move || std::fs::read(mounted_file).map(|b| b.len()))
+            .await
+            .expect("n1 warm read");
+        assert_eq!(warm, body.len());
+
+        let t = tempfile::tempdir_in(shm).unwrap();
+        let hub = t.path().join("p/hub");
+        let m = simple_repo(&hub, "models--org--a", &body);
+        let p = hub.parent().unwrap().to_path_buf();
+
+        let (at_tx, at_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let hook: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+            let _ = at_tx.send(());
+            let _ = go_rx.recv();
+        }));
+        if mode == "swap" {
+            nest_place::hfimport::set_before_move_swap_for_test(&c.node(1).vfs, hook);
+        } else {
+            nest_place::hfimport::set_before_move_unlink_for_test(&c.node(1).vfs, hook);
+        }
+
+        let id = c
+            .node(1)
+            .placer
+            .hf_import(opts(hub.clone(), true, Some(mh.clone())));
+        wait_held(at_rx).await;
+
+        c.partition(&[1, 2], &[3]);
+        let perms_guard = if mode == "unlink+noback" {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Some(RestorePerms(p.clone()))
+        } else {
+            None
+        };
+        let _ = go_tx.send(());
+
+        c.eventually("recheck job", Duration::from_secs(120), |c| {
+            c.node(1).placer.job(id).is_some_and(|j| j.finished)
+        })
+        .await;
+        drop(perms_guard);
+
+        let j = c.node(1).placer.job(id).unwrap();
+        let err = j.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("w.bin")
+                && (err.contains("no online reachable copy") || err.contains("unreachable")),
+            "{mode}: expected unreachable-holder refusal for w.bin: {j:?}"
+        );
+
+        let kept: Vec<_> = ls_names(&p)
+            .into_iter()
+            .map(|n| p.join(n))
+            .filter(|d| d.symlink_metadata().is_ok_and(|md| md.is_dir()))
+            .map(|d| std::fs::read(d.join("models--org--a/blobs/etag-w")).is_ok_and(|b| b == body))
+            .collect();
+        assert_eq!(kept, vec![true], "{mode}: source content must be preserved");
+
+        match mode {
+            "swap" => {
+                assert!(hub.symlink_metadata().unwrap().is_dir());
+                assert!(m.join("blobs/etag-w").exists());
+                assert_eq!(ls_names(&p), vec!["hub"]);
+            }
+            "unlink" => {
+                assert!(
+                    err.contains("restored source"),
+                    "{mode}: expected swap_back confirmation: {j:?}"
+                );
+                assert!(hub.symlink_metadata().unwrap().is_dir());
+                assert!(m.join("blobs/etag-w").exists());
+                assert_eq!(ls_names(&p), vec!["hub"]);
+            }
+            "unlink+noback" => {
+                let leftovers: Vec<_> = ls_names(&p)
+                    .into_iter()
+                    .filter(|n| n.starts_with(".hub.sparknest-moved-"))
+                    .collect();
+                assert_eq!(leftovers.len(), 1, "{mode}: expected one leftover tree");
+                let leftover_path = p.join(&leftovers[0]).display().to_string();
+                assert!(
+                    err.contains("restore from") && err.contains(&leftover_path),
+                    "{mode}: error must name failed restore path {leftover_path}: {j:?}"
+                );
+                assert!(
+                    j.notes
+                        .iter()
+                        .any(|n| n.contains("original files preserved at")
+                            && n.contains(&leftover_path)),
+                    "{mode}: notes must name preserved path {leftover_path}: {j:?}"
+                );
+                assert!(hub.symlink_metadata().unwrap().file_type().is_symlink());
+
+                for (what, heal) in [("holder still off", false), ("holder back", true)] {
+                    if heal {
+                        c.heal();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    let j2_id =
+                        c.node(1)
+                            .placer
+                            .hf_import(opts(hub.clone(), true, Some(mh.clone())));
+                    let j2 = wait_job(&c, j2_id).await;
+                    let err2 = j2.error.as_deref().unwrap_or("");
+                    assert!(
+                        err2.contains("leftover old tree") && err2.contains(&leftover_path),
+                        "{mode} second run ({what}): must refuse naming {leftover_path}: {j2:?}"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 }
