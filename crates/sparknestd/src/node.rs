@@ -216,7 +216,11 @@ impl Node {
         // From here until the recovery is done, the marker says how far it
         // is, written before each change it stands for (ADR-111).
         match &outcome {
-            crate::recovery::Outcome::Normal => {}
+            crate::recovery::Outcome::Normal { .. } => {
+                if runstate.plan().is_some() {
+                    runstate.plan_done()?;
+                }
+            }
             crate::recovery::Outcome::Join(_) => {
                 runstate.set_aside(None)?;
                 let aside = nest_raft::seed::discard(&cfg.node.state_dir, "join")?;
@@ -230,7 +234,8 @@ impl Node {
                 runstate.installed(plan.seed == id.0)?;
             }
         }
-        let trust_local = prior.checked() && outcome == crate::recovery::Outcome::Normal;
+        let trust_local =
+            prior.checked() && matches!(outcome, crate::recovery::Outcome::Normal { .. });
         step::at("installed");
         // Transfers into the live store write directly, 4 × 4 MiB in flight:
         // enough to saturate raptor's NVMe (6.7 GB/s measured; 3.5 at 1),
@@ -280,6 +285,9 @@ impl Node {
         mc.propose_deadline = tuning.propose_deadline;
         mc.handoff = tuning.handoff.clone();
         mc.checkpoint_interval = tuning.checkpoint_interval;
+        if let crate::recovery::Outcome::Normal { vote_floor } = &outcome {
+            mc.vote_floor = *vote_floor;
+        }
         if let crate::recovery::Outcome::Join(inc) = &outcome {
             mc.join_incarnation = inc.clone();
         }
@@ -289,7 +297,7 @@ impl Node {
         };
         mc.founding = refound.is_some_and(|p| p.seed == id.0);
         let incarnation = match &outcome {
-            crate::recovery::Outcome::Normal => local.incarnation.clone(),
+            crate::recovery::Outcome::Normal { .. } => local.incarnation.clone(),
             crate::recovery::Outcome::Join(id) => id.clone(),
             crate::recovery::Outcome::Refound(plan) => Some(plan.id.clone()),
         };
@@ -820,6 +828,7 @@ impl Node {
         let ours = meta.incarnation();
         crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), plan, catch_up)
             .await?;
+        meta.clear_vote_floor();
         runstate.raft_sound()?;
         step::at("caught up");
         // Ensure caught-up metadata is durable on a majority of voters before

@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct LogStore {
     node: nest_types::NodeId,
     pub purged_next: Arc<AtomicU64>,
+    pub(crate) log_tail: Arc<Mutex<Option<LogId>>>,
     db: Arc<Mutex<Connection>>,
     _sync_fd: Arc<std::fs::File>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -121,6 +122,38 @@ impl LogStore {
         })
     }
 
+    fn last_log_id_conn(c: &Connection) -> rusqlite::Result<Option<LogId>> {
+        let last: Option<Vec<u8>> = c
+            .query_row("SELECT entry FROM log ORDER BY idx DESC LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match last {
+            Some(b) => Ok(Some(dec::<Entry>(&b)?.log_id)),
+            None => Self::get_state::<LogId>(c, "last_purged"),
+        }
+    }
+
+    /// The `(term, index)` of the last log entry (or `last_purged` if the log
+    /// is empty) in an existing `raft.sqlite` of [`RAFT_FORMAT`]. Returns
+    /// `None` if no Raft log entry or purge record has been stored yet (e.g.
+    /// a wiped or freshly opened database before any cluster state arrived).
+    pub fn last_log_term_index(path: &Path) -> rusqlite::Result<Option<(u64, u64)>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let c = Connection::open(path)?;
+        let has_tables: bool = c.query_row(
+            "SELECT count(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN ('log', 'state')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_tables {
+            return Ok(None);
+        }
+        Ok(Self::last_log_id_conn(&c)?.map(|l| (l.committed_leader_id().term, l.index())))
+    }
+
     pub fn open(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Self> {
         Self::open_with_role(
             path,
@@ -171,6 +204,7 @@ impl LogStore {
         }
         let next =
             Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index.saturating_add(1));
+        let initial_tail = Self::last_log_id_conn(&c)?;
         let ckpt = crate::checkpoint::start_with_fatal(path, interval, Some(role.fatal_callback()));
         let db = Arc::new(Mutex::new(c));
         let mem = Arc::new(Mutex::new(MemLog::default()));
@@ -184,6 +218,7 @@ impl LogStore {
         Ok(LogStore {
             node,
             purged_next: Arc::new(AtomicU64::new(next)),
+            log_tail: Arc::new(Mutex::new(initial_tail)),
             db,
             _sync_fd: sync_fd,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -269,6 +304,7 @@ impl LogStore {
         tx.commit()?;
         self.purged_next
             .store(applied.index.saturating_add(1), Ordering::Release);
+        *self.log_tail.lock() = Some(applied);
         Ok(true)
     }
 
@@ -630,6 +666,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<Entry> = entries.into_iter().collect();
+        let last_entry_id = entries.last().map(|e| e.log_id);
         let promote_idx = entries
             .iter()
             .filter_map(|e| match &e.payload {
@@ -652,7 +689,15 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 r
             };
             match &res {
-                Ok(()) => callback.io_completed(Ok(())),
+                Ok(()) => {
+                    if let Some(last) = last_entry_id {
+                        let mut tail = self.log_tail.lock();
+                        if tail.is_none_or(|cur| last > cur) {
+                            *tail = Some(last);
+                        }
+                    }
+                    callback.io_completed(Ok(()));
+                }
                 Err(e) => callback.io_completed(Err(io::Error::other(e.to_string()))),
             }
             return res;
@@ -670,6 +715,12 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                     m.entries.insert(idx, e);
                 }
                 drop(m);
+                if let Some(last) = last_entry_id {
+                    let mut tail = self.log_tail.lock();
+                    if tail.is_none_or(|cur| last > cur) {
+                        *tail = Some(last);
+                    }
+                }
                 callback.io_completed(Ok(()));
                 return Ok(());
             }
@@ -678,7 +729,15 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         // Committed to the WAL: readable now, and durable by our policy
         // (the checkpoint thread or a barrier fsyncs it; ADR-026).
         match &res {
-            Ok(()) => callback.io_completed(Ok(())),
+            Ok(()) => {
+                if let Some(last) = last_entry_id {
+                    let mut tail = self.log_tail.lock();
+                    if tail.is_none_or(|cur| last > cur) {
+                        *tail = Some(last);
+                    }
+                }
+                callback.io_completed(Ok(()));
+            }
             Err(e) => callback.io_completed(Err(io::Error::other(e.to_string()))),
         }
         res
@@ -694,6 +753,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             if m.active {
                 m.disk_valid_end = m.disk_valid_end.min(from_u64);
                 let _ = m.entries.split_off(&from_u64);
+                drop(m);
+                *self.log_tail.lock() = last_log_id;
                 return Ok(());
             }
         }
@@ -711,7 +772,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             c.execute("DELETE FROM log WHERE idx >= ?1", params![from])
                 .map(|_| ())
         })
-        .await
+        .await?;
+        *self.log_tail.lock() = last_log_id;
+        Ok(())
     }
 
     async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
@@ -725,10 +788,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 }
                 m.entries = m.entries.split_off(&keep_from);
                 self.purged_next.fetch_max(keep_from, Ordering::Release);
+                drop(m);
+                let mut tail = self.log_tail.lock();
+                if tail.is_none_or(|cur| log_id > cur) {
+                    *tail = Some(log_id);
+                }
                 return Ok(());
             }
         }
         let next = self.purged_next.clone();
+        let log_tail = self.log_tail.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -748,6 +817,10 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             tx.commit()?;
             // Publish before releasing the database lock to readers.
             next.fetch_max(log_id.index.saturating_add(1), Ordering::Release);
+            let mut tail = log_tail.lock();
+            if tail.is_none_or(|cur| log_id > cur) {
+                *tail = Some(log_id);
+            }
             Ok(())
         })
         .await
@@ -839,5 +912,48 @@ mod tests {
         assert_eq!(kept.len(), KEEP as usize);
         assert_eq!(kept.first().unwrap().log_id.index, TOTAL - KEEP + 1);
         assert_eq!(kept.last().unwrap().log_id.index, TOTAL);
+    }
+
+    #[tokio::test]
+    async fn last_log_term_index_and_log_tail_track_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft_path = dir.path().join("raft.sqlite");
+        assert_eq!(LogStore::last_log_term_index(&raft_path).unwrap(), None);
+
+        let mut store = LogStore::open(&raft_path, nest_types::NodeId(1)).unwrap();
+        assert_eq!(*store.log_tail.lock(), None);
+        assert_eq!(
+            LogStore::last_log_term_index(&raft_path).unwrap(),
+            None,
+            "freshly opened raft.sqlite with only raft_format has no Raft log"
+        );
+
+        let e0 = blank_entry(1, 0);
+        let e1 = blank_entry(2, 1);
+        let e2 = blank_entry(2, 2);
+        store
+            .append([e0.clone(), e1.clone(), e2.clone()], IOFlushed::noop())
+            .await
+            .unwrap();
+        assert_eq!(*store.log_tail.lock(), Some(e2.log_id));
+        assert_eq!(
+            LogStore::last_log_term_index(&raft_path).unwrap(),
+            Some((2, 2))
+        );
+
+        store.truncate_after(Some(e1.log_id)).await.unwrap();
+        assert_eq!(*store.log_tail.lock(), Some(e1.log_id));
+        assert_eq!(
+            LogStore::last_log_term_index(&raft_path).unwrap(),
+            Some((2, 1))
+        );
+
+        store.purge(e1.log_id).await.unwrap();
+        assert_eq!(*store.log_tail.lock(), Some(e1.log_id));
+        assert_eq!(
+            LogStore::last_log_term_index(&raft_path).unwrap(),
+            Some((2, 1)),
+            "purged log falls back to last_purged"
+        );
     }
 }

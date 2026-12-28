@@ -16,6 +16,7 @@ use openraft::Instant as _;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::{BasicNode, ChangeMembers, ReadPolicy, SnapshotPolicy};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -55,6 +56,10 @@ pub struct MetaNodeConfig {
     pub handoff: HandoffConfig,
     /// Interval between background WAL checkpoints.
     pub checkpoint_interval: Duration,
+    /// Minimum candidate `(term, index)` a returning dirty voter will vote for
+    /// (and below which it will not campaign) until its own Raft state catches
+    /// up to that frontier (#1433).
+    pub vote_floor: Option<(u64, u64)>,
 }
 
 impl MetaNodeConfig {
@@ -73,6 +78,7 @@ impl MetaNodeConfig {
             founding: false,
             handoff: HandoffConfig::default(),
             checkpoint_interval: crate::checkpoint::INTERVAL,
+            vote_floor: None,
         }
     }
 }
@@ -118,6 +124,8 @@ pub struct MetaNode {
     incarnation: Option<String>,
     seq: AtomicU64,
     founding: Arc<AtomicBool>,
+    log_tail: Arc<Mutex<Option<crate::LogId>>>,
+    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
     lead: Arc<leadership::State>,
     role: Arc<RoleState>,
     /// Shared by membership changes (Raft orders them, and one may wait for
@@ -362,10 +370,15 @@ impl MetaNode {
             // would return before that is applied. Elected again, it commits
             // its log first (ADR-111).
             enable_leader_restore: Some(false),
+            // A returning dirty voter whose WAL rolled back behind a running or
+            // peer voter's frontier must not campaign until caught up (#1433).
+            enable_elect: cfg.vote_floor.is_none(),
             ..Default::default()
         }
         .validate()?;
         let founding = Arc::new(AtomicBool::new(cfg.founding));
+        let log_tail = log.log_tail.clone();
+        let vote_floor = Arc::new(Mutex::new(cfg.vote_floor));
         let snap_dir = sm.snap_dir().to_path_buf();
         let lead = Arc::new(leadership::State::new());
         let raft = Raft::new(
@@ -393,7 +406,42 @@ impl MetaNode {
             snap_dir,
             incarnation.clone(),
             lead.legacy.clone(),
+            vote_floor.clone(),
         );
+        if let Some(floor) = cfg.vote_floor {
+            let mut m = raft.metrics();
+            let vf = vote_floor.clone();
+            let lt = log_tail.clone();
+            let r = raft.clone();
+            let reached = move |m: &Metrics| {
+                let pair = |l: crate::LogId| (l.committed_leader_id().term, l.index());
+                m.last_applied
+                    .map(pair)
+                    .max(m.local_committed.map(pair))
+                    .max(lt.lock().map(pair))
+                    .is_some_and(|cur| cur >= floor)
+            };
+            if reached(&m.borrow_and_update()) {
+                *vf.lock() = None;
+                r.runtime_config().elect(true);
+            } else {
+                tokio::spawn(async move {
+                    while m.changed().await.is_ok() {
+                        if reached(&m.borrow_and_update()) {
+                            let cleared = vf.lock().take().is_some();
+                            r.runtime_config().elect(true);
+                            if cleared {
+                                tracing::info!(
+                                    ?floor,
+                                    "recovery: caught up to running cluster log floor; elections re-enabled"
+                                );
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        }
         rpc.register(
             service::META,
             Arc::new(MetaService {
@@ -445,6 +493,8 @@ impl MetaNode {
             incarnation,
             seq: AtomicU64::new(1),
             founding,
+            log_tail,
+            vote_floor,
             lead,
             role,
             membership_change: tokio::sync::RwLock::new(()),
@@ -648,6 +698,33 @@ impl MetaNode {
     /// The re-found this node's metadata descends from, if any.
     pub fn incarnation(&self) -> Option<String> {
         self.incarnation.clone()
+    }
+
+    /// Whether this node is an initialized voter in its Raft membership (and
+    /// not a one-voter founding seed), and if so its `(term, index)` log
+    /// frontier `max(last_applied, local_committed, log_tail)`. Returns `None`
+    /// while uninitialized (wiped, waiting for a seed's snapshot, or founding)
+    /// or when not a voter.
+    ///
+    /// Including `log_tail` preserves entries that were quorum-committed by a
+    /// leader that lost power before broadcasting the commit index to this
+    /// running follower (#1433).
+    pub fn voter_frontier(&self) -> Option<(u64, u64)> {
+        let m = self.metrics();
+        voter_frontier_from_metrics(
+            self.cfg.node.0,
+            self.founding.load(Ordering::SeqCst),
+            &m,
+            *self.log_tail.lock(),
+        )
+    }
+
+    /// Clear any startup vote log floor and re-enable elections once recovery
+    /// catch-up completes.
+    pub fn clear_vote_floor(&self) {
+        if self.vote_floor.lock().take().is_some() {
+            self.raft.runtime_config().elect(true);
+        }
     }
 
     /// Right after founding a group from a seed: snapshot and drop the log,
@@ -1433,6 +1510,33 @@ pub type Membership = openraft::Membership<u64, BasicNode>;
 pub type Metrics = openraft::RaftMetrics<TypeConfig>;
 pub type TC = TypeConfig;
 
+/// Pure frontier calculation for [`MetaNode::voter_frontier`]: returns
+/// `Some(max(last_applied, local_committed, log_tail))` only when this node is
+/// not a 1-voter founding seed, is a voter in its membership, and holds
+/// committed/applied Raft state (#1433).
+fn voter_frontier_from_metrics(
+    me: u64,
+    founding: bool,
+    m: &Metrics,
+    log_tail: Option<crate::LogId>,
+) -> Option<(u64, u64)> {
+    if founding {
+        return None;
+    }
+    if !m
+        .membership_config
+        .membership()
+        .voter_ids()
+        .any(|v| v == me)
+    {
+        return None;
+    }
+    let pair = |l: crate::LogId| (l.committed_leader_id().term, l.index());
+    let committed = m.last_applied.map(pair).max(m.local_committed.map(pair))?;
+    let tail = log_tail.map(pair);
+    Some(committed.max(tail.unwrap_or(committed)))
+}
+
 #[cfg(test)]
 mod committed_voters_tests {
     use super::*;
@@ -1639,5 +1743,56 @@ mod committed_voters_tests {
             &[1, 2, 3],
             &BTreeSet::from([2, 3]),
         ));
+    }
+
+    #[test]
+    fn voter_frontier_guards_founding_learners_uninit_and_tracks_log_tail() {
+        let mem = stored(
+            Some(log_id(1, 1, 5)),
+            vec![BTreeSet::from([1, 2, 3])],
+            &[1, 2, 3, 4],
+        );
+        let mut m = Metrics::new_initial(1);
+        m.membership_config = mem.clone();
+        m.committed_membership_config = mem;
+
+        // Uninitialized (neither last_applied nor local_committed): None.
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &m, Some(log_id(1, 1, 5))),
+            None
+        );
+
+        m.last_applied = Some(log_id(5, 1, 100));
+        m.local_committed = Some(log_id(5, 1, 100));
+
+        // Founding 1-voter seed: None.
+        assert_eq!(
+            voter_frontier_from_metrics(1, true, &m, Some(log_id(5, 1, 100))),
+            None
+        );
+
+        // Non-voting learner (node 4): None.
+        assert_eq!(
+            voter_frontier_from_metrics(4, false, &m, Some(log_id(5, 1, 100))),
+            None
+        );
+
+        // Initialized voter with log_tail ahead of local_committed/last_applied
+        // (entry quorum-committed by a lost leader before leader_commit arrived):
+        // reports log_tail so returning rolled-back voters protect it.
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &m, Some(log_id(5, 1, 101))),
+            Some((5, 101))
+        );
+
+        // Initialized voter where applied/committed leads log_tail (e.g. snapshot).
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &m, Some(log_id(5, 1, 90))),
+            Some((5, 100))
+        );
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &m, None),
+            Some((5, 100))
+        );
     }
 }

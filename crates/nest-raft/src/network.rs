@@ -13,6 +13,7 @@ use futures::{FutureExt, Stream, stream::BoxStream};
 use nest_rpc::{Handler, Rpc, RpcError, service};
 use nest_types::NodeId;
 use openraft::alias::{SnapshotMetaOf, SnapshotOf};
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{
     NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
@@ -99,9 +100,32 @@ pub struct RaftService {
     snap_dir: PathBuf,
     incoming: Mutex<HashMap<(NodeId, u64), PathBuf>>,
     legacy: Arc<AtomicBool>,
+    /// Minimum candidate `(term, index)` a returning dirty voter will grant
+    /// `Vote`/`PreVote` to until its own Raft state catches up (#1433).
+    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
 }
 
 impl RaftService {
+    fn below_vote_floor(&self, req: &VoteRequest<TypeConfig>) -> Option<VoteResponse<TypeConfig>> {
+        let floor = (*self.vote_floor.lock())?;
+        let cand = req
+            .last_log_id
+            .map(|l| (l.committed_leader_id().term, l.index()));
+        if cand >= Some(floor) {
+            return None;
+        }
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        tracing::info!(
+            candidate = %req.vote,
+            cand_log = ?cand,
+            ?floor,
+            "rejecting vote from candidate behind running cluster log floor"
+        );
+        let last_log = m.last_applied.max(m.local_committed);
+        Some(VoteResponse::new(m.vote, last_log, false))
+    }
+
     async fn snapshot_chunk(
         self: Arc<Self>,
         peer: NodeId,
@@ -186,8 +210,14 @@ impl Handler for RaftHandler {
                     crate::check_sequence(start, &r.entries)?;
                     RaftResp::Append(me.raft.append_entries(r).await)
                 }
-                RaftReq::Vote(r) => RaftResp::Vote(me.raft.vote(r).await),
-                RaftReq::PreVote(r) => RaftResp::Vote(me.raft.pre_vote(r).await),
+                RaftReq::Vote(r) => match me.below_vote_floor(&r) {
+                    Some(resp) => RaftResp::Vote(Ok(resp)),
+                    None => RaftResp::Vote(me.raft.vote(r).await),
+                },
+                RaftReq::PreVote(r) => match me.below_vote_floor(&r) {
+                    Some(resp) => RaftResp::Vote(Ok(resp)),
+                    None => RaftResp::Vote(me.raft.pre_vote(r).await),
+                },
                 RaftReq::SnapshotChunk(c) => {
                     RaftResp::SnapshotChunk(me.snapshot_chunk(peer, c).await)
                 }
@@ -215,6 +245,7 @@ pub fn register(
     snap_dir: PathBuf,
     incarnation: Option<String>,
     legacy: Arc<AtomicBool>,
+    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
 ) {
     rpc.register(
         service::RAFT,
@@ -224,6 +255,7 @@ pub fn register(
             snap_dir,
             incoming: Mutex::new(HashMap::new()),
             legacy,
+            vote_floor,
         }))),
     );
 }

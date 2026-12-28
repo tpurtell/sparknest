@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SEED_CHUNK: u64 = 4 << 20;
+const ACCEPT_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -112,6 +113,28 @@ pub struct SeedInfo {
     pub len: u64,
 }
 
+/// Rejoin capability and Raft frontier reported in `HELLO Info` (#1433).
+/// Appended last so 0.10.3, 0.11.0, and pre-#1433 0.11.x builds skip it;
+/// absence decodes to [`RejoinState::Unknown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejoinState {
+    /// Pre-#1433 build that does not report rejoin state. Treated fail-closed
+    /// for leaderless rejoin (never counted toward running or recovering
+    /// rejoin quorum).
+    Unknown,
+    /// Running or recovering node that is not eligible for leaderless voter
+    /// rejoin (e.g. wiped/uninitialized running node, learner, founding
+    /// 1-voter seed, participant waiting on a dead seed, non-intact disk, or
+    /// committed/accepted re-found plan).
+    Ineligible,
+    /// Initialized running Raft voter with log frontier `(term, index)` =
+    /// `max(last_applied, local_committed, last_log_id)`.
+    RunningVoter(u64, u64),
+    /// Uncommitted intact recovering voter ready to rejoin its incarnation,
+    /// with local effective log `(term, index)` = `max(raft_log, applied)`.
+    RecoveringVoter(u64, u64),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Info {
     pub version: String,
@@ -129,9 +152,14 @@ pub struct Info {
     pub refounds: Option<u64>,
     /// Whether this build carries non-voting members across a re-found
     /// (ADR-118). `false`: a host on 0.10.3 or 0.11.0, whose answer ends
-    /// before this field. Stays last so older builds can skip it.
+    /// before this field. Stays before newer trailing fields so older builds
+    /// can skip what follows.
     #[serde(deserialize_with = "false_if_absent")]
     pub carries_learners: bool,
+    /// Rejoin eligibility and Raft frontier (#1433). `Unknown` on pre-#1433
+    /// builds. Stays last so older builds can skip it.
+    #[serde(deserialize_with = "unknown_if_absent")]
+    pub rejoin_state: RejoinState,
 }
 
 fn none_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -140,6 +168,10 @@ fn none_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>,
 
 fn false_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(bool::deserialize(d).unwrap_or(false))
+}
+
+fn unknown_if_absent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RejoinState, D::Error> {
+    Ok(RejoinState::deserialize(d).unwrap_or(RejoinState::Unknown))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,6 +201,9 @@ struct State {
     seed: Option<(SeedInfo, Arc<std::fs::File>)>,
     /// Whether this host takes part in agreeing on a plan.
     open: bool,
+    /// Local effective `(term, index)` when this recovering host is an intact
+    /// configured voter eligible for leaderless rejoin (#1433).
+    intact_rejoin_log: Option<(u64, u64)>,
     meta: Option<Arc<MetaNode>>,
 }
 
@@ -198,6 +233,7 @@ impl Hello {
                 committed: mine.is_some(),
                 seed: None,
                 open: false,
+                intact_rejoin_log: None,
                 meta: None,
             })),
         };
@@ -217,6 +253,47 @@ impl Hello {
         let mut st = self.st.lock();
         st.accepted = Some((plan.clone(), Instant::now()));
         st.committed = true;
+        st.intact_rejoin_log = None;
+    }
+
+    /// Enter the recovery loop: accept re-found proposals and, when this host
+    /// is an intact uncommitted voter, advertise `RejoinState::RecoveringVoter`.
+    fn open_recovery(&self, intact_rejoin_log: Option<(u64, u64)>) {
+        let mut st = self.st.lock();
+        st.open = true;
+        st.intact_rejoin_log = intact_rejoin_log;
+    }
+
+    /// Atomically leave re-found plan participation for normal Raft startup in
+    /// the existing incarnation, provided no plan has been committed or
+    /// accepted (within `ACCEPT_TTL`). Enforces single-lock mutual exclusion so
+    /// a voter can never double-vote in both a re-found plan and the old
+    /// incarnation (#1433).
+    fn try_leave_for_normal(&self) -> bool {
+        let mut st = self.st.lock();
+        let stale = st
+            .accepted
+            .as_ref()
+            .is_some_and(|(_, at)| !st.committed && at.elapsed() > ACCEPT_TTL);
+        if stale {
+            st.accepted = None;
+        }
+        if st.committed || st.accepted.is_some() {
+            return false;
+        }
+        st.open = false;
+        st.intact_rejoin_log = None;
+        true
+    }
+
+    /// Close plan participation once a confirmed live cluster (with a majority
+    /// of voters without this host) is running.
+    fn close_for_live(&self) {
+        let mut st = self.st.lock();
+        st.open = false;
+        st.intact_rejoin_log = None;
+        st.accepted = None;
+        st.committed = false;
     }
 
     /// Raft is up: report the leader from now on.
@@ -225,16 +302,36 @@ impl Hello {
         st.meta = Some(meta);
         st.incarnation = incarnation;
         st.refounds = None;
+        st.open = false;
+        st.intact_rejoin_log = None;
         st.phase = Phase::Running { leader: None };
     }
 
     fn info(&self) -> Info {
         let st = self.st.lock();
-        let phase = match (&st.phase, &st.meta) {
-            (Phase::Running { .. }, Some(m)) => Phase::Running {
-                leader: m.leader().map(|l| l.0),
-            },
-            (p, _) => p.clone(),
+        let (phase, rejoin_state) = match (&st.phase, &st.meta) {
+            (Phase::Running { .. }, Some(m)) => (
+                Phase::Running {
+                    leader: m.leader().map(|l| l.0),
+                },
+                match m.voter_frontier() {
+                    Some((term, index)) => RejoinState::RunningVoter(term, index),
+                    None => RejoinState::Ineligible,
+                },
+            ),
+            (p, _) => {
+                let free = st.open
+                    && !st.committed
+                    && st
+                        .accepted
+                        .as_ref()
+                        .is_none_or(|(_, at)| at.elapsed() > ACCEPT_TTL);
+                let rs = match (free, st.intact_rejoin_log) {
+                    (true, Some((term, index))) => RejoinState::RecoveringVoter(term, index),
+                    _ => RejoinState::Ineligible,
+                };
+                (p.clone(), rs)
+            }
         };
         Info {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -246,6 +343,7 @@ impl Hello {
             seed: st.seed.as_ref().map(|(s, _)| s.clone()),
             refounds: st.refounds,
             carries_learners: true,
+            rejoin_state,
         }
     }
 }
@@ -270,9 +368,10 @@ impl Handler for Hello {
                 }
                 HelloReq::Propose(plan) => {
                     let mut st = me.st.lock();
-                    let stale = st.accepted.as_ref().is_some_and(|(_, at)| {
-                        !st.committed && at.elapsed() > Duration::from_secs(60)
-                    });
+                    let stale = st
+                        .accepted
+                        .as_ref()
+                        .is_some_and(|(_, at)| !st.committed && at.elapsed() > ACCEPT_TTL);
                     if stale {
                         st.accepted = None;
                     }
@@ -401,6 +500,9 @@ async fn infos(rpc: &Rpc, peers: &[u64]) -> BTreeMap<u64, Info> {
 pub struct Local {
     pub dirty: bool,
     pub disk: Found,
+    /// Last `(term, index)` in `raft.sqlite` (log or `last_purged`), when
+    /// `disk == Found::Current`. `None` for an empty/uninitialized database.
+    pub raft_log: Option<(u64, u64)>,
     pub applied: Option<(u64, u64)>,
     pub incarnation: Option<String>,
     /// See [`Info::refounds`].
@@ -422,8 +524,13 @@ fn incarnation(dir: &Path) -> anyhow::Result<Option<String>> {
 
 impl Local {
     pub fn read(dir: &Path, run: &RunState, dirty: bool, node: NodeId) -> anyhow::Result<Local> {
-        let disk =
-            LogStore::probe(&dir.join("raft.sqlite"), node).context("inspecting raft.sqlite")?;
+        let raft_path = dir.join("raft.sqlite");
+        let disk = LogStore::probe(&raft_path, node).context("inspecting raft.sqlite")?;
+        let raft_log = if disk == Found::Current {
+            LogStore::last_log_term_index(&raft_path).context("reading raft.sqlite log position")?
+        } else {
+            None
+        };
         let meta = dir.join("meta.sqlite");
         let applied = nest_raft::seed::applied_of(&meta)?;
         let existing = nest_meta::schema::open_existing(&meta)?;
@@ -437,12 +544,19 @@ impl Local {
         Ok(Local {
             dirty,
             disk,
+            raft_log,
             applied,
             incarnation: incarnation(dir)?,
             refounds,
             learners,
             set_aside: run.was_set_aside(),
         })
+    }
+
+    /// Effective `(term, index)` this host starts Raft with on a normal rejoin
+    /// (matching openraft's `get_initial_state`, which advances past `applied`).
+    pub fn effective_log(&self) -> Option<(u64, u64)> {
+        self.raft_log.max(self.applied)
     }
 
     pub fn phase(&self) -> Phase {
@@ -460,10 +574,23 @@ impl Local {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Normal,
+    /// Start Raft with the local state on disk. `vote_floor`, when set for a
+    /// returning dirty voter, prevents electing a staler candidate over a
+    /// running or recovering voter whose log frontier is further ahead (#1433).
+    Normal {
+        vote_floor: Option<(u64, u64)>,
+    },
     /// Join a running cluster afresh, adopting its incarnation.
     Join(Option<String>),
     Refound(Plan),
+}
+
+fn vote_floor_for(local: &Local, max_frontier: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    if local.dirty && max_frontier > local.effective_log() {
+        max_frontier
+    } else {
+        None
+    }
 }
 
 /// The hosts that name themselves leader.
@@ -713,7 +840,7 @@ pub async fn decide(
         && plan.is_none()
         && (!local.set_aside || local.applied.is_some());
     if fresh || peers.is_empty() {
-        return Ok(Outcome::Normal);
+        return Ok(Outcome::Normal { vote_floor: None });
     }
     if cfg.node.role == crate::config::Role::Offgrid {
         return wait_for_cluster(rpc, &peers, local).await;
@@ -730,10 +857,16 @@ pub async fn decide(
                 );
                 Outcome::Join(i.incarnation.clone())
             }
-            _ => Outcome::Normal,
+            _ => Outcome::Normal { vote_floor: None },
         });
     }
-    hello.st.lock().open = true;
+    let intact_disk = voters.contains(&me)
+        && local.disk == Found::Current
+        && local.raft_log.is_some()
+        && local.applied.is_some();
+    let intact_voter = intact_disk && plan.is_none();
+    let intact_rejoin_log = intact_voter.then(|| local.effective_log()).flatten();
+    hello.open_recovery(intact_rejoin_log);
     // The seed host carries on with its plan whoever else is here.
     let mut mine = plan.filter(|p| p.seed == me);
     let need = voters.len() / 2 + 1;
@@ -741,14 +874,17 @@ pub async fn decide(
     let mut last_log = Instant::now() - Duration::from_secs(60);
     loop {
         let infos = infos(rpc, &peers).await;
-        // Going on with its own state gives nothing up, and this host may be
-        // the one the leader lacks for a majority.
-        if local.disk == Found::Current
-            && leaders(&infos).any(|(_, i)| i.incarnation == local.incarnation)
-        {
-            return Ok(Outcome::Normal);
-        }
         if let Some(i) = live(rpc, &infos).await {
+            hello.close_for_live();
+            if intact_disk && i.incarnation == local.incarnation {
+                let live_frontier = match i.rejoin_state {
+                    RejoinState::RunningVoter(term, index) => Some((term, index)),
+                    _ => None,
+                };
+                return Ok(Outcome::Normal {
+                    vote_floor: vote_floor_for(local, live_frontier),
+                });
+            }
             tracing::warn!(
                 disk = ?local.disk,
                 "a cluster is running: setting this host's Raft state aside and joining it"
@@ -780,6 +916,86 @@ pub async fn decide(
             warn_in_doubt(cfg, &here, &p);
             warn_older_seed(cfg, local, &infos, &p);
             return Ok(Outcome::Refound(p));
+        }
+        // Going on with intact Raft state gives nothing up, and this host may
+        // be what running voters of the same incarnation lack for a quorum
+        // (either to confirm an existing leader or to elect one when the leader
+        // was among the lost hosts, #1433 / ADR-123).
+        //
+        // Safety (zero split-brain):
+        // - Only intact voters (gapless current-format raft.sqlite with
+        //   non-empty log, applied metadata, no pending re-found plan) enter.
+        // - Leaderless rejoin is strictly fail-closed on RejoinState::Unknown
+        //   (older builds) and RejoinState::Ineligible (wiped/uninitialized
+        //   nodes, learners, founding seeds, dead-seed participants, or peers
+        //   busy with a re-found plan): both running and recovering voters must
+        //   explicitly report RunningVoter/RecoveringVoter with their frontier.
+        // - `hello.try_leave_for_normal()` atomically requires `!committed &&
+        //   accepted.is_none()` and sets `open = false`, preventing any voter
+        //   from double-voting in both a re-found plan and the old incarnation.
+        // - Any dirty returnee whose WAL rolled back behind the highest known
+        //   frontier sets `vote_floor` and `enable_elect = false` until caught
+        //   up, ensuring an up-to-date survivor always wins leadership.
+        let mut running_voters_count = 0usize;
+        if intact_voter {
+            let has_same_leader = infos.iter().any(|(id, i)| {
+                voters.contains(id)
+                    && i.phase == Phase::Running { leader: Some(*id) }
+                    && i.incarnation == local.incarnation
+                    && !matches!(i.rejoin_state, RejoinState::Ineligible)
+            });
+            let running_voters: BTreeMap<u64, (u64, u64)> = infos
+                .iter()
+                .filter_map(|(id, i)| {
+                    if voters.contains(id)
+                        && matches!(i.phase, Phase::Running { .. })
+                        && i.incarnation == local.incarnation
+                        && let RejoinState::RunningVoter(term, index) = i.rejoin_state
+                    {
+                        Some((*id, (term, index)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            running_voters_count = running_voters.len();
+            let recovering_voters: BTreeMap<u64, (u64, u64)> = infos
+                .iter()
+                .filter_map(|(id, i)| {
+                    if voters.contains(id)
+                        && matches!(i.phase, Phase::Recovering { .. })
+                        && i.incarnation == local.incarnation
+                        && !i.committed
+                        && i.accepted.is_none()
+                        && let RejoinState::RecoveringVoter(term, index) = i.rejoin_state
+                    {
+                        Some((*id, (term, index)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let recovering_same = 1 + recovering_voters.len();
+            let leaderless_quorum =
+                !running_voters.is_empty() && running_voters.len() + recovering_same >= need;
+            if (has_same_leader || leaderless_quorum) && hello.try_leave_for_normal() {
+                let max_frontier = running_voters
+                    .values()
+                    .copied()
+                    .chain(recovering_voters.values().copied())
+                    .max();
+                let vote_floor = vote_floor_for(local, max_frontier);
+                if !has_same_leader {
+                    tracing::info!(
+                        running = running_voters.len(),
+                        recovering = recovering_same,
+                        need,
+                        ?vote_floor,
+                        "recovery: rejoining running voters of the same incarnation"
+                    );
+                }
+                return Ok(Outcome::Normal { vote_floor });
+            }
         }
         // Only voters re-found (an off-grid learner never seeds, ADR-047).
         // One that has committed to a plan accepts no other; it may wait for
@@ -813,6 +1029,7 @@ pub async fn decide(
         if last_log.elapsed() > Duration::from_secs(10) {
             tracing::warn!(
                 ready = here.len(),
+                running = running_voters_count,
                 need,
                 "recovery: waiting for a majority of members before re-founding the cluster"
             );
@@ -836,7 +1053,7 @@ async fn wait_for_cluster(rpc: &Rpc, peers: &[u64], local: &Local) -> anyhow::Re
         if let Some(i) = live(rpc, &infos).await {
             return Ok(
                 if local.disk == Found::Current && i.incarnation == local.incarnation {
-                    Outcome::Normal
+                    Outcome::Normal { vote_floor: None }
                 } else {
                     Outcome::Join(i.incarnation.clone())
                 },
@@ -1018,6 +1235,7 @@ mod tests {
             seed: None,
             refounds,
             carries_learners: refounds.is_some(),
+            rejoin_state: RejoinState::Unknown,
         }
     }
 
@@ -1226,12 +1444,31 @@ mod tests {
         enum Resp0110 {
             Info(Box<Info0110>),
         }
+        #[derive(Serialize, Deserialize)]
+        struct Info0113 {
+            version: String,
+            raft_format: u32,
+            phase: Phase,
+            incarnation: Option<String>,
+            accepted: Option<Plan>,
+            committed: bool,
+            seed: Option<SeedInfo>,
+            #[serde(deserialize_with = "none_if_absent")]
+            refounds: Option<u64>,
+            #[serde(deserialize_with = "false_if_absent")]
+            carries_learners: bool,
+        }
+        #[derive(Serialize, Deserialize)]
+        enum Resp0113 {
+            Info(Box<Info0113>),
+        }
 
-        let ours = info(Some("a"), Some(3), (1, 5));
+        let mut ours = info(Some("a"), Some(3), (1, 5));
+        ours.rejoin_state = RejoinState::RunningVoter(7, 42);
         assert!(ours.carries_learners);
         let bytes = nest_rpc::encode(&HelloResp::Info(Box::new(ours.clone()))).unwrap();
 
-        // 0.10.3 decodes our greeting and skips both trailing fields.
+        // 0.10.3 decodes our greeting and skips all trailing fields.
         let Resp0103::Info(old) = nest_rpc::decode(&bytes).unwrap();
         assert_eq!(
             (&old.phase, &old.incarnation),
@@ -1242,11 +1479,16 @@ mod tests {
             panic!("not an Info");
         };
         assert_eq!(
-            (got.phase, got.refounds, got.carries_learners),
-            (ours.phase.clone(), None, false)
+            (
+                got.phase,
+                got.refounds,
+                got.carries_learners,
+                got.rejoin_state
+            ),
+            (ours.phase.clone(), None, false, RejoinState::Unknown)
         );
 
-        // 0.11.0 decodes our greeting with refounds intact and skips carries_learners.
+        // 0.11.0 decodes our greeting with refounds intact and skips what follows.
         let Resp0110::Info(mid) = nest_rpc::decode(&bytes).unwrap();
         assert_eq!(
             (&mid.phase, &mid.incarnation, mid.refounds),
@@ -1257,8 +1499,373 @@ mod tests {
             panic!("not an Info");
         };
         assert_eq!(
-            (got.phase, got.refounds, got.carries_learners),
-            (ours.phase, Some(3), false)
+            (
+                got.phase,
+                got.refounds,
+                got.carries_learners,
+                got.rejoin_state
+            ),
+            (ours.phase.clone(), Some(3), false, RejoinState::Unknown)
         );
+
+        // Pre-#1433 0.11.3/0.11.4 decodes carries_learners intact and skips rejoin_state.
+        let Resp0113::Info(pre) = nest_rpc::decode(&bytes).unwrap();
+        assert_eq!(
+            (
+                &pre.phase,
+                &pre.incarnation,
+                pre.refounds,
+                pre.carries_learners
+            ),
+            (&ours.phase, &ours.incarnation, Some(3), true)
+        );
+        let pre_bytes = nest_rpc::encode(&Resp0113::Info(pre)).unwrap();
+        let HelloResp::Info(got) = nest_rpc::decode(&pre_bytes).unwrap() else {
+            panic!("not an Info");
+        };
+        assert_eq!(
+            (
+                got.phase,
+                got.refounds,
+                got.carries_learners,
+                got.rejoin_state
+            ),
+            (ours.phase, Some(3), true, RejoinState::Unknown)
+        );
+
+        // Current build preserves all RejoinState variants.
+        for rs in [
+            RejoinState::Unknown,
+            RejoinState::Ineligible,
+            RejoinState::RunningVoter(7, 42),
+            RejoinState::RecoveringVoter(5, 19),
+        ] {
+            let mut msg = info(Some("a"), Some(3), (1, 5));
+            msg.rejoin_state = rs;
+            let raw = nest_rpc::encode(&HelloResp::Info(Box::new(msg))).unwrap();
+            let HelloResp::Info(got) = nest_rpc::decode(&raw).unwrap() else {
+                panic!("not an Info");
+            };
+            assert_eq!(got.rejoin_state, rs);
+        }
+    }
+
+    #[test]
+    fn vote_floor_only_applies_to_dirty_voters_behind_frontier() {
+        let mk = |dirty, raft_log, applied| Local {
+            dirty,
+            disk: Found::Current,
+            raft_log,
+            applied,
+            incarnation: None,
+            refounds: 0,
+            learners: vec![],
+            set_aside: false,
+        };
+        // Clean voter never takes a vote floor.
+        assert_eq!(
+            vote_floor_for(&mk(false, Some((5, 10)), Some((5, 10))), Some((5, 12))),
+            None
+        );
+        // Dirty voter behind frontier gets floor.
+        assert_eq!(
+            vote_floor_for(&mk(true, Some((5, 10)), Some((5, 10))), Some((5, 12))),
+            Some((5, 12))
+        );
+        // Dirty voter at or ahead of frontier (including higher term) gets None.
+        assert_eq!(
+            vote_floor_for(&mk(true, Some((5, 12)), Some((5, 10))), Some((5, 12))),
+            None
+        );
+        assert_eq!(
+            vote_floor_for(&mk(true, Some((6, 1)), Some((5, 10))), Some((5, 12))),
+            None
+        );
+        assert_eq!(
+            vote_floor_for(&mk(true, Some((5, 10)), Some((5, 10))), None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn leave_for_normal_and_propose_are_mutually_exclusive() {
+        let rpc = Rpc::bind(nest_rpc::RpcConfig {
+            node: NodeId(1),
+            cluster: "mutex".into(),
+            secret: b"test".to_vec(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        let hello = Hello::register(
+            &rpc,
+            Phase::Recovering {
+                dirty: true,
+                disk_format: Some(nest_raft::RAFT_FORMAT),
+                applied: Some((1, 10)),
+            },
+            None,
+            0,
+            None,
+        );
+        hello.open_recovery(Some((1, 10)));
+        assert_eq!(
+            hello.info().rejoin_state,
+            RejoinState::RecoveringVoter(1, 10)
+        );
+        let plan = Plan {
+            id: "p1-".into(),
+            coordinator: 2,
+            seed: 2,
+            participants: vec![1, 2, 3],
+        };
+        // Accepting a proposal blocks leaving for Normal and flips rejoin_state
+        // to Ineligible so peers stop counting us toward leaderless rejoin.
+        let resp = hello
+            .call(
+                NodeId(2),
+                nest_rpc::encode(&HelloReq::Propose(plan.clone()))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(nest_rpc::decode(&resp), Ok(HelloResp::Ok)));
+        assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
+        assert!(!hello.try_leave_for_normal());
+        // A confirmed live cluster without this host closes participation and
+        // clears plan state cleanly.
+        hello.close_for_live();
+        assert!(!hello.st.lock().open);
+        assert!(hello.st.lock().accepted.is_none());
+        assert!(!hello.st.lock().committed);
+        assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
+
+        // Conversely, once leaving for Normal succeeds, Propose is refused.
+        hello.open_recovery(Some((1, 10)));
+        assert!(hello.try_leave_for_normal());
+        assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
+        let resp = hello
+            .call(
+                NodeId(2),
+                nest_rpc::encode(&HelloReq::Propose(plan)).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(nest_rpc::decode(&resp), Ok(HelloResp::Refused(_))));
+        rpc.shutdown();
+    }
+
+    /// Mixed-version fail-closed test (#1433 / Review #5121): when leaderless
+    /// running peers report `RejoinState::Unknown` (0.10.3 / 0.11.0 / 0.11.3
+    /// builds) or `Ineligible`, `decide()` MUST NOT take the leaderless rejoin
+    /// path. Once running peers explicitly report `RunningVoter(term, index)`
+    /// (and enough voters are present), `decide()` rejoins immediately with the
+    /// exact `vote_floor`.
+    #[tokio::test]
+    async fn leaderless_rejoin_fails_closed_on_unknown_and_ineligible_peers() {
+        async fn bind(id: u64) -> Rpc {
+            Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "failclosed".into(),
+                secret: b"test".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(1),
+            })
+            .await
+            .unwrap()
+        }
+
+        // 7-voter cluster (need = 4). Node 1 is returning dirty at (5, 100);
+        // nodes 2..=4 are running leaderless; node 5 is also returning dirty;
+        // nodes 6..=7 are off.
+        let rpcs: Vec<Rpc> = futures::future::join_all((1..=5).map(bind)).await;
+        let members: Vec<crate::config::Member> = (1..=7)
+            .map(|id| {
+                let addr = if id <= 5 {
+                    rpcs[(id - 1) as usize].local_addr()
+                } else {
+                    "127.0.0.1:1".parse().unwrap()
+                };
+                crate::config::Member {
+                    id: NodeId(id),
+                    name: format!("n{id}"),
+                    addr,
+                    lan: None,
+                    lanes: None,
+                    voter: true,
+                }
+            })
+            .collect();
+        let cfg = Config {
+            node: crate::config::NodeSection {
+                id: NodeId(1),
+                name: "n1".into(),
+                state_dir: PathBuf::from("/tmp/unused"),
+                data_dir: None,
+                disk_transfers: None,
+                mountpoint: None,
+                listen: rpcs[0].local_addr(),
+                api_listen: None,
+                data_reserve_gib: 0,
+                role: crate::config::Role::Fabric,
+                lanes_listen: None,
+                lanes: 1,
+                lanes_fabric: 0,
+                counters_listen: None,
+            },
+            cluster: crate::config::ClusterSection {
+                name: "failclosed".into(),
+                secret_file: PathBuf::from("/tmp/unused"),
+                members,
+            },
+            fabric: Default::default(),
+            fuse: Default::default(),
+            hf: Default::default(),
+            push: Default::default(),
+        };
+        for m in &cfg.cluster.members {
+            if m.id != NodeId(1) {
+                rpcs[0].set_peer(m.id, m.addr);
+            }
+        }
+        let local = Local {
+            dirty: true,
+            disk: Found::Current,
+            raft_log: Some((5, 100)),
+            applied: Some((5, 100)),
+            incarnation: None,
+            refounds: 0,
+            learners: vec![],
+            set_aside: false,
+        };
+
+        let set_peer_info = |rpc: &Rpc, phase: Phase, rs: RejoinState| {
+            let mut msg = info(None, Some(0), (5, 100));
+            msg.phase = phase;
+            msg.rejoin_state = rs;
+            let raw = nest_rpc::encode(&HelloResp::Info(Box::new(msg))).unwrap();
+            rpc.register(
+                service::HELLO,
+                Arc::new(move |_: NodeId, _: Bytes| {
+                    let raw = raw.clone();
+                    async move { Ok(Bytes::from(raw)) }.boxed()
+                }),
+            );
+        };
+
+        // Case 1: 3 running peers on pre-#1433 build (Running + Unknown) + 1
+        // recovering peer (RecoveringVoter): MUST fail closed (no rejoin).
+        for r in &rpcs[1..=3] {
+            set_peer_info(r, Phase::Running { leader: None }, RejoinState::Unknown);
+        }
+        set_peer_info(
+            &rpcs[4],
+            Phase::Recovering {
+                dirty: true,
+                disk_format: Some(nest_raft::RAFT_FORMAT),
+                applied: Some((5, 100)),
+            },
+            RejoinState::RecoveringVoter(5, 100),
+        );
+        let hello1 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
+        let res = tokio::time::timeout(
+            Duration::from_millis(900),
+            decide(
+                &cfg,
+                &rpcs[0],
+                &hello1,
+                &local,
+                None,
+                Duration::from_secs(10),
+            ),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "running peers with RejoinState::Unknown must fail closed and not trigger leaderless rejoin"
+        );
+
+        // Case 2: 2 running RunningVoter peers + 1 recovering peer on old build
+        // (RejoinState::Unknown) -> only 2 + 1 (me) = 3 < 4 -> MUST fail closed.
+        set_peer_info(
+            &rpcs[1],
+            Phase::Running { leader: None },
+            RejoinState::RunningVoter(5, 105),
+        );
+        set_peer_info(
+            &rpcs[2],
+            Phase::Running { leader: None },
+            RejoinState::RunningVoter(5, 100),
+        );
+        set_peer_info(
+            &rpcs[3],
+            Phase::Running { leader: None },
+            RejoinState::Ineligible,
+        );
+        set_peer_info(
+            &rpcs[4],
+            Phase::Recovering {
+                dirty: true,
+                disk_format: Some(nest_raft::RAFT_FORMAT),
+                applied: Some((5, 100)),
+            },
+            RejoinState::Unknown,
+        );
+        let hello2 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
+        let res = tokio::time::timeout(
+            Duration::from_millis(900),
+            decide(
+                &cfg,
+                &rpcs[0],
+                &hello2,
+                &local,
+                None,
+                Duration::from_secs(10),
+            ),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "Ineligible running and Unknown recovering peers must not count toward leaderless quorum"
+        );
+
+        // Case 3: once peer 5 reports RecoveringVoter(5, 108) (2 running + 2
+        // recovering = 4 >= 4), decide() returns Normal with vote_floor = max(105, 108) = (5, 108).
+        set_peer_info(
+            &rpcs[4],
+            Phase::Recovering {
+                dirty: true,
+                disk_format: Some(nest_raft::RAFT_FORMAT),
+                applied: Some((5, 108)),
+            },
+            RejoinState::RecoveringVoter(5, 108),
+        );
+        let hello3 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            decide(
+                &cfg,
+                &rpcs[0],
+                &hello3,
+                &local,
+                None,
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("4 eligible voters must trigger rejoin")
+        .unwrap();
+        assert_eq!(
+            out,
+            Outcome::Normal {
+                vote_floor: Some((5, 108))
+            }
+        );
+
+        for r in rpcs {
+            r.shutdown();
+        }
     }
 }

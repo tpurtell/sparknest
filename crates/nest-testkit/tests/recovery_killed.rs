@@ -836,9 +836,11 @@ async fn legacy_client(incarnation: Option<String>) -> nest_rpc::Rpc {
         seed: None,
         refounds: None,
         carries_learners: false,
+        rejoin_state: sparknestd::recovery::RejoinState::Unknown,
     }))
     .unwrap();
-    // 0.10.3 Info ends at seed, before `refounds` and `carries_learners`.
+    // 0.10.3 Info ends at seed, before `refounds`, `carries_learners` and `rejoin_state`.
+    assert_eq!(response.pop(), Some(0));
     assert_eq!(response.pop(), Some(0));
     assert_eq!(response.pop(), Some(0));
     rpc.register(

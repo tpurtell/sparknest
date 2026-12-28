@@ -4779,3 +4779,63 @@ durability, and `choose_seed` compares `meta.sqlite`'s `last_applied`).
   `Sync` barrier) takes effect once **every voter runs 0.11.4 or newer** (an
   older voter handles `MetaReq::Sync` by fsyncing `raft.sqlite` only, leaving
   `meta.sqlite` un-fsynced until its next checkpoint).
+
+## ADR-124 — Returning intact voters rejoin a leaderless running group (2026-12-28, amends ADR-027 and ADR-111)
+
+**Context.** When some voters are cleanly stopped and the leader plus one or
+more other voters lose power (for example, 7 voters, 2 off, leader + 1 other
+down for 60 s), the surviving running voters lose leadership and report
+`Phase::Running { leader: None }`, unable to reach a majority of 4 on their
+own. When the power-cut voters return with intact Raft state, `recovery::decide`
+only allowed `Outcome::Normal` if a running peer still named itself leader, and
+counted only `Phase::Recovering` peers toward re-founding (`ready=2 need=4`).
+Neither side counted the other, leaving five up voters permanently stuck
+(#1433).
+
+**Decision.**
+1. **Intact voter rejoin without a leader.** A returning configured voter with
+   gapless current-format `raft.sqlite` containing non-empty Raft state
+   (`LogStore::last_log_term_index.is_some()`), applied metadata
+   (`applied.is_some()`), and no pending re-found `plan` may return
+   `Outcome::Normal` when it sees at least one initialized running voter of the
+   same incarnation and the combined count of same-incarnation initialized
+   running voters plus uncommitted intact recovering voters reaches a majority
+   (`need`). Dirty returnees still set `trust_local = false` and complete
+   catch-up and full recovery `fsck` before serving.
+2. **Atomic mutual exclusion against split-brain.** Leaving `Recovering` for
+   `Outcome::Normal` checks `!committed && accepted.is_none()` (expiring
+   uncommitted acceptances past `ACCEPT_TTL`) and closes `open = false` under
+   the `Hello` lock (`try_leave_for_normal`), so no voter can simultaneously
+   accept a re-found plan for a new incarnation and rejoin the old one. Active
+   committed plans (`mine` / `under_way`) are checked first; only a confirmed
+   `live` leader (majority without this host) overrides an uncommitted
+   acceptance and clears plan state via `close_for_live`.
+3. **Wire-compatible `RejoinState`, fail-closed mixed-version handling, and
+   relaxed-durability `vote_floor`.** `HELLO Info` appends a trailing
+   `rejoin_state: RejoinState`:
+   - `Unknown`: pre-#1433 builds (0.10.3, 0.11.0, 0.11.3/0.11.4), whose answers
+     end before this field. **Strictly fail-closed** for leaderless rejoin:
+     `Unknown` peers are never counted as running or recovering rejoin voters.
+   - `Ineligible`: running or recovering hosts ineligible for leaderless voter
+     rejoin (wiped/uninitialized nodes, learners, founding 1-voter seeds,
+     participants waiting on a dead seed, non-intact disks, or hosts busy with
+     a re-found plan).
+   - `RunningVoter(term, index)`: initialized running Raft voter reporting
+     `max(last_applied, local_committed, log_tail)`, preserving entries
+     quorum-committed by a lost leader before its commit index reached this
+     follower.
+   - `RecoveringVoter(term, index)`: uncommitted intact recovering voter
+     reporting its local effective log `max(raft_log, applied)`.
+   If a returning dirty voter's local effective log rolled back behind the
+   maximum frontier reported by `RunningVoter` and `RecoveringVoter` peers, it
+   starts Raft with `vote_floor` set and `enable_elect = false`, rejecting
+   `Vote` and `PreVote` from candidates below `vote_floor` until its own Raft
+   state reaches `vote_floor` (or `wait_caught_up` completes), guaranteeing an
+   up-to-date survivor wins leadership and no committed entry is overwritten.
+
+**Consequence.** Five of seven voters (and four of seven when three hosts lose
+power) recover in ~1 s without re-founding, keeping the existing incarnation
+and allowing offline hosts to catch up later via log or snapshot. Minorities
+(`< need`), pre-#1433 running peers (`Unknown`), wiped/set-aside nodes, format
+upgrades, and cross-incarnation hosts remain barred from rejoining or
+re-founding unsafely.
