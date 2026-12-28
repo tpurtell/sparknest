@@ -10,7 +10,7 @@
 //! every entry point.
 
 use crate::{NestError, NestResult};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +29,7 @@ pub const STORE_MARKER: &str = ".sparknest-store";
 pub const DEFAULT_STATE_DIR: &str = "/srv/sparknest";
 
 /// Refusal message returned whenever `hf import --move` is requested (#1512).
-pub const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
+pub const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
 
 /// Maximum symlink hops followed during path resolution (matches Linux `MAXSYMLINKS`).
 const MAX_SYMLINKS: usize = 40;
@@ -146,12 +146,22 @@ pub fn parse_fuse_mounts(proc_mounts: &str) -> Vec<ProtectedRoot> {
     out
 }
 
-/// Read `/proc/mounts` on this host and return all FUSE mountpoints.
-pub fn system_fuse_mounts() -> Vec<ProtectedRoot> {
-    match std::fs::read_to_string("/proc/mounts") {
-        Ok(text) => parse_fuse_mounts(&text),
-        Err(_) => Vec::new(),
-    }
+/// Read a mount table file (such as `/proc/mounts`) and return all FUSE
+/// mountpoints, failing closed if the file cannot be read.
+pub fn read_fuse_mounts_from(path: &Path) -> NestResult<Vec<ProtectedRoot>> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        NestError::Invalid(format!(
+            "refusing import --move: cannot verify active FUSE mounts ({}): {e}",
+            path.display()
+        ))
+    })?;
+    Ok(parse_fuse_mounts(&text))
+}
+
+/// Read `/proc/mounts` on this host and return all FUSE mountpoints, failing
+/// closed if `/proc/mounts` cannot be read.
+pub fn system_fuse_mounts() -> NestResult<Vec<ProtectedRoot>> {
+    read_fuse_mounts_from(Path::new("/proc/mounts"))
 }
 
 #[derive(Clone, Debug)]
@@ -263,11 +273,14 @@ pub fn resolve_path_allowing_missing(path: &Path) -> NestResult<PathBuf> {
     }
 }
 
-fn normalize_root_path(path: &Path, base: &Path) -> Option<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    resolve_path_with_base(path, base).ok()
+fn normalize_root_path(kind: &ProtectedKind, path: &Path, base: &Path) -> NestResult<PathBuf> {
+    resolve_path_with_base(path, base).map_err(|e| {
+        NestError::Invalid(format!(
+            "refusing import --move: cannot resolve protected {} ({}): {e}",
+            kind.label(),
+            path.display()
+        ))
+    })
 }
 
 /// Fail closed unless `path` can be `statfs`'d and confirmed not to lie on a
@@ -309,39 +322,35 @@ struct NormalizedRoot {
     path: PathBuf,
 }
 
-fn prepare_roots(roots: &[ProtectedRoot], base: &Path) -> Vec<NormalizedRoot> {
+fn prepare_roots(roots: &[ProtectedRoot], base: &Path) -> NestResult<Vec<NormalizedRoot>> {
     let mut out = Vec::with_capacity(roots.len());
     for r in roots {
-        if let Some(norm) = normalize_root_path(&r.path, base) {
-            out.push(NormalizedRoot {
-                kind: r.kind.clone(),
-                path: norm.clone(),
-            });
-            // If the configured root itself is a symlink (e.g. `/srv/sparknest`
-            // -> `/data/sparknest`), also keep its parent-resolved link path so
-            // moving `/srv` refuses rather than unlinking the `/srv/sparknest`
-            // symlink itself.
-            if let (Some(parent), Some(name)) = (r.path.parent(), r.path.file_name())
-                && let Some(norm_parent) = normalize_root_path(
-                    if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        parent
-                    },
-                    base,
-                )
-            {
-                let link_path = norm_parent.join(name);
-                if link_path != norm {
-                    out.push(NormalizedRoot {
-                        kind: r.kind.clone(),
-                        path: link_path,
-                    });
-                }
+        let norm = normalize_root_path(&r.kind, &r.path, base)?;
+        out.push(NormalizedRoot {
+            kind: r.kind.clone(),
+            path: norm.clone(),
+        });
+        // If the configured root itself is a symlink (e.g. `/srv/sparknest`
+        // -> `/data/sparknest`), also keep its parent-resolved link path so
+        // moving `/srv` refuses rather than unlinking the `/srv/sparknest`
+        // symlink itself.
+        if let (Some(parent), Some(name)) = (r.path.parent(), r.path.file_name()) {
+            let parent_in = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let norm_parent = normalize_root_path(&r.kind, parent_in, base)?;
+            let link_path = norm_parent.join(name);
+            if link_path != norm {
+                out.push(NormalizedRoot {
+                    kind: r.kind.clone(),
+                    path: link_path,
+                });
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Check BOTH containment directions between `resolved_src` and every
@@ -467,11 +476,22 @@ fn check_markers_and_inodes(real: &Path, roots: &[NormalizedRoot]) -> NestResult
     Ok(())
 }
 
-fn all_roots_with_system(extra_roots: &[ProtectedRoot], base: &Path) -> Vec<NormalizedRoot> {
-    let mut combined = Vec::with_capacity(extra_roots.len() + 8);
+fn all_roots_with_system(
+    extra_roots: &[ProtectedRoot],
+    base: &Path,
+) -> NestResult<Vec<NormalizedRoot>> {
+    let fuse_mounts = system_fuse_mounts()?;
+    let mut combined = Vec::with_capacity(extra_roots.len() + fuse_mounts.len());
     combined.extend_from_slice(extra_roots);
-    combined.extend(system_fuse_mounts());
+    combined.extend(fuse_mounts);
     prepare_roots(&combined, base)
+}
+
+/// Return the `(st_dev, st_ino)` set of every existing protected root directory
+/// (plus `objects` and `staging` subdirs for store roots) and active FUSE mount.
+pub fn protected_dir_inode_set(extra_roots: &[ProtectedRoot]) -> NestResult<HashSet<(u64, u64)>> {
+    let norm_roots = all_roots_with_system(extra_roots, Path::new("/"))?;
+    Ok(protected_dir_inodes(&norm_roots).into_keys().collect())
 }
 
 /// Core `import --move` source validation with an explicit base directory for
@@ -482,7 +502,7 @@ pub fn check_move_source_exact(
     base: &Path,
     roots: &[ProtectedRoot],
 ) -> NestResult<PathBuf> {
-    let norm_roots = prepare_roots(roots, base);
+    let norm_roots = prepare_roots(roots, base)?;
     let resolved = resolve_path_with_base(path, base)?;
     check_containment(&resolved, &norm_roots)?;
 
@@ -522,9 +542,10 @@ pub fn check_move_source_with_roots(
             ))
         })?
     };
-    let mut combined = Vec::with_capacity(extra_roots.len() + 8);
+    let fuse_mounts = system_fuse_mounts()?;
+    let mut combined = Vec::with_capacity(extra_roots.len() + fuse_mounts.len());
     combined.extend_from_slice(extra_roots);
-    combined.extend(system_fuse_mounts());
+    combined.extend(fuse_mounts);
     check_move_source_exact(path, &cwd, &combined)
 }
 
@@ -545,7 +566,7 @@ pub fn check_hf_import_move_exact(
     if !mv {
         return Ok(());
     }
-    let norm_roots = prepare_roots(roots, base);
+    let norm_roots = prepare_roots(roots, base)?;
     let resolved = resolve_path_with_base(path, base)?;
     check_containment(&resolved, &norm_roots)?;
 
@@ -582,9 +603,10 @@ pub fn check_hf_import_move_with_roots(
             ))
         })?
     };
-    let mut combined = Vec::with_capacity(extra_roots.len() + 8);
+    let fuse_mounts = system_fuse_mounts()?;
+    let mut combined = Vec::with_capacity(extra_roots.len() + fuse_mounts.len());
     combined.extend_from_slice(extra_roots);
-    combined.extend(system_fuse_mounts());
+    combined.extend(fuse_mounts);
     check_hf_import_move_exact(path, true, &cwd, &combined)
 }
 
@@ -598,7 +620,7 @@ pub fn check_move_tree_with_roots(
     extra_roots: &[ProtectedRoot],
 ) -> NestResult<()> {
     check_not_fuse_path(root)?;
-    let norm_roots = all_roots_with_system(extra_roots, Path::new("/"));
+    let norm_roots = all_roots_with_system(extra_roots, Path::new("/"))?;
     let inodes = protected_dir_inodes(&norm_roots);
     check_containment(root, &norm_roots)?;
 
@@ -887,6 +909,58 @@ sshfs /mnt/remote fuse.sshfs rw 0 0
             .to_string();
         assert!(
             err.contains("refusing import --move") && err.contains("SparkNest store"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unresolvable_protected_roots_and_unreadable_proc_mounts_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let external = base.join("safe-external");
+        fs::create_dir_all(&external).unwrap();
+
+        // A protected root pointing at a symlink loop must fail closed rather
+        // than being silently dropped.
+        let loop_a = base.join("root-loop-a");
+        let loop_b = base.join("root-loop-b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let loop_roots = vec![ProtectedRoot::new(ProtectedKind::StateDir, &loop_a)];
+
+        let err = check_move_source_exact(&external, &base, &loop_roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing import --move") && err.contains("cannot resolve protected"),
+            "{err}"
+        );
+        let hf_err = check_hf_import_move_exact(&external, true, &base, &loop_roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hf_err.contains("refusing import --move")
+                && hf_err.contains("cannot resolve protected"),
+            "{hf_err}"
+        );
+
+        // An empty protected root path also fails closed.
+        let empty_roots = vec![ProtectedRoot::new(ProtectedKind::StateDir, "")];
+        let err = check_move_source_exact(&external, &base, &empty_roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing import --move") && err.contains("cannot resolve protected"),
+            "{err}"
+        );
+
+        // An unreadable mount table fails closed rather than returning empty.
+        let missing_mounts = base.join("no-such-proc-mounts");
+        let err = read_fuse_mounts_from(&missing_mounts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing import --move") && err.contains("cannot verify active FUSE"),
             "{err}"
         );
     }

@@ -141,7 +141,7 @@ export HF_HOME=/mnt/sparknest/hf-home      # try the models from sparknest
 **3. Make it permanent.** Verify the imported models under
 `/mnt/sparknest/hf-home`, then remove the old cache directory manually. Do not
 remove that directory if it is the SparkNest mount itself, a symlink to it, or
-a bind mount of it (`--move` is disabled in 0.11.2 for safety, `#1512`).
+a bind mount of it (`--move` is disabled for safety, `#1512`).
 
 **4. One copy of each model.** The hosts' caches overlapped, so most models
 now had several copies. A free-space target above what any host can reach

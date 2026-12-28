@@ -19,7 +19,7 @@
 //! 3. **Verify.** Every file of every source snapshot must resolve in
 //!    sparknest to a settled file of the same size.
 //!
-//! Sources are never modified or deleted (`--move` is disabled in 0.11.2 for
+//! Sources are never modified or deleted (`--move` is disabled for
 //! safety, #1512).
 //!
 //! **Into an archive** (`archive`, ADR-055): this host is a gateway of the
@@ -51,7 +51,7 @@ pub struct HfImportOptions {
     pub mount_hub: Option<PathBuf>,
     /// The `hf` program; `None` mirrors snapshots without asking the Hub.
     pub hf: Option<PathBuf>,
-    /// Disabled in 0.11.2 for safety (#1512); refused fail-closed if true.
+    /// Disabled for safety (#1512); refused fail-closed if true.
     #[serde(default)]
     pub r#move: bool,
     /// Copy blobs that are on another filesystem (else they are errors).
@@ -2790,7 +2790,7 @@ mod move_disabled_tests {
         assert!(opts.r#move);
         assert_eq!(
             MOVE_DISABLED_MSG,
-            "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it."
+            "--move is disabled for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it."
         );
     }
 }

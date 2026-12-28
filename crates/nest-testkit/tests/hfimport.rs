@@ -1,6 +1,6 @@
 //! `nest hf import`: Hugging Face caches in either layout land in the hub
 //! as huggingface_hub would write them, verified, sources left untouched
-//! (`--move` is disabled in 0.11.2 for safety, #1512).
+//! (`--move` is disabled for safety, #1512).
 
 use nest_place::Selector;
 use nest_place::hfimport::{HfImportOptions, MOVE_DISABLED_MSG};
@@ -191,7 +191,7 @@ async fn both_layouts_import_verified_and_sources_stay_untouched() {
         "source untouched"
     );
 
-    // Retrying with --move is cleanly refused in 0.11.2 (#1512), leaving
+    // Retrying with --move is cleanly refused for safety (#1512), leaving
     // every source directory and file completely untouched.
     let mount_hub = PathBuf::from("/mnt/sparknest/hub");
     let job = wait_job(
@@ -262,7 +262,7 @@ async fn post_unix(sock: &Path, path: &str, body: serde_json::Value) -> (u16, se
     (status, serde_json::from_str(body).unwrap())
 }
 
-/// `--move` is refused fail-closed in 0.11.2 (#1512) at BOTH the HTTP API
+/// `--move` is refused fail-closed for safety (#1512) at BOTH the HTTP API
 /// (`POST /v1/hf/import` returning 400 Bad Request before creating any job)
 /// and `hfimport::run`, leaving source caches and mount hub directories
 /// completely untouched.

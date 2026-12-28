@@ -1619,7 +1619,7 @@ paths:
                 move:
                   type: boolean
                   default: false
-                  description: Disabled in 0.11.2 for safety (#1512); returns 400 Bad Request if true.
+                  description: Disabled for safety (#1512); returns 400 Bad Request if true.
                 hf:
                   type: [string, "null"]
                   description: The `hf` program to finalize with; absent mirrors snapshots offline.

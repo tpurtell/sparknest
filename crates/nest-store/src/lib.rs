@@ -398,6 +398,93 @@ impl ObjectStore {
         Ok(md.len())
     }
 
+    /// `link_from` anchored to an open directory descriptor (`dirfd`, never
+    /// following symlinks) and verifying `(st_dev, st_ino)` when provided.
+    pub fn link_from_at(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        match self.hard_link_from_at(dirfd, name, expect_dev_ino, k) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => self
+                .reflink_from_at(dirfd, name, expect_dev_ino, k)
+                .map_err(|_| e),
+            r => r,
+        }
+    }
+
+    /// `hard_link_from` anchored to an open directory descriptor (`dirfd`,
+    /// never following symlinks) and verifying `(st_dev, st_ino)` when provided.
+    pub fn hard_link_from_at(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let st = regular_at(dirfd, name, expect_dev_ino)?;
+        let dst = self.path(k);
+        let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in destination path")
+        })?;
+        // SAFETY: `dirfd` is a valid open directory descriptor, `name` and
+        // `dst_c` are valid NUL-terminated C strings, and flags=0 never
+        // follows symlinks on `name`.
+        let rc = unsafe { libc::linkat(dirfd, name.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st.st_size as u64)
+    }
+
+    /// `reflink_from` anchored to an open directory descriptor (`dirfd`,
+    /// opened with `O_NOFOLLOW`) and verifying `(st_dev, st_ino)` when provided.
+    pub fn reflink_from_at(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: `dirfd` is a valid open directory descriptor and `name` is
+        // a valid NUL-terminated C string.
+        let fd = unsafe {
+            libc::openat(
+                dirfd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
+        let from = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let st = fstat_regular(&from, expect_dev_ino)?;
+        let path = self.path(k);
+        let to = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        // SAFETY: FICLONE takes the source descriptor as its integer
+        // argument and reads no memory; both descriptors are open files
+        // owned by this frame for the whole call.
+        let r = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            drop(to);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        to.sync_all()?;
+        Ok(st.st_size as u64)
+    }
+
     /// `src` cloned into place as `k` (FICLONE): a new inode sharing the
     /// source's extents, no data copied. Fails where the filesystems differ
     /// or do not clone (EXDEV, EOPNOTSUPP); nothing is left behind then.
@@ -780,6 +867,65 @@ fn regular(src: &Path) -> io::Result<fs::Metadata> {
         ));
     }
     Ok(md)
+}
+
+fn check_regular_stat(st: &libc::stat, expect_dev_ino: Option<(u64, u64)>) -> io::Result<()> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let actual = (st.st_dev as u64, st.st_ino as u64);
+    if let Some(expected) = expect_dev_ino
+        && actual != expected
+    {
+        return Err(io::Error::other(format!(
+            "source file identity changed (expected {}:{}, got {}:{})",
+            expected.0, expected.1, actual.0, actual.1
+        )));
+    }
+    Ok(())
+}
+
+fn regular_at(
+    dirfd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    expect_dev_ino: Option<(u64, u64)>,
+) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dirfd` is a valid directory fd, `name` is NUL-terminated, and
+    // `st` points to writable `libc::stat` storage.
+    let rc = unsafe {
+        libc::fstatat(
+            dirfd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    check_regular_stat(&st, expect_dev_ino)?;
+    Ok(st)
+}
+
+fn fstat_regular(file: &File, expect_dev_ino: Option<(u64, u64)>) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `file` holds a valid open descriptor and `st` points to writable storage.
+    let rc = unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0, so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    check_regular_stat(&st, expect_dev_ino)?;
+    Ok(st)
 }
 
 fn sync_dir(child: &Path) -> io::Result<()> {

@@ -416,13 +416,25 @@ async fn import_and_hf_import_move_refuse_state_dir_children_symlinks_parents_an
     assert_eq!(fs::read(state.join("blobs/00/b1")).unwrap(), b"state-blob");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn import_move_refuses_split_data_dir_extra_disk_and_archive_store() {
-    let mut c = TestCluster::start(1).await;
-    c.eventually("caught up", Duration::from_secs(5), |c| {
-        c.node(1).data.caught_up()
+async fn ready_single() -> TestCluster {
+    let c = TestCluster::start(1).await;
+    c.eventually("serving", Duration::from_secs(8), |c| {
+        c.node(1).data.caught_up() && c.node(1).data.session().is_some()
     })
     .await;
+    c.eventually("host name registered", Duration::from_secs(8), |c| {
+        c.node(1)
+            .placer
+            .nodes()
+            .is_ok_and(|ns| ns.iter().any(|h| h.name == "n1"))
+    })
+    .await;
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_refuses_split_data_dir_extra_disk_and_archive_store() {
+    let mut c = ready_single().await;
 
     // Split node 1's object data_dir away from its state_dir (ADR-094).
     c.stop(1).await;
@@ -438,8 +450,12 @@ async fn import_move_refuses_split_data_dir_extra_disk_and_archive_store() {
         }
     }
     c.restart(1).await;
-    c.eventually("caught up after split", Duration::from_secs(5), |c| {
+    c.eventually("serving after split", Duration::from_secs(8), |c| {
         c.node(1).data.caught_up()
+            && c.node(1)
+                .placer
+                .nodes()
+                .is_ok_and(|ns| ns.iter().any(|h| h.name == "n1"))
     })
     .await;
 
@@ -662,5 +678,330 @@ async fn import_and_hf_import_move_refuse_real_fuse_mount_parent_child_and_symli
             .unwrap()
             .is_empty(),
         "no stale fuse.sparknest mounts should remain"
+    );
+}
+
+/// Regression test (#1530, Nit 3): `Placer::import` and `Placer::hf_import`
+/// directly refuse an extra disk store, its children, symlinks to it, and its
+/// parent directory — even when `.sparknest-store` is absent (simulating an
+/// unmounted extra-disk mountpoint where only `DataNode::disk_rows()` knows
+/// about the disk).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn placer_import_directly_refuses_extra_disk_even_without_marker() {
+    let c = ready_single().await;
+
+    let disk_parent = c.root_dir().join("direct-disk-parent");
+    let disk = disk_parent.join("disk1");
+    fs::create_dir_all(&disk).unwrap();
+    c.node(1)
+        .placer
+        .add_disk("n1", disk.to_str().unwrap(), Some("d1"))
+        .await
+        .unwrap();
+    fs::write(disk.join("objects/sentinel-disk"), b"keep-disk").unwrap();
+    let sym_disk = c.root_dir().join("sym-direct-disk");
+    symlink(&disk, &sym_disk).unwrap();
+
+    let n = c.node(1);
+    for (src, expect) in [
+        (disk.clone(), "disk store 'd1'"),
+        (disk.join("objects"), "disk store 'd1'"),
+        (sym_disk.clone(), "disk store 'd1'"),
+        (disk_parent.clone(), "disk store 'd1'"),
+    ] {
+        let id = n.placer.import(ImportOptions {
+            src: src.clone(),
+            dst: "/from-disk".into(),
+            r#move: true,
+            seal: SealMode::Auto,
+            copy: false,
+        });
+        let job = wait_job(&c, 1, id).await;
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing import --move") && e.contains(expect)),
+            "placer.import {}: {job:?}",
+            src.display()
+        );
+
+        let hf_id = n.placer.hf_import(HfImportOptions {
+            src: src.clone(),
+            hub: "/hf-home/hub".into(),
+            mount_hub: None,
+            hf: None,
+            r#move: true,
+            copy: true,
+            spread: false,
+            archive: None,
+        });
+        let hf_job = wait_job(&c, 1, hf_id).await;
+        assert!(
+            hf_job
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing import --move") && e.contains(expect)),
+            "placer.hf_import {}: {hf_job:?}",
+            src.display()
+        );
+    }
+
+    // Remove `.sparknest-store` to simulate an unmounted disk mountpoint where
+    // marker-based checks cannot fire; the placer's `disk_rows()` guard must
+    // still refuse both `disk` and `disk_parent` directly.
+    fs::remove_file(disk.join(nest_store::MARKER)).unwrap();
+    let unmounted_sentinel = disk.join("unmounted-sentinel");
+    fs::write(&unmounted_sentinel, b"do-not-delete").unwrap();
+
+    for src in [disk.clone(), disk_parent.clone()] {
+        let id = n.placer.import(ImportOptions {
+            src: src.clone(),
+            dst: "/from-unmounted-disk".into(),
+            r#move: true,
+            seal: SealMode::Auto,
+            copy: false,
+        });
+        let job = wait_job(&c, 1, id).await;
+        assert!(
+            job.error.as_deref().is_some_and(|e| {
+                e.contains("refusing import --move") && e.contains("disk store 'd1'")
+            }),
+            "markerless placer.import {}: {job:?}",
+            src.display()
+        );
+    }
+    assert_eq!(fs::read(&unmounted_sentinel).unwrap(), b"do-not-delete");
+    assert_eq!(
+        fs::read(disk.join("objects/sentinel-disk")).unwrap(),
+        b"keep-disk"
+    );
+}
+
+/// Find the live object directory and object file inside `state_dir/objects/`.
+fn find_live_object(state: &Path) -> (PathBuf, PathBuf) {
+    for e in fs::read_dir(state.join("objects")).unwrap().flatten() {
+        if let Some(f) = fs::read_dir(e.path()).unwrap().flatten().next() {
+            return (e.path(), f.path());
+        }
+    }
+    panic!("no live object found under {}", state.display());
+}
+
+/// Regression test (#1530 TOCTOU): swapping a queued source subdirectory for a
+/// symlink pointing into `<state_dir>/objects/<xx>` after the upfront guard has
+/// passed must abort `import --move` without following the symlink or deleting
+/// any store object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_aborts_on_mid_walk_symlink_swap_into_store_without_deleting_objects() {
+    let c = TestCluster::start(1).await;
+    c.eventually("caught up", Duration::from_secs(5), |c| {
+        c.node(1).data.caught_up()
+    })
+    .await;
+
+    let live_data = b"live-cluster-object-must-survive-toctou".to_vec();
+    let live_id = write_live_cluster_file(&c, 1, "live.bin", &live_data).await;
+    let state = c.state_dir(1);
+    let (obj_dir, obj_file) = find_live_object(&state);
+
+    // Part A: deterministic queued-subdir symlink swap.
+    // Both `a/` and `b/` are queued on the walk stack before either is entered;
+    // whichever subdir starts unlinking its 320 files first guarantees the
+    // sibling is already queued on the stack with its recorded `(dev, ino)`.
+    let root = c.root_dir().to_path_buf();
+    let src = root.join("toctou-symlink-src");
+    let trash = root.join("toctou-symlink-trash");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("b")).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    for dir in ["a", "b"] {
+        for i in 0..320 {
+            fs::write(src.join(dir).join(format!("f{i:04}")), b"payload").unwrap();
+        }
+    }
+
+    let id = c.node(1).placer.import(ImportOptions {
+        src: src.clone(),
+        dst: "/toctou-symlink".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    });
+
+    let (src_c, trash_c, obj_dir_c) = (src.clone(), trash.clone(), obj_dir.clone());
+    let swapped = blocking(move || {
+        let t0 = std::time::Instant::now();
+        let victim = loop {
+            let a_left = (0..320)
+                .filter(|i| src_c.join("a").join(format!("f{i:04}")).exists())
+                .count();
+            if a_left < 320 {
+                break Some("b");
+            }
+            let b_left = (0..320)
+                .filter(|i| src_c.join("b").join(format!("f{i:04}")).exists())
+                .count();
+            if b_left < 320 {
+                break Some("a");
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                break None;
+            }
+            std::thread::yield_now();
+        };
+        let Some(v) = victim else {
+            return false;
+        };
+        let d = src_c.join(v);
+        fs::rename(&d, trash_c.join(v)).is_ok() && symlink(&obj_dir_c, &d).is_ok()
+    })
+    .await;
+    assert!(swapped, "expected deterministic swap of queued sibling dir");
+
+    let job = wait_job(&c, 1, id).await;
+    assert!(
+        job.error
+            .as_deref()
+            .is_some_and(|e| e.contains("refusing import --move")),
+        "queued-dir symlink swap must abort import --move: {job:?}"
+    );
+    assert!(
+        obj_file.exists(),
+        "live store object {} must survive symlink swap",
+        obj_file.display()
+    );
+    assert_eq!(
+        read_cluster_file(&c, 1, live_id, live_data.len() as u32).await,
+        live_data
+    );
+
+    // Part B: many-subdirs + many-root-files concurrent swap race (matches
+    // adversarial review repro).
+    let src2 = root.join("toctou-race-src");
+    let trash2 = root.join("toctou-race-trash");
+    fs::create_dir_all(&src2).unwrap();
+    fs::create_dir_all(&trash2).unwrap();
+    for i in 0..60 {
+        fs::create_dir_all(src2.join(format!("d{i:03}"))).unwrap();
+        fs::write(src2.join(format!("d{i:03}/f")), b"x").unwrap();
+    }
+    for i in 0..600 {
+        fs::write(src2.join(format!("f{i:04}")), b"y").unwrap();
+    }
+    let id2 = c.node(1).placer.import(ImportOptions {
+        src: src2.clone(),
+        dst: "/toctou-race".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    });
+    let (s2, t2, o2) = (src2.clone(), trash2.clone(), obj_dir.clone());
+    let _ = blocking(move || {
+        let t0 = std::time::Instant::now();
+        loop {
+            let left = (0..600)
+                .filter(|i| s2.join(format!("f{i:04}")).exists())
+                .count();
+            if left < 600 || t0.elapsed() > Duration::from_secs(30) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        for i in 0..60 {
+            let d = s2.join(format!("d{i:03}"));
+            if fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir())
+                && fs::rename(&d, t2.join(format!("d{i:03}"))).is_ok()
+            {
+                let _ = symlink(&o2, &d);
+            }
+        }
+    })
+    .await;
+    let _job2 = wait_job(&c, 1, id2).await;
+    assert!(
+        obj_file.exists(),
+        "live store object {} must survive concurrent 60-dir symlink race",
+        obj_file.display()
+    );
+    assert_eq!(
+        read_cluster_file(&c, 1, live_id, live_data.len() as u32).await,
+        live_data
+    );
+}
+
+/// Regression test (#1530 TOCTOU): replacing a queued source subdirectory with
+/// a *different real directory* (changing `(st_dev, st_ino)`, as also happens
+/// when a mount appears over a queued directory) must abort `import --move`
+/// before reading or deleting anything inside the replacement directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_aborts_on_mid_walk_directory_inode_replacement() {
+    let c = TestCluster::start(1).await;
+    c.eventually("caught up", Duration::from_secs(5), |c| {
+        c.node(1).data.caught_up()
+    })
+    .await;
+
+    let root = c.root_dir().to_path_buf();
+    let src = root.join("toctou-inode-src");
+    let trash = root.join("toctou-inode-trash");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("b")).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    for dir in ["a", "b"] {
+        for i in 0..320 {
+            fs::write(src.join(dir).join(format!("f{i:04}")), b"payload").unwrap();
+        }
+    }
+
+    let id = c.node(1).placer.import(ImportOptions {
+        src: src.clone(),
+        dst: "/toctou-inode".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    });
+
+    let (src_c, trash_c) = (src.clone(), trash.clone());
+    let victim_sentinel = blocking(move || {
+        let t0 = std::time::Instant::now();
+        let victim = loop {
+            let a_left = (0..320)
+                .filter(|i| src_c.join("a").join(format!("f{i:04}")).exists())
+                .count();
+            if a_left < 320 {
+                break Some("b");
+            }
+            let b_left = (0..320)
+                .filter(|i| src_c.join("b").join(format!("f{i:04}")).exists())
+                .count();
+            if b_left < 320 {
+                break Some("a");
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                break None;
+            }
+            std::thread::yield_now();
+        }?;
+        let d = src_c.join(victim);
+        fs::rename(&d, trash_c.join(victim)).ok()?;
+        fs::create_dir(&d).ok()?;
+        let sentinel = d.join("replacement-sentinel");
+        fs::write(&sentinel, b"must-not-be-moved-or-deleted").ok()?;
+        Some(sentinel)
+    })
+    .await
+    .expect("expected deterministic replacement of queued sibling dir");
+
+    let job = wait_job(&c, 1, id).await;
+    assert!(
+        job.error
+            .as_deref()
+            .is_some_and(|e| e.contains("refusing import --move") && e.contains("identity changed")),
+        "queued-dir inode replacement must abort import --move: {job:?}"
+    );
+    assert_eq!(
+        fs::read(&victim_sentinel).unwrap(),
+        b"must-not-be-moved-or-deleted",
+        "files inside replacement directory must not be deleted"
     );
 }

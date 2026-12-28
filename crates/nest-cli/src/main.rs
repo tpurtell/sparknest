@@ -464,8 +464,8 @@ enum HfCmd {
     /// copied and every file is verified. Last, each repo's blobs move into
     /// the hub's shared store, as `nest hf share` does (not into an
     /// archive; a repo whose files hf cannot name, offline and without
-    /// trees/, keeps them). The source is always left alone (--move is
-    /// disabled in 0.11.2 for safety, #1512).
+    /// trees/, keeps them). The source is always left alone (`--move` is
+    /// disabled for safety, #1512).
     ///
     /// SRC is a hub cache (models--* inside), an HF_HOME (hub/ inside), or
     /// one models--org--name directory.
@@ -473,7 +473,7 @@ enum HfCmd {
     Import {
         /// A hub cache, an HF_HOME, or one models--org--name directory.
         src: PathBuf,
-        /// Disabled in 0.11.2 for safety (#1512): run without --move, verify
+        /// Disabled for safety (#1512): run without --move, verify
         /// under the SparkNest mount, then remove the old cache manually. Do
         /// not remove it if it is the SparkNest mount, a symlink to it, or a
         /// bind mount of it.

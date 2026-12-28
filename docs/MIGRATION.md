@@ -52,7 +52,7 @@ nest hf import --wait ~/.cache/huggingface
 
 Each repo's blobs are hard-linked where huggingface_hub looks, `hf
 download` finishes each snapshot, and every file is verified; the source
-cache is left untouched (`--move` is disabled in 0.11.2 for safety, `#1512`).
+cache is left untouched (`--move` is disabled for safety, `#1512`).
 Point jobs at the cluster's home:
 
 ```sh
