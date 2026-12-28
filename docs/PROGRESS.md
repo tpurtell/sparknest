@@ -3,6 +3,32 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-28 — Version 0.11.3: release notes
+
+- **Import move safety:** `nest import --move` and `nest hf import --move`
+  refuse daemon state, split data, extra disk stores, gateway archive stores,
+  configured mountpoints, symlinks, parents, bind mounts, and FUSE mounts
+  fail-closed, including unresolvable protected roots or unreadable
+  `/proc/mounts`. `nest import --move` uses fd-anchored traversal and
+  adopting with post-link inode verification and private staged unlinks
+  (`RENAME_NOREPLACE`), reporting the actual preserved location if an entry
+  changes before unlink. The `hf import --move` refusal text no longer
+  hardcodes `0.11.2`.
+- **Push source timing and RPC drop cleanup (ADR-122):** `/v1/push/loads`
+  records best-effort per-source timing (`source_times`, including waits in
+  progress) without holding up loads or breaking push-record layout between
+  hosts. `nest-rpc` removes dropped or timed-out requests from a
+  connection's waiting table immediately via a drop guard.
+- **Packaging and install docs:** Document that `sparknest-rdma-counters`
+  and `sparknest-fabric-qos` require `python3`, and guard their `--help`
+  checks in `brew test` with `if which("python3")`.
+- **Test stability:** Make Raft recovery and append tests control snapshot
+  delivery and release delayed requests explicitly.
+
+0.11.2 and 0.11.3 can run together in one cluster (including rollback); the
+schema version stays 4. Older hubs safely refuse the new best-effort source
+timing message, and sources continue without error.
+
 ## 2026-12-28 — A push load's record says where each source spent its time (after 0.11.2; #1526, ADR-122)
 
 Each source's task times its waits for reads, its packing, its waits for
