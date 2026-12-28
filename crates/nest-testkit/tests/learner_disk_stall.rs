@@ -604,3 +604,107 @@ async fn learner_promotion_flushes_and_fsyncs_before_committing_and_demotion_ree
         hook.stats()
     );
 }
+
+/// Persistent non-busy WAL checkpoint errors (for example `EIO` while the
+/// writer's open fd keeps applying) must stop BOTH a non-voting learner and a
+/// follower voter cleanly through `Node::run` so the WAL cannot grow
+/// unboundedly while the node keeps its session and lease.
+///
+/// Uses the test-only checkpoint EIO hook in `TestCluster` because SQLite's
+/// in-process `unixClose` `pUnused` pool can retain an `O_RDWR` fd on an
+/// already-checkpointed inode (so `chmod 0o444` alone is non-deterministic
+/// inside a multi-connection process). Real `chmod 0o444` -> SQLite
+/// `disk I/O error` is verified directly in `nest_raft::checkpoint::tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn persistent_checkpoint_errors_stop_both_learner_and_voter_cleanly() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.heartbeat_ms = 50;
+    tuning.lease = Duration::from_millis(600);
+    tuning.checkpoint_interval = Duration::from_millis(50);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    c.add_offgrid_at(4).await;
+    c.eventually("learner mode active", Duration::from_secs(10), |c| {
+        c.node(4).data.caught_up()
+            && c.node(4).data.lease_valid()
+            && c.node(4).meta.is_learner_durability()
+    })
+    .await;
+
+    let leader = c.wait_leader().await;
+    // Lower only the test learner's active-WAL threshold so the test triggers
+    // repeated threshold checkpoints without writing 64 MiB of WAL rows.
+    c.node(4).meta.set_learner_checkpoint_threshold(4096);
+
+    // 1. Failing meta.sqlite checkpoint on non-voting learner 4 stops Node::run cleanly.
+    let learner_hook = HookGuard::register(c.state_dir(4));
+    learner_hook.set_checkpoint_fail(true);
+    for i in 0..5u64 {
+        c.node(leader)
+            .meta
+            .propose(Command::SetSetting {
+                name: format!("learner-fail-{i}"),
+                value: Some(i),
+            })
+            .await
+            .unwrap();
+    }
+    c.converge().await;
+
+    let learner_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.node(4).run(std::future::pending()),
+    )
+    .await
+    .expect("learner must stop after consecutive checkpoint errors")
+    .expect_err("learner fatal checkpoint failure must return Err");
+    let learner_msg = format!("{learner_err:#}");
+    assert!(
+        learner_msg.contains("fatal storage error")
+            && learner_msg.contains("meta.sqlite")
+            && learner_msg.contains("consecutive times")
+            && learner_msg.contains("injected EIO"),
+        "unexpected learner fatal error: {learner_msg}"
+    );
+    assert!(c.node(4).meta.fatal_error().is_some());
+
+    // 2. Failing checkpoint on follower voter also stops Node::run cleanly
+    //    while the remaining 2 voters keep quorum healthy.
+    let follower = (1..=3).find(|&id| id != leader).unwrap();
+    let voter_hook = HookGuard::register(c.state_dir(follower));
+    voter_hook.set_checkpoint_fail(true);
+    for i in 0..50u64 {
+        if c.node(follower).meta.fatal_error().is_some() {
+            break;
+        }
+        c.node(leader)
+            .meta
+            .propose(Command::SetSetting {
+                name: format!("voter-fail-{i}-{}", "k".repeat(1024)),
+                value: Some(i),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let voter_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.node(follower).run(std::future::pending()),
+    )
+    .await
+    .expect("voter must stop after consecutive checkpoint errors")
+    .expect_err("voter fatal checkpoint failure must return Err");
+    let voter_msg = format!("{voter_err:#}");
+    assert!(
+        voter_msg.contains("fatal storage error")
+            && (voter_msg.contains("meta.sqlite") || voter_msg.contains("raft.sqlite"))
+            && voter_msg.contains("consecutive times")
+            && voter_msg.contains("injected EIO"),
+        "unexpected voter fatal error: {voter_msg}"
+    );
+    assert!(c.node(follower).meta.fatal_error().is_some());
+}

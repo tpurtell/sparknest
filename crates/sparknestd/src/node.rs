@@ -869,13 +869,20 @@ impl Node {
     }
 
     /// Serve until `stop`, then shut down. An error if the cluster turns out
-    /// to have been re-founded without this host: started again, it joins.
+    /// to have been re-founded without this host, or if a background storage
+    /// task fails fatally (for example repeated WAL checkpoint errors).
     pub async fn run(&self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
-        let left_behind = tokio::select! {
-            () = stop => false,
-            () = self.left_behind() => true,
+        enum Exit {
+            Stop,
+            LeftBehind,
+            Fatal(String),
+        }
+        let exit = tokio::select! {
+            () = stop => Exit::Stop,
+            () = self.left_behind() => Exit::LeftBehind,
+            reason = self.meta.wait_fatal() => Exit::Fatal(reason),
         };
-        if left_behind {
+        if matches!(exit, Exit::LeftBehind) {
             // The next start then waits for that cluster. A quick look could
             // miss it each time, as over a slow link, and end here again.
             if let Err(e) = self.runstate.lock().set_aside(None) {
@@ -885,11 +892,13 @@ impl Node {
         tracing::info!("shutting down");
         crate::sdnotify::notify("STOPPING=1");
         self.shutdown().await;
-        anyhow::ensure!(
-            !left_behind,
-            "the cluster was re-founded without this host: start again to join it"
-        );
-        Ok(())
+        match exit {
+            Exit::Stop => Ok(()),
+            Exit::LeftBehind => anyhow::bail!(
+                "the cluster was re-founded without this host: start again to join it"
+            ),
+            Exit::Fatal(reason) => anyhow::bail!("fatal storage error: {reason}"),
+        }
     }
 
     pub async fn shutdown(&self) {

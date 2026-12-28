@@ -86,6 +86,7 @@ struct HookState {
     fsync_delay_us: AtomicU64,
     raft_write_delay_us: AtomicU64,
     meta_write_delay_us: AtomicU64,
+    fail_checkpoint: AtomicBool,
     counters: Counters,
     events: Mutex<Vec<HookEvent>>,
 }
@@ -109,6 +110,7 @@ impl HookGuard {
             fsync_delay_us: AtomicU64::new(0),
             raft_write_delay_us: AtomicU64::new(0),
             meta_write_delay_us: AtomicU64::new(0),
+            fail_checkpoint: AtomicBool::new(false),
             counters: Counters::default(),
             events: Mutex::new(Vec::new()),
         });
@@ -141,6 +143,13 @@ impl HookGuard {
             d.as_micros().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
+    }
+
+    /// Force background WAL checkpoints on matching databases to fail with a
+    /// synthetic non-busy I/O error (used to test fatal checkpoint handling
+    /// even when SQLite's in-process `pUnused` pool holds an `O_RDWR` fd).
+    pub fn set_checkpoint_fail(&self, fail: bool) {
+        self.state.fail_checkpoint.store(fail, Ordering::Release);
     }
 
     pub fn stats(&self) -> Stats {
@@ -306,4 +315,10 @@ pub(crate) fn maybe_wal_restart_fsync(
     if sync_mode != 0 {
         on_fsync(path, FsyncKind::WalRestart);
     }
+}
+
+pub(crate) fn should_fail_checkpoint(path: &Path) -> bool {
+    find_matching(path)
+        .iter()
+        .any(|h| h.fail_checkpoint.load(Ordering::Acquire))
 }

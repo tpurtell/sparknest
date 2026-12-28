@@ -442,6 +442,32 @@ impl MetaNode {
         self.role.meta_pragmas()
     }
 
+    /// Test-only override of the learner metadata checkpoint threshold.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_learner_checkpoint_threshold(&self, bytes: u64) {
+        self.role.set_learner_checkpoint_threshold(bytes);
+    }
+
+    /// First fatal background storage error (for example repeated WAL
+    /// checkpoint failures), if one has occurred.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.role.fatal_error()
+    }
+
+    /// Wait until a background storage task (for example WAL checkpointing)
+    /// reports a fatal error requiring this node to stop.
+    pub async fn wait_fatal(&self) -> String {
+        let mut rx = self.role.fatal_rx();
+        loop {
+            if let Some(reason) = rx.borrow_and_update().clone() {
+                return reason;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     /// The re-found this node's metadata descends from, if any.
     pub fn incarnation(&self) -> Option<String> {
         self.incarnation.clone()

@@ -430,5 +430,6 @@ impl MetaNode {
         if let Err(e) = self.role.flush_on_shutdown().await {
             tracing::warn!(error = %e, "flushing learner state on shutdown failed");
         }
+        self.role.stop_checkpointers();
     }
 }

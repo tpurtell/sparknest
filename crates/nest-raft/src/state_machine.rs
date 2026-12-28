@@ -219,7 +219,8 @@ impl StateMachine {
                 let _ = std::fs::remove_file(p);
             }
         }
-        let ckpt = crate::checkpoint::start(&meta_path, interval);
+        let ckpt =
+            crate::checkpoint::start_with_fatal(&meta_path, interval, Some(role.fatal_callback()));
         let db = Arc::new(Mutex::new(c));
         role.attach_meta(MetaDb {
             db: db.clone(),

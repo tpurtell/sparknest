@@ -161,7 +161,7 @@ impl LogStore {
         }
         let next =
             Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index.saturating_add(1));
-        let ckpt = crate::checkpoint::start(path, interval);
+        let ckpt = crate::checkpoint::start_with_fatal(path, interval, Some(role.fatal_callback()));
         let db = Arc::new(Mutex::new(c));
         let mem = Arc::new(Mutex::new(MemLog::default()));
         role.attach_log(LogDb {

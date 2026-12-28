@@ -19,9 +19,7 @@
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "test-hooks"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -34,9 +32,89 @@ pub const WAL_LIMIT: i64 = 8 << 20;
 /// Active WAL bytes threshold for a non-voting learner's metadata database
 /// before a passive background checkpoint runs (16,384 frames at 4 KiB pages).
 pub const LEARNER_WAL_THRESHOLD: u64 = 64 << 20;
+/// Consecutive non-busy checkpoint errors after which the node is asked to stop
+/// so a failing disk cannot leave the WAL growing unboundedly.
+pub const CONSECUTIVE_ERROR_STOP_THRESHOLD: u32 = 5;
+/// Repeat an `error!` log every Nth consecutive failure (in addition to the
+/// first failure and the single fatal stop log).
+const ERROR_LOG_EVERY: u32 = 60;
+
+/// Callback invoked once after [`CONSECUTIVE_ERROR_STOP_THRESHOLD`]
+/// consecutive non-busy checkpoint errors.
+pub type FatalCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 const MODE_PAUSED: u64 = 0;
 const MODE_PERIODIC: u64 = 1;
+
+struct ErrorState {
+    errors: AtomicU64,
+    consecutive: AtomicU32,
+    fatal_fired: AtomicBool,
+    on_fatal: Option<FatalCallback>,
+}
+
+impl ErrorState {
+    fn new(on_fatal: Option<FatalCallback>) -> Self {
+        ErrorState {
+            errors: AtomicU64::new(0),
+            consecutive: AtomicU32::new(0),
+            fatal_fired: AtomicBool::new(false),
+            on_fatal,
+        }
+    }
+
+    fn reset(&self) {
+        self.consecutive.store(0, Ordering::Relaxed);
+    }
+
+    fn record_error(&self, path: &Path, action: &str, msg: &str) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        let streak = self
+            .consecutive
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let should_stop = streak >= CONSECUTIVE_ERROR_STOP_THRESHOLD
+            && !self.fatal_fired.swap(true, Ordering::AcqRel);
+        if should_stop {
+            let reason = format!(
+                "WAL checkpoint on {} failed {streak} consecutive times (last error: {action}: {msg})",
+                path.display()
+            );
+            tracing::error!(
+                db = %path.display(),
+                consecutive = streak,
+                error = %msg,
+                "stopping node: {reason}"
+            );
+            if let Some(cb) = &self.on_fatal {
+                cb(reason);
+            }
+        } else if streak == 1 || streak.is_multiple_of(ERROR_LOG_EVERY) {
+            tracing::error!(
+                db = %path.display(),
+                consecutive = streak,
+                error = %msg,
+                "{action} failed"
+            );
+        } else {
+            tracing::debug!(
+                db = %path.display(),
+                consecutive = streak,
+                error = %msg,
+                "{action} failed"
+            );
+        }
+    }
+
+    fn record_sqlite_error(&self, path: &Path, action: &str, e: &rusqlite::Error) {
+        if is_busy(e) {
+            self.reset();
+            tracing::debug!(db = %path.display(), error = %e, "{action} deferred");
+        } else {
+            self.record_error(path, action, &e.to_string());
+        }
+    }
+}
 
 /// Keeps the checkpoint thread alive; the thread stops once every clone is
 /// dropped.
@@ -44,13 +122,20 @@ const MODE_PERIODIC: u64 = 1;
 pub struct Checkpointer {
     #[allow(dead_code)]
     token: Arc<()>,
+    stopped: Arc<AtomicBool>,
     mode: Arc<AtomicU64>,
-    errors: Arc<AtomicU64>,
+    error_state: Arc<ErrorState>,
     #[cfg(any(test, feature = "test-hooks"))]
     wal_restart_pending: Arc<AtomicBool>,
 }
 
 impl Checkpointer {
+    /// Stop the background checkpoint thread cleanly even if other clones
+    /// remain held (for example after `MetaNode::shutdown`).
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
     /// Run a passive checkpoint every interval whenever the WAL grows (voters).
     pub fn set_periodic(&self) {
         self.mode.store(MODE_PERIODIC, Ordering::Release);
@@ -69,7 +154,13 @@ impl Checkpointer {
 
     /// Number of non-busy checkpoint errors observed by the background thread.
     pub fn errors(&self) -> u64 {
-        self.errors.load(Ordering::Relaxed)
+        self.error_state.errors.load(Ordering::Relaxed)
+    }
+
+    /// Current streak of consecutive non-busy checkpoint errors (reset to `0`
+    /// on any successful or busy checkpoint).
+    pub fn consecutive_errors(&self) -> u32 {
+        self.error_state.consecutive.load(Ordering::Relaxed)
     }
 
     /// Set when the WAL is empty or fully backfilled (`nBackfill == mxFrame`),
@@ -81,12 +172,18 @@ impl Checkpointer {
     }
 }
 
-fn wal_len(db: &Path) -> u64 {
+fn try_wal_len(db: &Path) -> std::io::Result<u64> {
     let mut wal = db.as_os_str().to_owned();
     wal.push("-wal");
-    std::fs::metadata(PathBuf::from(wal))
-        .map(|m| m.len())
-        .unwrap_or(0)
+    match std::fs::metadata(PathBuf::from(wal)) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+fn wal_len(db: &Path) -> u64 {
+    try_wal_len(db).unwrap_or(0)
 }
 
 fn is_busy(e: &rusqlite::Error) -> bool {
@@ -96,23 +193,27 @@ fn is_busy(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn record_error(errors: &AtomicU64, path: &Path, action: &str, e: &rusqlite::Error) {
-    if is_busy(e) {
-        tracing::debug!(db = %path.display(), error = %e, "{action} deferred");
-    } else {
-        errors.fetch_add(1, Ordering::Relaxed);
-        tracing::error!(db = %path.display(), error = %e, "{action} failed");
-    }
-}
-
 /// Start checkpointing `db` (which must already be in WAL mode).
 pub fn start(db: &Path, interval: Duration) -> Checkpointer {
+    start_with_fatal(db, interval, None)
+}
+
+/// Start checkpointing `db` (which must already be in WAL mode), invoking
+/// `on_fatal` once if [`CONSECUTIVE_ERROR_STOP_THRESHOLD`] consecutive
+/// non-busy checkpoint errors occur.
+pub fn start_with_fatal(
+    db: &Path,
+    interval: Duration,
+    on_fatal: Option<FatalCallback>,
+) -> Checkpointer {
     let token = Arc::new(());
     let weak: Weak<()> = Arc::downgrade(&token);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_bg = stopped.clone();
     let mode = Arc::new(AtomicU64::new(MODE_PERIODIC));
     let mode_bg = mode.clone();
-    let errors = Arc::new(AtomicU64::new(0));
-    let errors_bg = errors.clone();
+    let error_state = Arc::new(ErrorState::new(on_fatal));
+    let errors_bg = error_state.clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let wal_restart_pending = Arc::new(AtomicBool::new(wal_len(db) == 0));
     #[cfg(any(test, feature = "test-hooks"))]
@@ -135,7 +236,7 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 while waited < interval {
                     std::thread::sleep(step);
                     waited += step;
-                    if weak.upgrade().is_none() {
+                    if weak.upgrade().is_none() || stopped_bg.load(Ordering::Acquire) {
                         break 'run;
                     }
                 }
@@ -147,7 +248,13 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 if cur_mode == MODE_PAUSED {
                     continue;
                 }
-                let len = wal_len(&path);
+                let len = match try_wal_len(&path) {
+                    Ok(len) => len,
+                    Err(e) => {
+                        errors_bg.record_error(&path, "checkpoint stat WAL", &e.to_string());
+                        continue;
+                    }
+                };
                 if cur_mode == MODE_PERIODIC {
                     if len == 0 || len == last {
                         continue;
@@ -163,7 +270,7 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 let c = match Connection::open(&path) {
                     Ok(c) => c,
                     Err(e) => {
-                        record_error(&errors_bg, &path, "checkpoint open", &e);
+                        errors_bg.record_sqlite_error(&path, "checkpoint open", &e);
                         continue;
                     }
                 };
@@ -171,7 +278,7 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 // Always sync the WAL and main DB safely during checkpointing
                 // so a crash mid-checkpoint never corrupts the main database.
                 if let Err(e) = c.pragma_update(None, "synchronous", "NORMAL") {
-                    record_error(&errors_bg, &path, "checkpoint synchronous=NORMAL", &e);
+                    errors_bg.record_sqlite_error(&path, "checkpoint synchronous=NORMAL", &e);
                     continue;
                 }
                 let prev_ckpt = if cur_mode != MODE_PERIODIC {
@@ -183,16 +290,15 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                     {
                         Ok(ps) if ps > 0 => ps,
                         Ok(ps) => {
-                            errors_bg.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(
-                                db = %path.display(),
-                                page_size = ps,
-                                "checkpoint observed invalid SQLite page_size"
+                            errors_bg.record_error(
+                                &path,
+                                "checkpoint page_size query",
+                                &format!("invalid SQLite page_size {ps}"),
                             );
                             continue;
                         }
                         Err(e) => {
-                            record_error(&errors_bg, &path, "checkpoint page_size query", &e);
+                            errors_bg.record_sqlite_error(&path, "checkpoint page_size query", &e);
                             continue;
                         }
                     };
@@ -202,25 +308,27 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                         }) {
                             Ok(pair) => pair,
                             Err(e) => {
-                                record_error(&errors_bg, &path, "WAL checkpoint(NOOP)", &e);
+                                errors_bg.record_sqlite_error(&path, "WAL checkpoint(NOOP)", &e);
                                 continue;
                             }
                         };
                     if noop_log < 0 || noop_ckpt < 0 {
-                        errors_bg.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            db = %path.display(),
-                            log = noop_log,
-                            checkpointed = noop_ckpt,
-                            "WAL checkpoint(NOOP) reported unavailable WAL"
+                        errors_bg.record_error(
+                            &path,
+                            "WAL checkpoint(NOOP)",
+                            &format!(
+                                "unavailable WAL (log={noop_log}, checkpointed={noop_ckpt})"
+                            ),
                         );
                         continue;
                     }
                     if noop_log <= noop_ckpt {
+                        errors_bg.reset();
                         continue;
                     }
                     let active_bytes = (noop_log as u64).saturating_mul(page_size as u64);
                     if active_bytes < cur_mode {
+                        errors_bg.reset();
                         continue;
                     }
                     noop_ckpt
@@ -230,6 +338,11 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 // Re-check mode right before PASSIVE so a concurrent transition
                 // out of periodic mode cannot run a stale periodic checkpoint.
                 if mode_bg.load(Ordering::Acquire) != cur_mode {
+                    continue;
+                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                if crate::storage_hook::should_fail_checkpoint(&path) {
+                    errors_bg.record_error(&path, "WAL checkpoint(PASSIVE)", "injected EIO");
                     continue;
                 }
                 // PASSIVE only: TRUNCATE/RESTART take the write lock, and a
@@ -243,15 +356,15 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                 }) {
                     Ok((busy, log, checkpointed)) => {
                         if log < 0 || checkpointed < 0 {
-                            errors_bg.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(
-                                db = %path.display(),
-                                busy,
-                                log,
-                                checkpointed,
-                                "WAL checkpoint(PASSIVE) returned negative frame count"
+                            errors_bg.record_error(
+                                &path,
+                                "WAL checkpoint(PASSIVE)",
+                                &format!(
+                                    "negative frame count (busy={busy}, log={log}, checkpointed={checkpointed})"
+                                ),
                             );
                         } else {
+                            errors_bg.reset();
                             #[cfg(any(test, feature = "test-hooks"))]
                             {
                                 if checkpointed > prev_ckpt {
@@ -273,15 +386,16 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
                         }
                     }
                     Err(e) => {
-                        record_error(&errors_bg, &path, "WAL checkpoint(PASSIVE)", &e);
+                        errors_bg.record_sqlite_error(&path, "WAL checkpoint(PASSIVE)", &e);
                     }
                 }
             }
         });
     Checkpointer {
         token,
+        stopped,
         mode,
-        errors,
+        error_state,
         #[cfg(any(test, feature = "test-hooks"))]
         wal_restart_pending,
     }
@@ -469,5 +583,158 @@ mod tests {
         drop(w);
         // Restore writable permissions so tempdir cleanup always succeeds.
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn error_state_resets_on_success_or_busy_and_fires_fatal_once() {
+        let fatal_calls = Arc::new(AtomicU64::new(0));
+        let last_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let fc = fatal_calls.clone();
+        let lr = last_reason.clone();
+        let state = ErrorState::new(Some(Arc::new(move |reason| {
+            fc.fetch_add(1, Ordering::Relaxed);
+            *lr.lock() = Some(reason);
+        })));
+        let path = Path::new("/tmp/meta.sqlite");
+
+        // Four non-busy errors stay below the stop threshold.
+        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
+            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        }
+        assert_eq!(state.consecutive.load(Ordering::Relaxed), 4);
+        assert_eq!(state.errors.load(Ordering::Relaxed), 4);
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+
+        // A successful checkpoint clears the streak.
+        state.reset();
+        assert_eq!(state.consecutive.load(Ordering::Relaxed), 0);
+        assert_eq!(state.errors.load(Ordering::Relaxed), 4);
+
+        // Another 4 non-busy errors followed by SQLITE_BUSY also reset without stopping.
+        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
+            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        }
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("busy".into()),
+        );
+        state.record_sqlite_error(path, "WAL checkpoint(PASSIVE)", &busy);
+        assert_eq!(state.consecutive.load(Ordering::Relaxed), 0);
+        assert_eq!(state.errors.load(Ordering::Relaxed), 8);
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+
+        // Reaching the threshold invokes the fatal callback exactly once.
+        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD + 2) {
+            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        }
+        assert_eq!(
+            state.consecutive.load(Ordering::Relaxed),
+            CONSECUTIVE_ERROR_STOP_THRESHOLD + 2
+        );
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 1);
+        let reason = last_reason.lock().clone().expect("fatal reason recorded");
+        assert!(reason.contains("meta.sqlite"), "{reason}");
+        assert!(reason.contains("consecutive times"), "{reason}");
+        assert!(reason.contains("EIO"), "{reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_consecutive_errors_invoke_fatal_hook_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let w = Connection::open(&db).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        w.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let fatal_calls = Arc::new(AtomicU64::new(0));
+        let reason = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let fc = fatal_calls.clone();
+        let rs = reason.clone();
+        let ckpt = start_with_fatal(
+            &db,
+            Duration::from_millis(25),
+            Some(Arc::new(move |msg| {
+                fc.fetch_add(1, Ordering::Relaxed);
+                *rs.lock() = Some(msg);
+            })),
+        );
+        w.execute("INSERT INTO t VALUES (2)", []).unwrap();
+
+        wait_for(
+            "fatal callback after consecutive errors",
+            Duration::from_secs(3),
+            || fatal_calls.load(Ordering::Relaxed) >= 1,
+        );
+        assert!(ckpt.consecutive_errors() >= CONSECUTIVE_ERROR_STOP_THRESHOLD);
+        // Keep failing across several more intervals; fatal callback fires only once.
+        let errs_at_stop = ckpt.errors();
+        wait_for(
+            "subsequent checkpoint error retries",
+            Duration::from_secs(2),
+            || ckpt.errors() >= errs_at_stop + 3,
+        );
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 1);
+        let msg = reason.lock().clone().expect("fatal reason recorded");
+        assert!(msg.contains("meta.sqlite"), "{msg}");
+        assert!(msg.contains("consecutive times"), "{msg}");
+
+        drop(ckpt);
+        drop(w);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_transient_error_recovers_and_resets_streak() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let w = Connection::open(&db).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        w.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let fatal_calls = Arc::new(AtomicU64::new(0));
+        let fc = fatal_calls.clone();
+        // Use a 200 ms interval so restoring permissions immediately after the
+        // first error completes long before 5 consecutive failures can occur.
+        let ckpt = start_with_fatal(
+            &db,
+            Duration::from_millis(200),
+            Some(Arc::new(move |_| {
+                fc.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+        w.execute("INSERT INTO t VALUES (2)", []).unwrap();
+
+        wait_for(
+            "first transient checkpoint error",
+            Duration::from_secs(3),
+            || ckpt.errors() >= 1,
+        );
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        wait_for(
+            "checkpoint streak reset after recovery",
+            Duration::from_secs(3),
+            || ckpt.consecutive_errors() == 0,
+        );
+        let (log, checkpointed) = noop_frames(&db);
+        assert_eq!(log, checkpointed, "recovered checkpoint must backfill WAL");
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+
+        drop(ckpt);
+        drop(w);
     }
 }

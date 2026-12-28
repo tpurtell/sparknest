@@ -107,6 +107,7 @@ pub(crate) struct RoleState {
     track: Mutex<RoleTrack>,
     log: OnceLock<LogDb>,
     meta: OnceLock<MetaDb>,
+    fatal_tx: tokio::sync::watch::Sender<Option<String>>,
 }
 
 fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
@@ -171,6 +172,7 @@ struct MemSnapshot {
 
 impl RoleState {
     pub(crate) fn new(node: nest_types::NodeId) -> Arc<Self> {
+        let (fatal_tx, _) = tokio::sync::watch::channel(None);
         Arc::new(RoleState {
             node,
             transition: tokio::sync::RwLock::new(()),
@@ -180,7 +182,46 @@ impl RoleState {
             }),
             log: OnceLock::new(),
             meta: OnceLock::new(),
+            fatal_tx,
         })
+    }
+
+    pub(crate) fn fatal_callback(&self) -> crate::checkpoint::FatalCallback {
+        let tx = self.fatal_tx.clone();
+        Arc::new(move |reason| {
+            tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(reason);
+                    true
+                } else {
+                    false
+                }
+            });
+        })
+    }
+
+    pub(crate) fn fatal_error(&self) -> Option<String> {
+        self.fatal_tx.borrow().clone()
+    }
+
+    pub(crate) fn fatal_rx(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.fatal_tx.subscribe()
+    }
+
+    pub(crate) fn stop_checkpointers(&self) {
+        if let Some(log) = self.log.get() {
+            log.ckpt.stop();
+        }
+        if let Some(meta) = self.meta.get() {
+            meta.ckpt.stop();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_learner_checkpoint_threshold(&self, bytes: u64) {
+        if let Some(meta) = self.meta.get() {
+            meta.ckpt.set_threshold(bytes);
+        }
     }
 
     pub(crate) fn attach_log(&self, db: LogDb) {
