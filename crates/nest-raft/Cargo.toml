@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+test-hooks = []
+
 [dependencies]
 nest-types.workspace = true
 nest-meta.workspace = true
@@ -24,5 +28,6 @@ bytes.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+nest-raft = { path = ".", features = ["test-hooks"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true

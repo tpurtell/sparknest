@@ -27,6 +27,7 @@ rusqlite.workspace = true
 nix = { workspace = true, features = ["resource"] }
 
 [dev-dependencies]
+nest-raft = { workspace = true, features = ["test-hooks"] }
 tikv-jemallocator.workspace = true
 toml.workspace = true
 serde.workspace = true

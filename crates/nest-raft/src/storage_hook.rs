@@ -1,10 +1,13 @@
 //! Test-only storage observability and fault injection for `nest-raft`.
 //!
+//! Compiled only under `#[cfg(any(test, feature = "test-hooks"))]` so release
+//! builds of `sparknestd` contain zero hook state or call sites.
+//!
 //! Scoped by state directory so parallel tests never interfere with each
-//! other. When no guard is registered (all production runs), every entry point
-//! returns after one relaxed atomic load.
+//! other. When no guard is registered, every entry point returns after one
+//! atomic load.
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +31,20 @@ pub enum FsyncKind {
     Checkpoint,
     SyncWal,
     PromotionFlush,
+}
+
+/// Ordered storage event recorded by a [`HookGuard`] (used to verify exact
+/// durability ordering, e.g. `meta.sqlite` synced before `raft.sqlite`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    DiskWrite,
+    Fsync(FsyncKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookEvent {
+    pub db: DbKind,
+    pub kind: EventKind,
 }
 
 #[derive(Default)]
@@ -70,6 +87,7 @@ struct HookState {
     raft_write_delay_us: AtomicU64,
     meta_write_delay_us: AtomicU64,
     counters: Counters,
+    events: Mutex<Vec<HookEvent>>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +110,7 @@ impl HookGuard {
             raft_write_delay_us: AtomicU64::new(0),
             meta_write_delay_us: AtomicU64::new(0),
             counters: Counters::default(),
+            events: Mutex::new(Vec::new()),
         });
         let mut hooks = HOOKS.write();
         hooks.push(state.clone());
@@ -139,6 +158,10 @@ impl HookGuard {
         }
     }
 
+    pub fn events(&self) -> Vec<HookEvent> {
+        self.state.events.lock().clone()
+    }
+
     pub fn reset_stats(&self) {
         let c = &self.state.counters;
         c.raft_fsyncs.store(0, Ordering::Relaxed);
@@ -150,6 +173,7 @@ impl HookGuard {
         c.promotion_fsyncs.store(0, Ordering::Relaxed);
         c.raft_disk_writes.store(0, Ordering::Relaxed);
         c.meta_disk_writes.store(0, Ordering::Relaxed);
+        self.state.events.lock().clear();
     }
 }
 
@@ -223,6 +247,10 @@ pub(crate) fn on_fsync(path: &Path, kind: FsyncKind) {
                 h.counters.promotion_fsyncs.fetch_add(1, Ordering::Relaxed);
             }
         }
+        h.events.lock().push(HookEvent {
+            db,
+            kind: EventKind::Fsync(kind),
+        });
         max_delay = max_delay.max(h.fsync_delay_us.load(Ordering::Relaxed));
     }
     if max_delay > 0 {
@@ -248,6 +276,10 @@ pub(crate) fn on_disk_write(path: &Path) {
                 max_delay = max_delay.max(h.meta_write_delay_us.load(Ordering::Relaxed));
             }
         }
+        h.events.lock().push(HookEvent {
+            db,
+            kind: EventKind::DiskWrite,
+        });
     }
     if max_delay > 0 {
         std::thread::sleep(Duration::from_micros(max_delay));

@@ -11,19 +11,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Whether an error encountered while reading local Raft/metadata state
-/// reflects on-disk corruption (SQLite corruption/I/O damage, Raft log gap,
-/// or corrupt postcard-encoded bookkeeping) rather than permissions, locking,
-/// or a schema mismatch.
-pub fn is_corrupt_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-            nest_meta::schema::is_corruption(e)
-                || matches!(e, rusqlite::Error::FromSqlConversionFailure(..))
-        }) || cause.downcast_ref::<postcard::Error>().is_some()
-    })
-}
-
 /// The applied position recorded in a `meta.sqlite` of any Raft format:
 /// `(term, index)`. Formats 1 and 2 encode the log id identically
 /// (leader term, leader node, index). None if there is no metadata; metadata

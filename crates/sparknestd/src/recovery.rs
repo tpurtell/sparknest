@@ -422,59 +422,27 @@ fn incarnation(dir: &Path) -> anyhow::Result<Option<String>> {
 
 impl Local {
     pub fn read(dir: &Path, run: &RunState, dirty: bool, node: NodeId) -> anyhow::Result<Local> {
-        Self::read_for_role(dir, run, dirty, false, node)
-    }
-
-    pub fn read_for_role(
-        dir: &Path,
-        run: &RunState,
-        dirty: bool,
-        offgrid: bool,
-        node: NodeId,
-    ) -> anyhow::Result<Local> {
-        let try_read = || -> anyhow::Result<Local> {
-            let disk = LogStore::probe(&dir.join("raft.sqlite"), node)
-                .context("inspecting raft.sqlite")?;
-            let meta = dir.join("meta.sqlite");
-            let applied = nest_raft::seed::applied_of(&meta)?;
-            let existing = nest_meta::schema::open_existing(&meta)?;
-            let (refounds, learners) = match existing {
-                Some(c) => (
-                    nest_raft::seed::refounds_of(&c)?,
-                    nest_raft::seed::known_learners(&c)?.into_keys().collect(),
-                ),
-                None => (0, vec![]),
-            };
-            Ok(Local {
-                dirty,
-                disk,
-                applied,
-                incarnation: incarnation(dir)?,
-                refounds,
-                learners,
-                set_aside: run.was_set_aside(),
-            })
+        let disk =
+            LogStore::probe(&dir.join("raft.sqlite"), node).context("inspecting raft.sqlite")?;
+        let meta = dir.join("meta.sqlite");
+        let applied = nest_raft::seed::applied_of(&meta)?;
+        let existing = nest_meta::schema::open_existing(&meta)?;
+        let (refounds, learners) = match existing {
+            Some(c) => (
+                nest_raft::seed::refounds_of(&c)?,
+                nest_raft::seed::known_learners(&c)?.into_keys().collect(),
+            ),
+            None => (0, vec![]),
         };
-        match try_read() {
-            Ok(local) => Ok(local),
-            Err(e) if dirty && offgrid && nest_raft::seed::is_corrupt_error(&e) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %format!("{e:#}"),
-                    "dirty boot on off-grid learner: local Raft/metadata corrupt; forcing fresh join from cluster"
-                );
-                Ok(Local {
-                    dirty: true,
-                    disk: Found::Other(0),
-                    applied: None,
-                    incarnation: None,
-                    refounds: 0,
-                    learners: vec![],
-                    set_aside: run.was_set_aside(),
-                })
-            }
-            Err(e) => Err(e),
-        }
+        Ok(Local {
+            dirty,
+            disk,
+            applied,
+            incarnation: incarnation(dir)?,
+            refounds,
+            learners,
+            set_aside: run.was_set_aside(),
+        })
     }
 
     pub fn phase(&self) -> Phase {

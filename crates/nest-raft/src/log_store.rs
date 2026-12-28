@@ -24,7 +24,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, feature = "test-hooks"))]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,7 +35,9 @@ pub struct LogStore {
     node: nest_types::NodeId,
     pub purged_next: Arc<AtomicU64>,
     db: Arc<Mutex<Connection>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     path: PathBuf,
+    #[allow(dead_code)]
     ckpt: crate::checkpoint::Checkpointer,
     mem: Arc<Mutex<MemLog>>,
     role: Arc<RoleState>,
@@ -170,6 +174,7 @@ impl LogStore {
             node,
             purged_next: Arc::new(AtomicU64::new(next)),
             db,
+            #[cfg(any(test, feature = "test-hooks"))]
             path: path.to_path_buf(),
             ckpt,
             mem,
@@ -201,6 +206,14 @@ impl LogStore {
         Ok(max_voter)
     }
 
+    /// Whether `raft.sqlite` currently holds a persisted uncommitted vote
+    /// (i.e. this node granted a candidate's vote request before stopping).
+    pub(crate) fn has_uncommitted_vote(&self) -> rusqlite::Result<bool> {
+        let c = self.db.lock();
+        let vote: Option<Vote> = Self::get_state(&c, "vote")?;
+        Ok(vote.is_some_and(|v| !v.is_committed()))
+    }
+
     /// Reconcile a confirmed non-voting learner's stale on-disk `raft.sqlite`
     /// with `meta.sqlite`'s `last_applied` after an ungraceful stop (where the
     /// learner's in-memory `MemLog` tail was not flushed).
@@ -227,6 +240,7 @@ impl LogStore {
             false
         };
         let needs_reconcile = last_log_id < Some(applied)
+            || last_purged > Some(applied)
             || committed < Some(applied)
             || vote.is_none_or(|v| v < min_vote)
             || log_mismatch;
@@ -338,14 +352,19 @@ impl LogStore {
     }
 
     async fn strict_save_vote(&self, v: Vote) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
             // The one durable write: fsync this commit (and everything
             // before it in the WAL).
-            pending.store(false, Ordering::Release);
-            crate::storage_hook::on_disk_write(&path);
-            crate::storage_hook::on_fsync(&path, crate::storage_hook::FsyncKind::SaveVote);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                pending.store(false, Ordering::Release);
+                crate::storage_hook::on_disk_write(&path);
+                crate::storage_hook::on_fsync(&path, crate::storage_hook::FsyncKind::SaveVote);
+            }
             c.pragma_update(None, "synchronous", "FULL")?;
             let r = Self::put_state(c, "vote", &v);
             c.pragma_update(None, "synchronous", "NORMAL")?;
@@ -359,11 +378,16 @@ impl LogStore {
             .into_iter()
             .map(|e| (e.index() as i64, enc(&e)))
             .collect();
+        #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
-            crate::storage_hook::on_disk_write(&path);
-            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                crate::storage_hook::on_disk_write(&path);
+                crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            }
             let tx = c.transaction()?;
             {
                 let mut st =
@@ -531,7 +555,6 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         if !v.is_committed() {
             // Candidate vote request: always enforce strict voter durability
             // and flush/fsync any buffered learner state before granting.
-            self.role.record_uncommitted_vote();
             let guard = self.role.transition.read().await;
             if !self.mem.lock().active {
                 let r = self.strict_save_vote(v).await;
@@ -561,11 +584,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 return Ok(());
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
-            crate::storage_hook::on_disk_write(&path);
-            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                crate::storage_hook::on_disk_write(&path);
+                crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            }
             Self::put_state(c, "committed", &committed)
         })
         .await
@@ -657,11 +685,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             }
         }
         let from = from_u64 as i64;
+        #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
-            crate::storage_hook::on_disk_write(&path);
-            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                crate::storage_hook::on_disk_write(&path);
+                crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            }
             c.execute("DELETE FROM log WHERE idx >= ?1", params![from])
                 .map(|_| ())
         })
@@ -674,18 +707,25 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             let mut m = self.mem.lock();
             if m.active {
                 let keep_from = log_id.index.saturating_add(1);
-                m.last_purged = Some(log_id);
+                if m.last_purged < Some(log_id) {
+                    m.last_purged = Some(log_id);
+                }
                 m.entries = m.entries.split_off(&keep_from);
                 self.purged_next.fetch_max(keep_from, Ordering::Release);
                 return Ok(());
             }
         }
         let next = self.purged_next.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
-            crate::storage_hook::on_disk_write(&path);
-            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                crate::storage_hook::on_disk_write(&path);
+                crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            }
             let tx = c.transaction()?;
             Self::put_state(&tx, "last_purged", &log_id)?;
             tx.execute(
@@ -698,5 +738,91 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durability::MetaDb;
+    use crate::storage_hook::HookGuard;
+
+    fn blank_entry(term: u64, index: u64) -> Entry {
+        Entry {
+            log_id: LogId::new(*Vote::new_committed(term, 1).leader_id(), index),
+            payload: EntryPayload::Blank,
+        }
+    }
+
+    /// Verifies that `MemLog::purge` actually frees old entries so learner
+    /// memory stays strictly bounded across repeated `append` + `purge` cycles
+    /// (e.g. days of `RenewSession` traffic) with zero `raft.sqlite` disk writes.
+    #[tokio::test]
+    async fn learner_memlog_purge_keeps_memory_strictly_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = nest_types::NodeId(4);
+        let role = RoleState::new(node);
+        let raft_path = dir.path().join("raft.sqlite");
+        let meta_path = dir.path().join("meta.sqlite");
+        let meta_conn = nest_meta::open_write(&meta_path).unwrap();
+        let meta_ckpt = crate::checkpoint::start(&meta_path, crate::checkpoint::INTERVAL);
+        role.attach_meta(MetaDb {
+            db: Arc::new(Mutex::new(meta_conn)),
+            path: meta_path,
+            ckpt: meta_ckpt,
+        });
+        let mut store =
+            LogStore::open_with_role(&raft_path, node, crate::checkpoint::INTERVAL, role.clone())
+                .unwrap();
+
+        role.maybe_enter_learner(0).await.unwrap();
+        assert!(role.is_learner());
+
+        let hook = HookGuard::register(dir.path());
+        const BATCH: u64 = 100;
+        const KEEP: u64 = 50;
+        const TOTAL: u64 = 5_000;
+
+        let mut next_idx = 1u64;
+        while next_idx <= TOTAL {
+            let batch: Vec<Entry> = (next_idx..(next_idx + BATCH).min(TOTAL + 1))
+                .map(|i| blank_entry(1, i))
+                .collect();
+            let last_in_batch = batch.last().unwrap().log_id;
+            store.append(batch, IOFlushed::noop()).await.unwrap();
+
+            next_idx = last_in_batch.index + 1;
+            if last_in_batch.index > KEEP {
+                let purge_to = blank_entry(1, last_in_batch.index - KEEP).log_id;
+                store.purge(purge_to).await.unwrap();
+                let in_mem = store.mem.lock().entries.len();
+                assert_eq!(
+                    in_mem, KEEP as usize,
+                    "MemLog entry count must stay strictly bounded at {KEEP} after purge (got {in_mem})"
+                );
+            }
+        }
+
+        // Verify zero disk writes / fsyncs on raft.sqlite and zero rows persisted.
+        assert_eq!(hook.stats().raft_disk_writes, 0);
+        assert_eq!(hook.stats().raft_fsyncs, 0);
+        let disk_rows: i64 = store
+            .db
+            .lock()
+            .query_row("SELECT count(*) FROM log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disk_rows, 0);
+
+        // Verify log state and retained vs purged reads.
+        let st = store.get_log_state().await.unwrap();
+        assert_eq!(st.last_purged_log_id.unwrap().index, TOTAL - KEEP);
+        assert_eq!(st.last_log_id.unwrap().index, TOTAL);
+        assert!(store.log_id_at(TOTAL - KEEP).unwrap().is_none());
+        assert_eq!(store.log_id_at(TOTAL).unwrap().unwrap().index, TOTAL);
+
+        let kept = store.try_get_log_entries(1..=TOTAL).await.unwrap();
+        assert_eq!(kept.len(), KEEP as usize);
+        assert_eq!(kept.first().unwrap().log_id.index, TOTAL - KEEP + 1);
+        assert_eq!(kept.last().unwrap().log_id.index, TOTAL);
     }
 }

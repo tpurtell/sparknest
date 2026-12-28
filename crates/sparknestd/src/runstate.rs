@@ -114,18 +114,6 @@ fn write_synced(path: &Path, m: &Marker) -> std::io::Result<()> {
 }
 
 impl RunState {
-    /// Inspect `run.json` without modifying it: returns `true` when the
-    /// previous run ended in a dirty host crash (`Prior::HostCrashed`).
-    pub fn peek_dirty(state_dir: &Path, boot_id: &str) -> bool {
-        let Ok(Some(old)) = read(state_dir) else {
-            return false;
-        };
-        if let Some(pending) = old.recovery.as_ref() {
-            return pending.raft_sound.as_deref() != Some(boot_id);
-        }
-        !old.clean && old.boot_id != boot_id
-    }
-
     /// Read how the previous run ended and mark this one as running.
     pub fn begin(state_dir: &Path, boot_id: &str) -> std::io::Result<(RunState, Prior)> {
         let path = state_dir.join("run.json");

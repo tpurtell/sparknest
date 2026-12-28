@@ -127,47 +127,13 @@ impl Node {
         std::fs::create_dir_all(&cfg.node.state_dir)
             .with_context(|| format!("creating {}", cfg.node.state_dir.display()))?;
         // Metadata of a newer release is refused before anything else: a
-        // recovery would move it aside first (ADR-111). On an off-grid
-        // non-voting learner after a dirty host crash, un-fsynced local
-        // SQLite files that were corrupted by power loss are set aside and
-        // replaced from a voters' snapshot instead of stranding the host
-        // (#1460). Voters and newer-schema databases always fail closed.
-        let offgrid = cfg.node.role == crate::config::Role::Offgrid;
-        let boot = tuning
-            .boot_id
-            .clone()
-            .unwrap_or_else(crate::runstate::boot_id);
+        // recovery would move it aside first (ADR-111).
         let meta_path = cfg.node.state_dir.join("meta.sqlite");
-        let allow_dirty_learner_discard =
-            offgrid && crate::runstate::RunState::peek_dirty(&cfg.node.state_dir, &boot);
-        let dirty_learner_meta_unreadable = match nest_meta::schema::check_typed(&meta_path) {
-            Ok(()) => false,
-            Err(nest_meta::schema::CheckError::TooNew(msg)) => {
-                return Err(anyhow::Error::msg(msg));
-            }
-            Err(nest_meta::schema::CheckError::Corrupt(msg)) if allow_dirty_learner_discard => {
-                tracing::warn!(
-                    path = %meta_path.display(),
-                    error = %msg,
-                    "dirty boot on off-grid learner: local metadata corrupt; will discard and rejoin from cluster"
-                );
-                true
-            }
-            Err(
-                nest_meta::schema::CheckError::Corrupt(msg)
-                | nest_meta::schema::CheckError::Read(msg),
-            ) => {
-                return Err(anyhow::Error::msg(msg));
-            }
-        };
+        nest_meta::schema::check(&meta_path).map_err(anyhow::Error::msg)?;
         // The objects' folder must be this host's (ADR-094), checked before
         // the host binds a port or tells the cluster it is starting.
-        let first_start = if dirty_learner_meta_unreadable {
-            false
-        } else {
-            nest_raft::seed::applied_of(&meta_path)?.is_none()
-                && !crate::runstate::metadata_set_aside(&cfg.node.state_dir)?
-        };
+        let first_start = nest_raft::seed::applied_of(&meta_path)?.is_none()
+            && !crate::runstate::metadata_set_aside(&cfg.node.state_dir)?;
         crate::datadir::check(&cfg, first_start)?;
         let rpc = Rpc::bind_with(
             RpcConfig {
@@ -181,6 +147,7 @@ impl Node {
         )
         .await
         .with_context(|| format!("binding {}", cfg.node.listen))?;
+        let offgrid = cfg.node.role == crate::config::Role::Offgrid;
         for m in &cfg.cluster.members {
             if m.id != id {
                 // An off-grid host knows the others by their LAN addresses
@@ -202,6 +169,10 @@ impl Node {
         if !offgrid {
             warn_unreachable_standby(&cfg);
         }
+        let boot = tuning
+            .boot_id
+            .clone()
+            .unwrap_or_else(crate::runstate::boot_id);
         let (mut runstate, prior) = crate::runstate::RunState::begin(&cfg.node.state_dir, &boot)
             .context("recording the run state")?;
         if prior == crate::runstate::Prior::Unchecked || runstate.was_set_aside() {
@@ -221,14 +192,8 @@ impl Node {
             runstate.installed(plan.seed == id.0)?;
         }
         // Before Raft: how to start (normal, join afresh, or re-found).
-        let local = crate::recovery::Local::read_for_role(
-            &cfg.node.state_dir,
-            &runstate,
-            prior.dirty(),
-            offgrid,
-            id,
-        )
-        .inspect_err(|_| rpc.shutdown())?;
+        let local = crate::recovery::Local::read(&cfg.node.state_dir, &runstate, prior.dirty(), id)
+            .inspect_err(|_| rpc.shutdown())?;
         let plan = runstate.plan().cloned();
         let mine = plan.as_ref().filter(|p| p.seed == id.0);
         let hello = crate::recovery::Hello::register(

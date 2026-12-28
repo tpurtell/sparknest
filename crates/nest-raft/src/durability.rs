@@ -5,17 +5,22 @@
 //!
 //! Confirmed non-voting learners cannot cast votes, never count toward quorum,
 //! and never seed a re-found (ADR-047). Keeping their Raft log in an in-memory
-//! overlay (`MemLog`) and disabling per-second `wal_checkpoint` + writer fsyncs
-//! on `meta.sqlite` prevents busy local disks (e.g. btrfs D-state under heavy
-//! writes) from stalling `RaftCore` heartbeats or read-lease confirmation while
-//! preserving:
+//! overlay (`MemLog`) and switching `meta.sqlite` from 1 s periodic checkpoints
+//! to active-WAL threshold checkpoints (`LEARNER_WAL_THRESHOLD`, while keeping
+//! `PRAGMA synchronous = NORMAL` and `journal_size_limit = WAL_LIMIT` strictly
+//! below the threshold) prevents busy local disks (e.g. btrfs D-state under
+//! heavy writes) from stalling `RaftCore` heartbeats or read-lease confirmation
+//! while preserving:
+//! - standard SQLite `synchronous=NORMAL` crash safety on `meta.sqlite`,
 //! - ADR-015 linearizable read-lease semantics (`barrier()` still waits for
 //!   `last_applied >= ReadIndex`),
-//! - clean crash / power-loss recovery, and
-//! - fail-closed synchronous flush + fsync on learner -> voter promotion (or
-//!   any incoming non-committed vote) BEFORE acknowledging the Raft RPC.
+//! - clean crash / power-loss recovery when `raft.sqlite` lags `meta.sqlite`,
+//! - fail-closed synchronous flush + fsync (`meta.sqlite` before `raft.sqlite`)
+//!   on learner -> voter promotion (or any incoming non-committed vote) BEFORE
+//!   acknowledging the Raft RPC.
 
-use crate::checkpoint::{Checkpointer, LEARNER_WAL_LIMIT, WAL_LIMIT, sync_wal};
+use crate::checkpoint::{Checkpointer, LEARNER_WAL_THRESHOLD, sync_wal};
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::storage_hook::{self, FsyncKind};
 use crate::{Entry, LogId, Vote};
 use openraft::entry::RaftEntry;
@@ -25,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
@@ -34,7 +40,7 @@ pub enum Mode {
     /// Voter or undecided: strict ADR-026 disk durability.
     Strict,
     /// Confirmed non-voting learner: in-memory Raft log overlay and
-    /// fsync-free state-machine applies.
+    /// threshold-triggered `meta.sqlite` checkpointing under `synchronous=NORMAL`.
     Learner,
 }
 
@@ -52,8 +58,8 @@ pub(crate) fn is_non_voting_learner_in(
 /// In-memory Raft log overlay active only while `Mode::Learner` holds.
 ///
 /// Entries with index `< disk_valid_end` (and `> last_purged`) remain valid in
-/// `raft.sqlite`. Entries `>= disk_valid_end` live in `entries` until flushed
-/// on promotion, explicit `sync()`, or clean shutdown.
+/// `raft.sqlite`. Entries `>= disk_valid_end` live in `entries` until purged
+/// by snapshots or flushed on promotion, explicit `sync()`, or clean shutdown.
 #[derive(Default)]
 pub(crate) struct MemLog {
     pub(crate) active: bool,
@@ -88,7 +94,6 @@ pub(crate) struct MetaDb {
 struct RoleTrack {
     mode: Mode,
     highest_voter_idx: Option<u64>,
-    pending_uncommitted_vote: bool,
 }
 
 /// Shared coordinator enforcing strict lock ordering across `LogStore` and
@@ -172,7 +177,6 @@ impl RoleState {
             track: Mutex::new(RoleTrack {
                 mode: Mode::Strict,
                 highest_voter_idx: None,
-                pending_uncommitted_vote: false,
             }),
             log: OnceLock::new(),
             meta: OnceLock::new(),
@@ -195,32 +199,22 @@ impl RoleState {
         self.mode() == Mode::Learner
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn meta_pragmas(&self) -> Option<(i64, i64)> {
+        let meta = self.meta.get()?;
+        let c = meta.db.lock();
+        let sync: i64 = c
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .ok()?;
+        let limit: i64 = c
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .ok()?;
+        Some((sync, limit))
+    }
+
     pub(crate) fn record_voter_membership(&self, idx: u64) {
         let mut t = self.track.lock();
         t.highest_voter_idx = Some(t.highest_voter_idx.map_or(idx, |old| old.max(idx)));
-    }
-
-    pub(crate) fn record_uncommitted_vote(&self) {
-        self.track.lock().pending_uncommitted_vote = true;
-    }
-
-    /// Re-apply `meta.sqlite` pragmas matching the active mode (e.g. after
-    /// SQLite `restore()` during `install_snapshot`).
-    pub(crate) fn apply_meta_pragmas_for_current_mode(
-        &self,
-        c: &Connection,
-    ) -> rusqlite::Result<()> {
-        match self.mode() {
-            Mode::Learner => {
-                c.pragma_update(None, "synchronous", "OFF")?;
-                c.pragma_update(None, "journal_size_limit", LEARNER_WAL_LIMIT)?;
-            }
-            Mode::Strict => {
-                c.pragma_update(None, "synchronous", "NORMAL")?;
-                c.pragma_update(None, "journal_size_limit", WAL_LIMIT)?;
-            }
-        }
-        Ok(())
     }
 
     /// Enter learner durability mode if this node is a confirmed non-voting
@@ -297,19 +291,10 @@ impl RoleState {
             } => (vote, committed, last_purged, disk_valid_end),
         };
 
-        // Switch meta.sqlite first so any error leaves us safely in Strict mode.
-        let meta2 = meta.clone();
-        tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-            let c = meta2.db.lock();
-            c.pragma_update(None, "synchronous", "OFF")?;
-            c.pragma_update(None, "journal_size_limit", LEARNER_WAL_LIMIT)?;
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
-        .map_err(sql)?;
-
-        meta.ckpt.set_threshold(LEARNER_WAL_LIMIT as u64);
+        // `meta.sqlite` stays at `PRAGMA synchronous = NORMAL` and
+        // `journal_size_limit = WAL_LIMIT` (< LEARNER_WAL_THRESHOLD); only its
+        // background checkpointer switches to active-WAL threshold mode.
+        meta.ckpt.set_threshold(LEARNER_WAL_THRESHOLD);
         log.ckpt.set_paused();
         {
             let mut m = log.mem.lock();
@@ -323,7 +308,6 @@ impl RoleState {
         {
             let mut t = self.track.lock();
             t.mode = Mode::Learner;
-            t.pending_uncommitted_vote = false;
         }
         tracing::info!(
             node = self.node.0,
@@ -335,10 +319,11 @@ impl RoleState {
 
     /// Fail-closed transition back to strict voter durability.
     ///
-    /// Flushes all buffered `MemLog` state plus any `incoming_entries` and
-    /// `incoming_vote` to `raft.sqlite` with `synchronous=FULL` + `sync_wal`,
-    /// switches `meta.sqlite` back to `synchronous=NORMAL` + `sync_wal`, and
-    /// resumes both 1 s checkpointers BEFORE returning.
+    /// Syncs `meta.sqlite` FIRST (so `meta.sqlite` is never behind a persisted
+    /// `raft.sqlite` on a power cut mid-promotion), then flushes all buffered
+    /// `MemLog` state plus any `incoming_entries` and `incoming_vote` to
+    /// `raft.sqlite` with `synchronous=FULL` + `sync_db_and_wal`, and resumes
+    /// both 1 s periodic checkpointers BEFORE returning.
     pub(crate) async fn promote_to_voter(
         &self,
         incoming_entries: Option<Vec<Entry>>,
@@ -346,14 +331,9 @@ impl RoleState {
         voter_idx: Option<u64>,
     ) -> io::Result<()> {
         let _guard = self.transition.write().await;
-        {
+        if let Some(idx) = voter_idx {
             let mut t = self.track.lock();
-            if let Some(idx) = voter_idx {
-                t.highest_voter_idx = Some(t.highest_voter_idx.map_or(idx, |old| old.max(idx)));
-            }
-            if incoming_vote.is_some_and(|v| !v.is_committed()) {
-                t.pending_uncommitted_vote = true;
-            }
+            t.highest_voter_idx = Some(t.highest_voter_idx.map_or(idx, |old| old.max(idx)));
         }
         let log = self.log.get().cloned();
         let meta = self.meta.get().cloned();
@@ -363,6 +343,19 @@ impl RoleState {
             .map(|e| (e.index() as i64, enc(&e)))
             .collect();
 
+        // 1. Sync meta.sqlite BEFORE raft.sqlite so a power cut during
+        //    promotion never leaves raft.sqlite ahead of durable meta.sqlite.
+        if let Some(meta2) = meta.clone() {
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let _c = meta2.db.lock();
+                sync_db_and_wal(&meta2.path)
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+
+        // 2. Flush buffered MemLog + incoming entries/vote to raft.sqlite
+        //    under synchronous=FULL and fsync both DB and WAL.
         if let Some(log) = log {
             let snap = {
                 let m = log.mem.lock();
@@ -389,16 +382,19 @@ impl RoleState {
                 tokio::task::spawn_blocking(move || -> io::Result<()> {
                     {
                         let mut c = log2.db.lock();
-                        log2.ckpt
-                            .wal_restart_pending()
-                            .store(false, Ordering::Release);
-                        storage_hook::on_disk_write(&log2.path);
-                        let kind = if incoming_vote.is_some() {
-                            FsyncKind::SaveVote
-                        } else {
-                            FsyncKind::PromotionFlush
-                        };
-                        storage_hook::on_fsync(&log2.path, kind);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        {
+                            log2.ckpt
+                                .wal_restart_pending()
+                                .store(false, Ordering::Release);
+                            storage_hook::on_disk_write(&log2.path);
+                            let kind = if incoming_vote.is_some() {
+                                FsyncKind::SaveVote
+                            } else {
+                                FsyncKind::PromotionFlush
+                            };
+                            storage_hook::on_fsync(&log2.path, kind);
+                        }
                         c.pragma_update(None, "synchronous", "FULL").map_err(sql)?;
                         let tx_res: rusqlite::Result<()> = (|| {
                             let tx = c.transaction()?;
@@ -410,9 +406,14 @@ impl RoleState {
                                         params![lp.index as i64],
                                     )?;
                                 }
+                                let delete_from = incoming_rows
+                                    .iter()
+                                    .map(|(i, _)| *i as u64)
+                                    .min()
+                                    .map_or(snap.disk_valid_end, |m| m.min(snap.disk_valid_end));
                                 tx.execute(
                                     "DELETE FROM log WHERE idx >= ?1",
-                                    params![snap.disk_valid_end as i64],
+                                    params![delete_from as i64],
                                 )?;
                                 {
                                     let mut st = tx.prepare_cached(
@@ -457,20 +458,6 @@ impl RoleState {
         }
 
         if let Some(meta) = meta {
-            let meta2 = meta.clone();
-            tokio::task::spawn_blocking(move || -> io::Result<()> {
-                {
-                    let c = meta2.db.lock();
-                    c.pragma_update(None, "synchronous", "NORMAL")
-                        .map_err(sql)?;
-                    c.pragma_update(None, "journal_size_limit", WAL_LIMIT)
-                        .map_err(sql)?;
-                }
-                sync_db_and_wal(&meta2.path)?;
-                Ok(())
-            })
-            .await
-            .map_err(io::Error::other)??;
             meta.ckpt.set_periodic();
         }
 
@@ -484,7 +471,7 @@ impl RoleState {
             tracing::info!(
                 node = self.node.0,
                 ?voter_idx,
-                "promoted to strict voter durability mode; flushed and fsynced Raft log and metadata"
+                "promoted to strict voter durability mode; flushed and fsynced metadata and Raft log"
             );
         }
         Ok(())
@@ -533,6 +520,7 @@ impl RoleState {
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             {
                 let mut c = log2.db.lock();
+                #[cfg(any(test, feature = "test-hooks"))]
                 storage_hook::on_disk_write(&log2.path);
                 let tx = c.transaction().map_err(sql)?;
                 if let Some(lp) = snap.last_purged {
@@ -573,21 +561,29 @@ impl RoleState {
 
     /// Persist buffered learner state on orderly shutdown so restart avoids
     /// unnecessary replay or snapshot transfer.
+    ///
+    /// Syncs `meta.sqlite` BEFORE `raft.sqlite` so a power cut mid-shutdown
+    /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`.
     pub(crate) async fn flush_on_shutdown(&self) -> io::Result<()> {
         if !self.is_learner() {
             return Ok(());
         }
-        self.flush_for_sync().await?;
         if let Some(meta) = self.meta.get().cloned() {
             tokio::task::spawn_blocking(move || -> io::Result<()> {
-                {
-                    let c = meta.db.lock();
-                    c.pragma_update(None, "synchronous", "NORMAL")
-                        .map_err(sql)?;
-                    c.pragma_update(None, "journal_size_limit", WAL_LIMIT)
-                        .map_err(sql)?;
-                }
+                let _c = meta.db.lock();
                 sync_db_and_wal(&meta.path)
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+        self.flush_for_sync().await?;
+        if let Some(log) = self.log.get().cloned() {
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                match std::fs::File::open(&log.path) {
+                    Ok(f) => f.sync_data(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
             })
             .await
             .map_err(io::Error::other)??;

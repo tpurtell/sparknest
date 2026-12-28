@@ -24,6 +24,7 @@ pub mod seed;
 pub mod state_machine;
 pub mod stats;
 pub mod step;
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod storage_hook;
 

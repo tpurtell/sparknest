@@ -1,19 +1,21 @@
 //! End-to-end regression suite for #1460:
 //! - A non-voting learner whose local disk stalls on fsync (and raft.sqlite
 //!   writes) keeps answering leader heartbeats and renewing its read lease
-//!   without weakening ADR-015 freshness/fencing.
+//!   without weakening ADR-015 freshness/fencing or lowering `meta.sqlite`'s
+//!   `PRAGMA synchronous = NORMAL`.
 //! - Voters still enforce strict durable fsync under the exact same stall hook
 //!   (reproducing the pre-fix failure mode on strict storage).
-//! - Learner crash recovery (lost un-flushed MemLog tail + stale snapshot;
-//!   corrupt meta.sqlite on dirty off-grid boot; schema downgrade still refused;
-//!   voter corrupt meta.sqlite still refused).
-//! - Learner -> voter promotion synchronously flushes and fsyncs all prior state
-//!   and switches to strict mode before committing; voter -> learner demotion
-//!   cleanly re-enters learner mode after commit/apply.
+//! - Learner crash recovery reconciles stale `raft.sqlite` against newer
+//!   `meta.sqlite` cleanly (catching up via both log replay and snapshot
+//!   reinstall after leader compaction).
+//! - Learner -> voter promotion synchronously syncs `meta.sqlite` BEFORE
+//!   flushing and fsyncing `raft.sqlite` and switching back to strict 1 s
+//!   checkpointing before committing; voter -> learner demotion cleanly
+//!   re-enters learner mode after commit/apply.
 
 use nest_data::vfs::oflags;
 use nest_meta::Command;
-use nest_raft::storage_hook::HookGuard;
+use nest_raft::storage_hook::{DbKind, EventKind, HookGuard};
 use nest_store::ObjectKey;
 use nest_testkit::TestCluster;
 use nest_types::{FileId, GenState, NodeId};
@@ -26,21 +28,6 @@ fn leader_heartbeat_timeouts(c: &TestCluster, leader: u64, peer: u64) -> u64 {
         .into_iter()
         .find(|p| p.peer == NodeId(peer))
         .map_or(0, |p| p.heartbeat.timeouts)
-}
-
-fn corrupt_sqlite(dir: &std::path::Path, stem: &str, payload: &[u8]) {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(dir.join(format!("{stem}{suffix}")));
-    }
-    std::fs::write(dir.join(stem), payload).unwrap();
-}
-
-fn count_join_asides(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-join-"))
-        .count()
 }
 
 async fn write_file(c: &TestCluster, node: u64, name: &str, content: &[u8]) -> FileId {
@@ -81,9 +68,10 @@ async fn read_all(c: &TestCluster, node: u64, file: FileId) -> Vec<u8> {
 }
 
 /// With the fix, a stalled-disk non-voting learner keeps answering leader
-/// heartbeats and confirming its read lease, continues serving local reads,
-/// sees fresh committed writes via `barrier()`, and still honors ADR-015
-/// fencing revocations immediately.
+/// heartbeats and confirming its read lease (while keeping `meta.sqlite` at
+/// `PRAGMA synchronous = NORMAL` and WAL < 64 MiB threshold), continues
+/// serving local reads, sees fresh committed writes via `barrier()`, and still
+/// honors ADR-015 fencing revocations immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn stalled_disk_learner_keeps_lease_and_heartbeats_while_serving_fresh_reads() {
     let mut tuning = nest_testkit::fast_tuning();
@@ -112,8 +100,16 @@ async fn stalled_disk_learner_keeps_lease_and_heartbeats_while_serving_fresh_rea
             "voter {v} must stay in strict durability mode"
         );
     }
+    // Verify learner meta.sqlite stays at PRAGMA synchronous = NORMAL (1) and
+    // journal_size_limit = WAL_LIMIT (8 MiB, strictly below 64 MiB threshold).
+    assert_eq!(
+        c.node(4).meta.meta_writer_pragmas(),
+        Some((1, nest_raft::checkpoint::WAL_LIMIT)),
+        "learner meta.sqlite must stay synchronous=NORMAL with journal_size_limit=WAL_LIMIT"
+    );
 
-    // Replicate a file onto learner 4 so we can test local reads + fencing.
+    // Replicate a file onto learner 4 so we can test local reads + fencing
+    // (also drains any pre-learner boot WAL-restart state before hooking).
     let f = write_file(&c, 1, "weights.bin", b"generation-one-data").await;
     c.node(4).vfs.replicate_here(f).await.unwrap();
     c.converge().await;
@@ -199,9 +195,12 @@ async fn stalled_disk_learner_keeps_lease_and_heartbeats_while_serving_fresh_rea
         "learner must not lose lease under stalled fsync (stats={stats:?})"
     );
     assert_eq!(
-        stats.total_fsyncs(),
-        0,
-        "learner must execute zero fsyncs during steady state: {stats:?}"
+        stats.raft_fsyncs, 0,
+        "learner must execute zero raft.sqlite fsyncs during steady state: {stats:?}"
+    );
+    assert_eq!(
+        stats.meta_fsyncs, 0,
+        "learner must execute zero meta.sqlite fsyncs while WAL < 64 MiB threshold: {stats:?}"
     );
     assert_eq!(
         stats.raft_disk_writes, 0,
@@ -282,8 +281,6 @@ async fn voter_still_enforces_strict_fsync_under_same_stall_hook() {
     // Explicit durability barrier (`sync_barrier`) must fsync voter WALs.
     hook.set_fsync_delay(Duration::from_millis(250));
     hook.reset_stats();
-    // Stall both followers so majority (leader + at least 1 follower) hits a
-    // stalled sync_wal.
     let other_follower = (1..=3).find(|&id| id != leader && id != follower).unwrap();
     let hook_other = HookGuard::register(c.state_dir(other_follower));
     hook_other.set_fsync_delay(Duration::from_millis(250));
@@ -442,111 +439,11 @@ async fn learner_crash_recovery_reconciles_unflushed_memlog_and_stale_snapshot()
     assert_eq!(read_all(&c, 4, f2).await, b"catch-up-via-snapshot");
 }
 
-/// On a dirty host reboot, an off-grid learner whose un-fsynced `meta.sqlite`
-/// was corrupted sets it aside and rejoins cleanly from voters' snapshot,
-/// whereas:
-/// - a newer schema version on a learner is STILL refused, and
-/// - a corrupt `meta.sqlite` on a voter is STILL refused (ADR-111 rule 9).
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn learner_dirty_boot_with_corrupt_meta_rejoins_while_voter_and_newer_schema_refuse() {
-    let mut c = TestCluster::start(3).await;
-    c.eventually("voters serving", Duration::from_secs(10), |c| {
-        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
-    })
-    .await;
-    c.add_offgrid_at(4).await;
-    c.eventually("learner serving", Duration::from_secs(10), |c| {
-        c.node(4).data.caught_up() && c.node(4).meta.is_learner_durability()
-    })
-    .await;
-    let f = write_file(&c, 1, "survives-learner-corrupt", b"intact-on-voters").await;
-
-    // 1a. Corrupt learner 4's meta.sqlite on a dirty boot -> discards & rejoins.
-    let asides_before = count_join_asides(&c.state_dir(4));
-    c.power_loss(4, None).await;
-    corrupt_sqlite(
-        &c.state_dir(4),
-        "meta.sqlite",
-        b"corrupted by simulated power loss on un-fsynced learner",
-    );
-    c.restart(4).await;
-    c.eventually(
-        "corrupt dirty learner rejoined from snapshot",
-        Duration::from_secs(15),
-        |c| {
-            c.node(4).data.caught_up()
-                && c.node(4).data.lease_valid()
-                && c.node(4).meta.is_learner_durability()
-        },
-    )
-    .await;
-    assert_eq!(
-        count_join_asides(&c.state_dir(4)),
-        asides_before + 1,
-        "corrupt dirty learner must have discarded old state via Outcome::Join"
-    );
-    assert_eq!(read_all(&c, 4, f).await, b"intact-on-voters");
-
-    // 1b. Corrupt learner 4's raft.sqlite on a dirty boot -> discards & rejoins.
-    let asides_before = count_join_asides(&c.state_dir(4));
-    c.power_loss(4, None).await;
-    corrupt_sqlite(
-        &c.state_dir(4),
-        "raft.sqlite",
-        b"corrupted raft log on un-fsynced learner",
-    );
-    c.restart(4).await;
-    c.eventually(
-        "corrupt raft dirty learner rejoined from snapshot",
-        Duration::from_secs(15),
-        |c| {
-            c.node(4).data.caught_up()
-                && c.node(4).data.lease_valid()
-                && c.node(4).meta.is_learner_durability()
-        },
-    )
-    .await;
-    assert_eq!(
-        count_join_asides(&c.state_dir(4)),
-        asides_before + 1,
-        "corrupt raft dirty learner must have discarded old state via Outcome::Join"
-    );
-    assert_eq!(read_all(&c, 4, f).await, b"intact-on-voters");
-
-    // 2. Newer schema version on a dirty learner MUST still be refused.
-    c.power_loss(4, None).await;
-    {
-        let db = rusqlite::Connection::open(c.state_dir(4).join("meta.sqlite")).unwrap();
-        db.pragma_update(None, "user_version", nest_meta::schema::SCHEMA_VERSION + 1)
-            .unwrap();
-    }
-    let err = c.try_restart(4).await.unwrap_err().to_string();
-    assert!(
-        err.contains("metadata schema"),
-        "expected newer-schema refusal on learner, got: {err}"
-    );
-
-    // 3. Corrupt meta.sqlite on a dirty VOTER MUST still be refused (ADR-111).
-    let leader = c.wait_leader().await;
-    let voter = (1..=3).find(|&id| id != leader).unwrap();
-    c.power_loss(voter, None).await;
-    corrupt_sqlite(
-        &c.state_dir(voter),
-        "meta.sqlite",
-        b"corrupted voter metadata must fail closed",
-    );
-    let err = c.try_restart(voter).await.unwrap_err().to_string();
-    assert!(
-        err.contains("meta.sqlite"),
-        "expected voter corrupt-metadata refusal, got: {err}"
-    );
-}
-
-/// Promoting a non-voting learner to a voter synchronously flushes and fsyncs
-/// all buffered Raft log state and metadata and switches back to strict voter
-/// durability BEFORE the membership promotion commits. The promoted voter then
-/// safely participates in quorum across a subsequent crash, and demoting it
-/// back to learner re-enters learner mode cleanly.
+/// Promoting a non-voting learner to a voter synchronously syncs `meta.sqlite`
+/// BEFORE flushing and fsyncing all buffered Raft log state and switching back
+/// to strict 1 s checkpointing BEFORE the membership promotion commits. The
+/// promoted voter then safely participates in quorum across a subsequent
+/// restart, and demoting it back to learner re-enters learner mode cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn learner_promotion_flushes_and_fsyncs_before_committing_and_demotion_reenters_learner() {
     let mut c = TestCluster::start(3).await;
@@ -575,11 +472,12 @@ async fn learner_promotion_flushes_and_fsyncs_before_committing_and_demotion_ree
     c.converge().await;
     assert_eq!(hook.stats().raft_disk_writes, 0);
     assert_eq!(hook.stats().total_fsyncs(), 0);
+    hook.reset_stats();
 
     // Promote learner 4 to voter while it is still running. Inject a 150 ms
     // fsync delay on node 4 so we prove its AppendEntries handling of the
-    // membership entry synchronously blocks on flushing + fsyncing both
-    // raft.sqlite and meta.sqlite BEFORE applying/acknowledging promotion.
+    // membership entry synchronously blocks on syncing meta.sqlite BEFORE
+    // flushing + fsyncing raft.sqlite and applying/acknowledging promotion.
     hook.set_fsync_delay(Duration::from_millis(150));
     let promote_t0 = Instant::now();
     let addr4 = c.node_config(4).node.listen.to_string();
@@ -588,15 +486,13 @@ async fn learner_promotion_flushes_and_fsyncs_before_committing_and_demotion_ree
         .set_role(NodeId(4), addr4.clone())
         .await
         .unwrap();
-    // With 3 existing voters ({1,2,3} already a 3/4 quorum), wait for node 4
-    // to finish receiving and applying the promotion entry.
     c.node(4).meta.barrier().await.unwrap();
     let promote_elapsed = promote_t0.elapsed();
     hook.set_fsync_delay(Duration::ZERO);
 
     assert!(
         promote_elapsed >= Duration::from_millis(200),
-        "promotion must synchronously wait for raft + meta fsyncs (elapsed={promote_elapsed:?})"
+        "promotion must synchronously wait for meta + raft fsyncs (elapsed={promote_elapsed:?})"
     );
     assert!(
         !c.node(4).meta.is_learner_durability(),
@@ -607,14 +503,21 @@ async fn learner_promotion_flushes_and_fsyncs_before_committing_and_demotion_ree
         promo_stats.promotion_fsyncs >= 1
             && promo_stats.raft_fsyncs >= 1
             && promo_stats.meta_fsyncs >= 1,
-        "promotion must flush and fsync both raft.sqlite and meta.sqlite: {promo_stats:?}"
+        "promotion must sync meta.sqlite and flush/fsync raft.sqlite: {promo_stats:?}"
     );
-    // Verify SQLite meta.sqlite is back to synchronous=NORMAL (1).
-    let meta_sync: i64 = rusqlite::Connection::open(c.state_dir(4).join("meta.sqlite"))
-        .unwrap()
-        .pragma_query_value(None, "synchronous", |r| r.get(0))
-        .unwrap();
-    assert_ne!(meta_sync, 0);
+    let events = hook.events();
+    let first_meta_fsync = events
+        .iter()
+        .position(|e| e.db == DbKind::Meta && matches!(e.kind, EventKind::Fsync(_)))
+        .expect("promotion must fsync meta.sqlite");
+    let first_raft_op = events
+        .iter()
+        .position(|e| e.db == DbKind::Raft)
+        .expect("promotion must write/fsync raft.sqlite");
+    assert!(
+        first_meta_fsync < first_raft_op,
+        "promotion must sync meta.sqlite BEFORE writing/fsyncing raft.sqlite (meta={first_meta_fsync}, raft={first_raft_op}, events={events:?})"
+    );
 
     // Subsequent commits must persist directly to node 4's raft.sqlite.
     hook.reset_stats();

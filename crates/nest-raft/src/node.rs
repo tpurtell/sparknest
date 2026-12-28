@@ -287,11 +287,15 @@ impl MetaNode {
         let max_voter_in_log = log
             .max_voter_membership_after(startup_applied.map_or(0, |l| l.index()))
             .context("scanning raft log for voter promotions")?;
+        let has_uncommitted_vote = log
+            .has_uncommitted_vote()
+            .context("reading persisted vote from raft log")?;
         if let Some(v_idx) = max_voter_in_log {
             role.record_voter_membership(v_idx);
         }
         if is_committed_learner
             && max_voter_in_log.is_none()
+            && !has_uncommitted_vote
             && let Some(applied) = startup_applied
             && log
                 .reconcile_learner_with_applied(applied)
@@ -343,7 +347,7 @@ impl MetaNode {
             sm,
         )
         .await?;
-        if is_committed_learner && max_voter_in_log.is_none() {
+        if is_committed_learner && max_voter_in_log.is_none() && !has_uncommitted_vote {
             let m_idx = startup_membership.log_id().map(|l| l.index()).unwrap_or(0);
             role.maybe_enter_learner(m_idx)
                 .await
@@ -425,9 +429,17 @@ impl MetaNode {
     }
 
     /// Whether this node is currently running in non-voting learner durability
-    /// mode (in-memory Raft log overlay and fsync-free state-machine applies).
+    /// mode (in-memory Raft log overlay and threshold-triggered metadata
+    /// checkpointing under `synchronous=NORMAL`).
     pub fn is_learner_durability(&self) -> bool {
         self.role.is_learner()
+    }
+
+    /// Test-only inspection of the live `meta.sqlite` writer connection's
+    /// `(synchronous, journal_size_limit)` pragmas.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn meta_writer_pragmas(&self) -> Option<(i64, i64)> {
+        self.role.meta_pragmas()
     }
 
     /// The re-found this node's metadata descends from, if any.

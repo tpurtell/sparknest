@@ -1,12 +1,15 @@
 //! Unit/integration tests inside `nest-raft` for non-voting learner durability
 //! transitions (#1460):
 //! - Uncommitted `VoteRequest` (`save_vote` with `!vote.is_committed()`) on a
-//!   learner immediately promotes to strict mode and fsyncs with `SaveVote`.
+//!   learner immediately promotes to strict mode and fsyncs `meta.sqlite`
+//!   BEFORE `raft.sqlite`.
 //! - `install_snapshot` whose membership promotes a learner to a voter
-//!   immediately flushes and fsyncs before returning.
+//!   immediately flushes and fsyncs `meta.sqlite` BEFORE `raft.sqlite`.
+//! - Orderly shutdown on a learner flushes and syncs `meta.sqlite` BEFORE
+//!   `raft.sqlite`.
 
 use nest_meta::Command;
-use nest_raft::storage_hook::HookGuard;
+use nest_raft::storage_hook::{DbKind, EventKind, HookEvent, HookGuard};
 use nest_raft::{MetaNode, MetaNodeConfig, SmEvent};
 use nest_rpc::{Rpc, RpcConfig};
 use nest_types::NodeId;
@@ -67,6 +70,21 @@ async fn wait_until(desc: &str, f: impl Fn() -> bool) {
     panic!("timed out waiting for {desc}");
 }
 
+fn assert_meta_synced_before_raft(events: &[HookEvent], ctx: &str) {
+    let first_meta_fsync = events
+        .iter()
+        .position(|e| e.db == DbKind::Meta && matches!(e.kind, EventKind::Fsync(_)))
+        .unwrap_or_else(|| panic!("{ctx}: expected meta.sqlite fsync in {events:?}"));
+    let first_raft_op = events
+        .iter()
+        .position(|e| e.db == DbKind::Raft)
+        .unwrap_or_else(|| panic!("{ctx}: expected raft.sqlite op in {events:?}"));
+    assert!(
+        first_meta_fsync < first_raft_op,
+        "{ctx}: meta.sqlite must fsync before any raft.sqlite write/fsync (meta={first_meta_fsync}, raft={first_raft_op}, events={events:?})"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncommitted_vote_request_immediately_promotes_learner_to_strict_and_fsyncs() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,6 +139,7 @@ async fn uncommitted_vote_request_immediately_promotes_learner_to_strict_and_fsy
     .await;
     assert_eq!(hook.stats().raft_disk_writes, 0);
     assert_eq!(hook.stats().total_fsyncs(), 0);
+    hook.reset_stats();
 
     // Silence leader heartbeats so node 4's leader lease expires (openraft
     // rejects VoteRequests while a leader lease is still fresh), then deliver
@@ -149,8 +168,9 @@ async fn uncommitted_vote_request_immediately_promotes_learner_to_strict_and_fsy
     let st = hook.stats();
     assert!(
         st.save_vote_fsyncs >= 1 && st.raft_fsyncs >= 1 && st.meta_fsyncs >= 1,
-        "uncommitted vote must flush and fsync raft + meta before returning: {st:?}"
+        "uncommitted vote must flush and fsync meta + raft before returning: {st:?}"
     );
+    assert_meta_synced_before_raft(&hook.events(), "uncommitted vote promotion");
 
     for (_, n) in nodes {
         n.meta.shutdown().await;
@@ -192,10 +212,9 @@ async fn snapshot_install_promoting_learner_switches_to_strict_and_fsyncs() {
     })
     .await;
 
-    // Partition node 4 away while the cluster promotes node 4? No — promotion
-    // commits when quorum of old+new voters ACKs. With 3 old voters + 1 new
-    // voter (total 4), old quorum is {1,2,3} (3/3) and new quorum is {1,2,3}
-    // (3/4), so promotion DOES commit while node 4 is partitioned!
+    // With 3 old voters + 1 new voter (total 4), old quorum is {1,2,3} (3/3)
+    // and new quorum is {1,2,3} (3/4), so promotion commits while node 4 is
+    // partitioned.
     for id in 1..=3 {
         nodes[&id].rpc.filter().block(NodeId(4));
         nodes[&4].rpc.filter().block(NodeId(id));
@@ -236,8 +255,81 @@ async fn snapshot_install_promoting_learner_switches_to_strict_and_fsyncs() {
     let st = hook.stats();
     assert!(
         st.promotion_fsyncs >= 1 && st.raft_fsyncs >= 1 && st.meta_fsyncs >= 1,
-        "snapshot-based promotion must flush and fsync raft + meta: {st:?}"
+        "snapshot-based promotion must flush and fsync meta + raft: {st:?}"
     );
+    assert_meta_synced_before_raft(&hook.events(), "snapshot promotion");
+
+    for (_, n) in nodes {
+        n.meta.shutdown().await;
+        n.rpc.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn learner_orderly_shutdown_syncs_meta_before_raft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(id, start_node(dir.path(), id, 100_000).await);
+    }
+    let members: BTreeMap<u64, BasicNode> = nodes
+        .iter()
+        .map(|(&id, n)| {
+            (
+                id,
+                BasicNode {
+                    addr: n.rpc.local_addr().to_string(),
+                },
+            )
+        })
+        .collect();
+    assert!(nodes[&1].meta.bootstrap(members).await.unwrap());
+    let leader = wait_leader(&nodes).await;
+
+    let n4 = start_node(dir.path(), 4, 100_000).await;
+    let addr4 = n4.rpc.local_addr().to_string();
+    nodes.insert(4, n4);
+    nodes[&leader]
+        .meta
+        .add_node(NodeId(4), addr4, false)
+        .await
+        .unwrap();
+    wait_until("node 4 in learner mode", || {
+        nodes[&4].meta.is_learner_durability()
+    })
+    .await;
+
+    let hook = HookGuard::register(dir.path().join("n4"));
+    for i in 0..10u64 {
+        nodes[&leader]
+            .meta
+            .propose(Command::SetSetting {
+                name: format!("shutdown-{i}"),
+                value: Some(i),
+            })
+            .await
+            .unwrap();
+    }
+    let target = nodes[&leader].meta.applied_index();
+    wait_until("node 4 applied", || {
+        nodes[&4].meta.applied_index() >= target
+    })
+    .await;
+    assert_eq!(hook.stats().raft_disk_writes, 0);
+    assert_eq!(hook.stats().total_fsyncs(), 0);
+
+    // Orderly shutdown on learner 4 must sync meta.sqlite BEFORE flushing
+    // MemLog to raft.sqlite.
+    hook.reset_stats();
+    let n4 = nodes.remove(&4).unwrap();
+    n4.meta.shutdown().await;
+    n4.rpc.shutdown();
+    let st = hook.stats();
+    assert!(
+        st.meta_fsyncs >= 1 && st.raft_disk_writes >= 1 && st.raft_fsyncs >= 1,
+        "orderly learner shutdown must sync meta and flush/sync raft: {st:?}"
+    );
+    assert_meta_synced_before_raft(&hook.events(), "orderly learner shutdown");
 
     for (_, n) in nodes {
         n.meta.shutdown().await;

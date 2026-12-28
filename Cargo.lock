@@ -1170,6 +1170,7 @@ dependencies = [
  "bytes",
  "futures",
  "nest-meta",
+ "nest-raft",
  "nest-rpc",
  "nest-types",
  "openraft",

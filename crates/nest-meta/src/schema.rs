@@ -196,71 +196,24 @@ pub fn open_existing(path: &Path) -> rusqlite::Result<Option<Connection>> {
     }
 }
 
-/// Whether a SQLite error indicates on-disk database corruption or I/O damage
-/// (as opposed to permissions, locking/busy, or schema mismatch).
-pub fn is_corruption(e: &rusqlite::Error) -> bool {
-    matches!(
-        e.sqlite_error_code(),
-        Some(
-            rusqlite::ErrorCode::NotADatabase
-                | rusqlite::ErrorCode::DatabaseCorrupt
-                | rusqlite::ErrorCode::SystemIoFailure
-        )
-    )
-}
-
-/// Why `meta.sqlite` failed the pre-startup schema check.
-#[derive(Debug)]
-pub enum CheckError {
-    /// The database was written by a newer release (`user_version > SCHEMA_VERSION`).
-    TooNew(String),
-    /// The database is corrupt or damaged on disk (`SQLITE_NOTADB`,
-    /// `SQLITE_CORRUPT`, or `SQLITE_IOERR`).
-    Corrupt(String),
-    /// The database could not be opened or read for another reason (e.g.
-    /// permissions or lock contention).
-    Read(String),
-}
-
-impl std::fmt::Display for CheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CheckError::TooNew(s) | CheckError::Corrupt(s) | CheckError::Read(s) => f.write_str(s),
-        }
-    }
-}
-
-/// Typed version of [`check`] distinguishing a newer schema version (always
-/// refused) from on-disk SQLite corruption and other open/read errors.
-pub fn check_typed(path: &Path) -> Result<(), CheckError> {
+/// Whether this build can open the metadata at `path`, asked without
+/// changing it. A missing file passes, one that cannot be read does not.
+pub fn check(path: &Path) -> Result<(), String> {
     let version: i64 = open_existing(path)
         .and_then(|c| {
             c.map_or(Ok(0), |c| {
                 c.pragma_query_value(None, "user_version", |r| r.get(0))
             })
         })
-        .map_err(|e| {
-            let msg = format!("reading {}: {e}", path.display());
-            if is_corruption(&e) {
-                CheckError::Corrupt(msg)
-            } else {
-                CheckError::Read(msg)
-            }
-        })?;
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
     if version > SCHEMA_VERSION {
-        return Err(CheckError::TooNew(format!(
+        return Err(format!(
             "{} has metadata schema {version}, this release knows up to {SCHEMA_VERSION}: \
              start a newer release here",
             path.display()
-        )));
+        ));
     }
     Ok(())
-}
-
-/// Whether this build can open the metadata at `path`, asked without
-/// changing it. A missing file passes, one that cannot be read does not.
-pub fn check(path: &Path) -> Result<(), String> {
-    check_typed(path).map_err(|e| e.to_string())
 }
 
 /// Open an in-memory database (tests, snapshot staging).

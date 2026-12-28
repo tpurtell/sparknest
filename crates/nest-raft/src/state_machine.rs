@@ -86,6 +86,7 @@ pub struct StateMachine {
     snap_dir: PathBuf,
     handler: Arc<dyn EffectHandler>,
     current: Arc<Mutex<Option<CurrentSnapshot>>>,
+    #[allow(dead_code)]
     ckpt: crate::checkpoint::Checkpointer,
     role: Arc<RoleState>,
 }
@@ -413,7 +414,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         });
         let db = self.db.clone();
         let node = self.node;
+        #[cfg(any(test, feature = "test-hooks"))]
         let meta_path = self.meta_path.clone();
+        #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
         let (responses, effects, index) = tokio::task::spawn_blocking(move || {
             // A busy database is transient (a reader or checkpoint in the
@@ -422,6 +425,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut attempt = 0;
             loop {
                 let mut guard = db.lock();
+                #[cfg(any(test, feature = "test-hooks"))]
                 if attempt == 0 {
                     crate::storage_hook::on_disk_write(&meta_path);
                     crate::storage_hook::maybe_wal_restart_fsync(&guard, &meta_path, &pending);
@@ -491,7 +495,6 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let incoming = snapshot.0;
         let db = self.db.clone();
         let snap_dir = self.snap_dir.clone();
-        let role = self.role.clone();
         let want = meta.last_log_id;
         let final_path = tokio::task::spawn_blocking(move || -> rusqlite::Result<PathBuf> {
             let Some((embedded, id)) = snapshot_meta_of(&incoming)? else {
@@ -504,7 +507,6 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             c.restore(MAIN_DB, &incoming, None::<fn(rusqlite::backup::Progress)>)?;
             nest_meta::schema::init(&c)?;
             c.execute_batch(SM_SCHEMA)?;
-            role.apply_meta_pragmas_for_current_mode(&c)?;
             let fp = snap_dir.join(format!("snapshot-{id}.sqlite"));
             std::fs::rename(&incoming, &fp).map_err(|e| {
                 rusqlite::Error::SqliteFailure(
