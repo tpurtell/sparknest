@@ -364,17 +364,10 @@ async fn make_room_moves_sole_copies_to_hosts_granted_room() {
     let c = ready(3).await;
     let p = c.node(1).placer.clone();
     let f = write(&c, "only", 8 * MIB).await;
-    let free = |n: &str| {
-        let st = futures::executor::block_on(p.status()).unwrap();
-        st.iter()
-            .find(|s| s.name == n)
-            .unwrap()
-            .info
-            .as_ref()
-            .unwrap()
-            .free_bytes
-    };
-    let (f1, f2) = (free("n1"), free("n2"));
+    // Keep every plan's starting point independent of concurrent disk writes.
+    let (f1, f2) = (64u64 << 30, 64u64 << 30);
+    c.node(1).data.store().set_free(Some(f1));
+    c.node(2).data.store().set_free(Some(f2));
     // n1 wants 4 MiB more free; nobody granted room: blocked.
     let plan = p
         .plan(Goal::Free {
@@ -397,8 +390,7 @@ async fn make_room_moves_sole_copies_to_hosts_granted_room() {
         })
         .await
         .unwrap();
-    // (Feasibility is not asserted: test nodes share one real disk whose
-    // free space other tests move meanwhile.)
+    assert!(plan.feasible, "{plan:?}");
     let kinds: Vec<(&str, String)> = plan
         .steps
         .iter()
