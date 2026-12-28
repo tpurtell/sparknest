@@ -19,9 +19,9 @@
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default time between checkpoints while there are pending changes.
 pub const INTERVAL: Duration = Duration::from_secs(1);
@@ -32,57 +32,98 @@ pub const WAL_LIMIT: i64 = 8 << 20;
 /// Active WAL bytes threshold for a non-voting learner's metadata database
 /// before a passive background checkpoint runs (16,384 frames at 4 KiB pages).
 pub const LEARNER_WAL_THRESHOLD: u64 = 64 << 20;
-/// Consecutive non-busy checkpoint errors after which the node is asked to stop
-/// so a failing disk cannot leave the WAL growing unboundedly.
+/// Consecutive non-busy checkpoint errors after which (once sustained for at
+/// least [`MIN_FATAL_ERROR_DURATION`]) the node is asked to stop so a failing
+/// disk cannot leave the WAL growing unboundedly.
 pub const CONSECUTIVE_ERROR_STOP_THRESHOLD: u32 = 5;
+/// Minimum duration a streak of consecutive non-busy checkpoint errors must
+/// persist before stopping the node (in addition to
+/// [`CONSECUTIVE_ERROR_STOP_THRESHOLD`]), so a brief hiccup never stops a
+/// healthy node.
+pub const MIN_FATAL_ERROR_DURATION: Duration = Duration::from_secs(60);
 /// Repeat an `error!` log every Nth consecutive failure (in addition to the
 /// first failure and the single fatal stop log).
 const ERROR_LOG_EVERY: u32 = 60;
 
 /// Callback invoked once after [`CONSECUTIVE_ERROR_STOP_THRESHOLD`]
-/// consecutive non-busy checkpoint errors.
+/// consecutive non-busy checkpoint errors lasting at least
+/// [`MIN_FATAL_ERROR_DURATION`].
 pub type FatalCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 const MODE_PAUSED: u64 = 0;
 const MODE_PERIODIC: u64 = 1;
 
+struct Streak {
+    consecutive: u32,
+    first_error_at: Option<Instant>,
+    min_fatal_duration: Duration,
+}
+
 struct ErrorState {
     errors: AtomicU64,
-    consecutive: AtomicU32,
+    streak: parking_lot::Mutex<Streak>,
     fatal_fired: AtomicBool,
     on_fatal: Option<FatalCallback>,
 }
 
 impl ErrorState {
-    fn new(on_fatal: Option<FatalCallback>) -> Self {
+    fn new(on_fatal: Option<FatalCallback>, min_fatal_duration: Duration) -> Self {
         ErrorState {
             errors: AtomicU64::new(0),
-            consecutive: AtomicU32::new(0),
+            streak: parking_lot::Mutex::new(Streak {
+                consecutive: 0,
+                first_error_at: None,
+                min_fatal_duration,
+            }),
             fatal_fired: AtomicBool::new(false),
             on_fatal,
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_min_fatal_duration(&self, min_fatal_duration: Duration) {
+        self.streak.lock().min_fatal_duration = min_fatal_duration;
+    }
+
     fn reset(&self) {
-        self.consecutive.store(0, Ordering::Relaxed);
+        let mut s = self.streak.lock();
+        s.consecutive = 0;
+        s.first_error_at = None;
+    }
+
+    fn consecutive(&self) -> u32 {
+        self.streak.lock().consecutive
     }
 
     fn record_error(&self, path: &Path, action: &str, msg: &str) {
+        self.record_error_at(path, action, msg, Instant::now());
+    }
+
+    fn record_error_at(&self, path: &Path, action: &str, msg: &str, now: Instant) {
         self.errors.fetch_add(1, Ordering::Relaxed);
-        let streak = self
-            .consecutive
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
+        let (streak, elapsed, min_fatal_duration) = {
+            let mut s = self.streak.lock();
+            let first = *s.first_error_at.get_or_insert(now);
+            s.consecutive = s.consecutive.saturating_add(1);
+            (
+                s.consecutive,
+                now.saturating_duration_since(first),
+                s.min_fatal_duration,
+            )
+        };
         let should_stop = streak >= CONSECUTIVE_ERROR_STOP_THRESHOLD
+            && elapsed >= min_fatal_duration
             && !self.fatal_fired.swap(true, Ordering::AcqRel);
         if should_stop {
             let reason = format!(
-                "WAL checkpoint on {} failed {streak} consecutive times (last error: {action}: {msg})",
-                path.display()
+                "WAL checkpoint on {} failed {streak} consecutive times over {:.1}s (last error: {action}: {msg})",
+                path.display(),
+                elapsed.as_secs_f64()
             );
             tracing::error!(
                 db = %path.display(),
                 consecutive = streak,
+                elapsed_secs = elapsed.as_secs_f64(),
                 error = %msg,
                 "stopping node: {reason}"
             );
@@ -93,6 +134,7 @@ impl ErrorState {
             tracing::error!(
                 db = %path.display(),
                 consecutive = streak,
+                elapsed_secs = elapsed.as_secs_f64(),
                 error = %msg,
                 "{action} failed"
             );
@@ -100,6 +142,7 @@ impl ErrorState {
             tracing::debug!(
                 db = %path.display(),
                 consecutive = streak,
+                elapsed_secs = elapsed.as_secs_f64(),
                 error = %msg,
                 "{action} failed"
             );
@@ -136,20 +179,33 @@ impl Checkpointer {
         self.stopped.store(true, Ordering::Release);
     }
 
+    fn set_mode(&self, new_mode: u64) {
+        if self.mode.swap(new_mode, Ordering::AcqRel) != new_mode {
+            self.error_state.reset();
+        }
+    }
+
     /// Run a passive checkpoint every interval whenever the WAL grows (voters).
     pub fn set_periodic(&self) {
-        self.mode.store(MODE_PERIODIC, Ordering::Release);
+        self.set_mode(MODE_PERIODIC);
     }
 
     /// Pause background checkpointing completely (learner Raft log).
     pub fn set_paused(&self) {
-        self.mode.store(MODE_PAUSED, Ordering::Release);
+        self.set_mode(MODE_PAUSED);
     }
 
     /// Run a passive checkpoint only once active uncheckpointed WAL frames
     /// reach at least `bytes` (learner metadata database).
     pub fn set_threshold(&self, bytes: u64) {
-        self.mode.store(bytes.max(2), Ordering::Release);
+        self.set_mode(bytes.max(2));
+    }
+
+    /// Test-only override of the minimum error-streak duration before firing
+    /// the fatal callback.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_min_fatal_duration(&self, min_fatal_duration: Duration) {
+        self.error_state.set_min_fatal_duration(min_fatal_duration);
     }
 
     /// Number of non-busy checkpoint errors observed by the background thread.
@@ -158,9 +214,10 @@ impl Checkpointer {
     }
 
     /// Current streak of consecutive non-busy checkpoint errors (reset to `0`
-    /// on any successful or busy checkpoint).
+    /// on any successful or busy checkpoint, `NOOP` below threshold, or mode
+    /// change).
     pub fn consecutive_errors(&self) -> u32 {
-        self.error_state.consecutive.load(Ordering::Relaxed)
+        self.error_state.consecutive()
     }
 
     /// Set when the WAL is empty or fully backfilled (`nBackfill == mxFrame`),
@@ -200,10 +257,22 @@ pub fn start(db: &Path, interval: Duration) -> Checkpointer {
 
 /// Start checkpointing `db` (which must already be in WAL mode), invoking
 /// `on_fatal` once if [`CONSECUTIVE_ERROR_STOP_THRESHOLD`] consecutive
-/// non-busy checkpoint errors occur.
+/// non-busy checkpoint errors persist for at least
+/// [`MIN_FATAL_ERROR_DURATION`].
 pub fn start_with_fatal(
     db: &Path,
     interval: Duration,
+    on_fatal: Option<FatalCallback>,
+) -> Checkpointer {
+    start_with_fatal_after(db, interval, MIN_FATAL_ERROR_DURATION, on_fatal)
+}
+
+/// Start checkpointing `db` (which must already be in WAL mode) with an
+/// explicit minimum error-streak duration before invoking `on_fatal`.
+pub fn start_with_fatal_after(
+    db: &Path,
+    interval: Duration,
+    min_fatal_duration: Duration,
     on_fatal: Option<FatalCallback>,
 ) -> Checkpointer {
     let token = Arc::new(());
@@ -212,7 +281,7 @@ pub fn start_with_fatal(
     let stopped_bg = stopped.clone();
     let mode = Arc::new(AtomicU64::new(MODE_PERIODIC));
     let mode_bg = mode.clone();
-    let error_state = Arc::new(ErrorState::new(on_fatal));
+    let error_state = Arc::new(ErrorState::new(on_fatal, min_fatal_duration));
     let errors_bg = error_state.clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let wal_restart_pending = Arc::new(AtomicBool::new(wal_len(db) == 0));
@@ -244,6 +313,7 @@ pub fn start_with_fatal(
                 if cur_mode != prev_mode {
                     last = 0;
                     prev_mode = cur_mode;
+                    errors_bg.reset();
                 }
                 if cur_mode == MODE_PAUSED {
                     continue;
@@ -420,7 +490,6 @@ pub fn sync_wal(db: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::storage_hook::HookGuard;
-    use std::time::Instant;
 
     fn noop_frames(db: &Path) -> (i64, i64) {
         let c = Connection::open(db).unwrap();
@@ -586,56 +655,146 @@ mod tests {
     }
 
     #[test]
-    fn error_state_resets_on_success_or_busy_and_fires_fatal_once() {
+    fn error_state_requires_both_count_and_duration_before_firing_fatal() {
         let fatal_calls = Arc::new(AtomicU64::new(0));
         let last_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
         let fc = fatal_calls.clone();
         let lr = last_reason.clone();
-        let state = ErrorState::new(Some(Arc::new(move |reason| {
-            fc.fetch_add(1, Ordering::Relaxed);
-            *lr.lock() = Some(reason);
-        })));
+        let state = ErrorState::new(
+            Some(Arc::new(move |reason| {
+                fc.fetch_add(1, Ordering::Relaxed);
+                *lr.lock() = Some(reason);
+            })),
+            MIN_FATAL_ERROR_DURATION,
+        );
         let path = Path::new("/tmp/meta.sqlite");
+        let t0 = Instant::now();
 
-        // Four non-busy errors stay below the stop threshold.
-        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
-            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        // (a) >= 5 consecutive errors inside < min_fatal_duration must NOT fire fatal.
+        for i in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD + 3) {
+            state.record_error_at(
+                path,
+                "WAL checkpoint(PASSIVE)",
+                "EIO",
+                t0 + Duration::from_secs(u64::from(i)),
+            );
         }
-        assert_eq!(state.consecutive.load(Ordering::Relaxed), 4);
-        assert_eq!(state.errors.load(Ordering::Relaxed), 4);
+        assert_eq!(state.consecutive(), CONSECUTIVE_ERROR_STOP_THRESHOLD + 3);
         assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
 
-        // A successful checkpoint clears the streak.
-        state.reset();
-        assert_eq!(state.consecutive.load(Ordering::Relaxed), 0);
-        assert_eq!(state.errors.load(Ordering::Relaxed), 4);
+        // Even 1 ms short of 60 s must NOT fire fatal.
+        state.record_error_at(
+            path,
+            "WAL checkpoint(PASSIVE)",
+            "EIO",
+            t0 + MIN_FATAL_ERROR_DURATION - Duration::from_millis(1),
+        );
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
 
-        // Another 4 non-busy errors followed by SQLITE_BUSY also reset without stopping.
-        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
-            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        // A successful checkpoint clears both consecutive count and first_error_at.
+        state.reset();
+        assert_eq!(state.consecutive(), 0);
+        assert!(state.streak.lock().first_error_at.is_none());
+
+        // (b) < 5 consecutive errors even after >= min_fatal_duration must NOT fire fatal.
+        let t1 = t0 + Duration::from_secs(100);
+        for i in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
+            let at = if i == 0 {
+                t1
+            } else {
+                t1 + MIN_FATAL_ERROR_DURATION + Duration::from_secs(u64::from(i))
+            };
+            state.record_error_at(path, "WAL checkpoint(PASSIVE)", "EIO", at);
         }
+        assert_eq!(state.consecutive(), CONSECUTIVE_ERROR_STOP_THRESHOLD - 1);
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+
+        // SQLITE_BUSY clears both consecutive count and first_error_at.
         let busy = rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("busy".into()),
         );
         state.record_sqlite_error(path, "WAL checkpoint(PASSIVE)", &busy);
-        assert_eq!(state.consecutive.load(Ordering::Relaxed), 0);
-        assert_eq!(state.errors.load(Ordering::Relaxed), 8);
+        assert_eq!(state.consecutive(), 0);
+        assert!(state.streak.lock().first_error_at.is_none());
         assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
 
-        // Reaching the threshold invokes the fatal callback exactly once.
-        for _ in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD + 2) {
-            state.record_error(path, "WAL checkpoint(PASSIVE)", "EIO");
+        // (c) >= 5 consecutive errors AND >= min_fatal_duration fires fatal exactly once.
+        let t2 = t1 + Duration::from_secs(200);
+        for i in 0..(CONSECUTIVE_ERROR_STOP_THRESHOLD - 1) {
+            state.record_error_at(
+                path,
+                "WAL checkpoint(PASSIVE)",
+                "EIO",
+                t2 + Duration::from_secs(u64::from(i)),
+            );
         }
-        assert_eq!(
-            state.consecutive.load(Ordering::Relaxed),
-            CONSECUTIVE_ERROR_STOP_THRESHOLD + 2
+        assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+        // 5th error at t2 + 60 s crosses both thresholds and fires once.
+        state.record_error_at(
+            path,
+            "WAL checkpoint(PASSIVE)",
+            "EIO",
+            t2 + MIN_FATAL_ERROR_DURATION,
         );
+        // Subsequent errors after the threshold must not fire again.
+        state.record_error_at(
+            path,
+            "WAL checkpoint(PASSIVE)",
+            "EIO",
+            t2 + MIN_FATAL_ERROR_DURATION + Duration::from_secs(10),
+        );
+        assert_eq!(state.consecutive(), CONSECUTIVE_ERROR_STOP_THRESHOLD + 1);
         assert_eq!(fatal_calls.load(Ordering::Relaxed), 1);
         let reason = last_reason.lock().clone().expect("fatal reason recorded");
         assert!(reason.contains("meta.sqlite"), "{reason}");
         assert!(reason.contains("consecutive times"), "{reason}");
+        assert!(reason.contains("60.0s"), "{reason}");
         assert!(reason.contains("EIO"), "{reason}");
+    }
+
+    #[test]
+    fn mode_change_resets_error_streak_and_start_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let ckpt =
+            start_with_fatal_after(&db, Duration::from_secs(60), MIN_FATAL_ERROR_DURATION, None);
+        let path = Path::new("/tmp/meta.sqlite");
+        let t0 = Instant::now();
+
+        // Starts in MODE_PERIODIC; calling set_periodic() again is not a mode change.
+        ckpt.error_state.record_error_at(path, "op", "EIO", t0);
+        ckpt.set_periodic();
+        assert_eq!(ckpt.consecutive_errors(), 1);
+        assert_eq!(ckpt.error_state.streak.lock().first_error_at, Some(t0));
+
+        // periodic -> threshold resets streak and first_error_at.
+        ckpt.set_threshold(4096);
+        assert_eq!(ckpt.consecutive_errors(), 0);
+        assert!(ckpt.error_state.streak.lock().first_error_at.is_none());
+
+        // threshold -> different threshold resets streak and first_error_at.
+        ckpt.error_state
+            .record_error_at(path, "op", "EIO", t0 + Duration::from_secs(10));
+        ckpt.set_threshold(8192);
+        assert_eq!(ckpt.consecutive_errors(), 0);
+        assert!(ckpt.error_state.streak.lock().first_error_at.is_none());
+
+        // threshold -> paused resets streak and first_error_at.
+        ckpt.error_state
+            .record_error_at(path, "op", "EIO", t0 + Duration::from_secs(20));
+        ckpt.set_paused();
+        assert_eq!(ckpt.consecutive_errors(), 0);
+        assert!(ckpt.error_state.streak.lock().first_error_at.is_none());
+
+        // paused -> periodic resets streak and first_error_at.
+        ckpt.error_state
+            .record_error_at(path, "op", "EIO", t0 + Duration::from_secs(30));
+        ckpt.set_periodic();
+        assert_eq!(ckpt.consecutive_errors(), 0);
+        assert!(ckpt.error_state.streak.lock().first_error_at.is_none());
+
+        ckpt.stop();
     }
 
     #[cfg(unix)]
@@ -657,9 +816,10 @@ mod tests {
         let reason = Arc::new(parking_lot::Mutex::new(None::<String>));
         let fc = fatal_calls.clone();
         let rs = reason.clone();
-        let ckpt = start_with_fatal(
+        let ckpt = start_with_fatal_after(
             &db,
             Duration::from_millis(25),
+            Duration::from_millis(100),
             Some(Arc::new(move |msg| {
                 fc.fetch_add(1, Ordering::Relaxed);
                 *rs.lock() = Some(msg);
@@ -707,11 +867,12 @@ mod tests {
 
         let fatal_calls = Arc::new(AtomicU64::new(0));
         let fc = fatal_calls.clone();
-        // Use a 200 ms interval so restoring permissions immediately after the
-        // first error completes long before 5 consecutive failures can occur.
-        let ckpt = start_with_fatal(
+        // Use a 200 ms interval with zero min duration so restoring permissions
+        // after the first error proves the streak resets before 5 failures.
+        let ckpt = start_with_fatal_after(
             &db,
             Duration::from_millis(200),
+            Duration::ZERO,
             Some(Arc::new(move |_| {
                 fc.fetch_add(1, Ordering::Relaxed);
             })),

@@ -224,6 +224,16 @@ impl RoleState {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_checkpoint_min_fatal_duration(&self, duration: std::time::Duration) {
+        if let Some(log) = self.log.get() {
+            log.ckpt.set_min_fatal_duration(duration);
+        }
+        if let Some(meta) = self.meta.get() {
+            meta.ckpt.set_min_fatal_duration(duration);
+        }
+    }
+
     pub(crate) fn attach_log(&self, db: LogDb) {
         let _ = self.log.set(db);
     }

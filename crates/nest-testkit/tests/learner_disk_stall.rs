@@ -635,9 +635,13 @@ async fn persistent_checkpoint_errors_stop_both_learner_and_voter_cleanly() {
     .await;
 
     let leader = c.wait_leader().await;
-    // Lower only the test learner's active-WAL threshold so the test triggers
-    // repeated threshold checkpoints without writing 64 MiB of WAL rows.
+    // Lower only the test learner's active-WAL threshold and minimum fatal
+    // streak duration so repeated threshold checkpoints trip cleanly without
+    // writing 64 MiB of WAL rows or waiting 60 s.
     c.node(4).meta.set_learner_checkpoint_threshold(4096);
+    c.node(4)
+        .meta
+        .set_checkpoint_min_fatal_duration(Duration::from_millis(100));
 
     // 1. Failing meta.sqlite checkpoint on non-voting learner 4 stops Node::run cleanly.
     let learner_hook = HookGuard::register(c.state_dir(4));
@@ -674,6 +678,9 @@ async fn persistent_checkpoint_errors_stop_both_learner_and_voter_cleanly() {
     // 2. Failing checkpoint on follower voter also stops Node::run cleanly
     //    while the remaining 2 voters keep quorum healthy.
     let follower = (1..=3).find(|&id| id != leader).unwrap();
+    c.node(follower)
+        .meta
+        .set_checkpoint_min_fatal_duration(Duration::from_millis(100));
     let voter_hook = HookGuard::register(c.state_dir(follower));
     voter_hook.set_checkpoint_fail(true);
     for i in 0..50u64 {

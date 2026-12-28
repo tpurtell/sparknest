@@ -891,7 +891,24 @@ impl Node {
         }
         tracing::info!("shutting down");
         crate::sdnotify::notify("STOPPING=1");
-        self.shutdown().await;
+        const FATAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+        match &exit {
+            Exit::Fatal(reason) => {
+                if tokio::time::timeout(FATAL_SHUTDOWN_TIMEOUT, self.shutdown())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        timeout = ?FATAL_SHUTDOWN_TIMEOUT,
+                        reason = %reason,
+                        "shutdown timed out after fatal storage error; exiting for restart"
+                    );
+                }
+            }
+            Exit::Stop | Exit::LeftBehind => {
+                self.shutdown().await;
+            }
+        }
         match exit {
             Exit::Stop => Ok(()),
             Exit::LeftBehind => anyhow::bail!(

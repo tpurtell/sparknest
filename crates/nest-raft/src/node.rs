@@ -448,6 +448,13 @@ impl MetaNode {
         self.role.set_learner_checkpoint_threshold(bytes);
     }
 
+    /// Test-only override of the minimum consecutive checkpoint error duration
+    /// before reporting a fatal storage error.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_checkpoint_min_fatal_duration(&self, duration: Duration) {
+        self.role.set_checkpoint_min_fatal_duration(duration);
+    }
+
     /// First fatal background storage error (for example repeated WAL
     /// checkpoint failures), if one has occurred.
     pub fn fatal_error(&self) -> Option<String> {
