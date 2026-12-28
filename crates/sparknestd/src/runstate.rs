@@ -57,6 +57,15 @@ pub struct RejoinFence {
     pub incarnation: Option<String>,
 }
 
+/// Parent-incarnation applied `(term, node_id, index)` bound strictly to one
+/// active re-found `plan_id` so successive re-founds (`I0 -> I1 -> I2`) never
+/// inherit a stale parent's seed position (#1433 / Review #5394).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSeedApplied {
+    pub plan_id: String,
+    pub applied: (u64, u64, u64),
+}
+
 /// How far a recovery has come.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Recovery {
@@ -72,10 +81,10 @@ struct Recovery {
     /// confirmed live majority after accepting a re-found proposal (#1433).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fenced: Option<RejoinFence>,
-    /// Parent-incarnation applied `(term, node_id, index)` of `plan`'s seed
+    /// Parent-incarnation applied `(term, node_id, index)` bound to `plan_id`
     /// when known, used to reject stale `under_way` resumption (#1433).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    seed_applied: Option<(u64, u64, u64)>,
+    seed_applied: Option<PlanSeedApplied>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -228,17 +237,29 @@ impl RunState {
         Ok(())
     }
 
-    /// Record the parent-incarnation applied `(term, node_id, index)` of the
-    /// active re-found plan's seed (#1433).
-    pub fn set_seed_applied(&mut self, applied: Option<(u64, u64, u64)>) -> std::io::Result<()> {
-        self.recovery().seed_applied = applied;
+    /// Record the parent-incarnation applied `(term, node_id, index)` bound to
+    /// `plan_id` (#1433 / Review #5394).
+    pub fn set_seed_applied(
+        &mut self,
+        plan_id: &str,
+        applied: Option<(u64, u64, u64)>,
+    ) -> std::io::Result<()> {
+        self.recovery().seed_applied = applied.map(|applied| PlanSeedApplied {
+            plan_id: plan_id.to_string(),
+            applied,
+        });
         self.write(false)
     }
 
-    /// Parent-incarnation applied `(term, node_id, index)` of the active
-    /// re-found plan's seed, if recorded.
-    pub fn seed_applied(&self) -> Option<(u64, u64, u64)> {
-        self.recovery.as_ref()?.seed_applied
+    /// Parent-incarnation applied `(term, node_id, index)` recorded for exact
+    /// `plan_id`, if any (#1433 / Review #5394).
+    pub fn seed_applied_for(&self, plan_id: &str) -> Option<(u64, u64, u64)> {
+        self.recovery
+            .as_ref()?
+            .seed_applied
+            .as_ref()
+            .filter(|s| s.plan_id == plan_id)
+            .map(|s| s.applied)
     }
 
     pub fn was_set_aside(&self) -> bool {
@@ -252,7 +273,9 @@ impl RunState {
 
     /// This host's part of the plan is done.
     pub fn plan_done(&mut self) -> std::io::Result<()> {
-        self.recovery().plan = None;
+        let r = self.recovery();
+        r.plan = None;
+        r.seed_applied = None;
         self.write(false)
     }
 
@@ -286,6 +309,14 @@ impl RunState {
     /// still pending.
     pub fn end_clean(&self) -> std::io::Result<()> {
         self.write(true)
+    }
+
+    /// Persist a pending dirty marker when shutdown fails to flush Raft state
+    /// durably so the next start treats this host as dirty (`Prior::HostCrashed`)
+    /// even on the same kernel boot (#1433 / Review #5394).
+    pub fn mark_dirty(&mut self) -> std::io::Result<()> {
+        self.recovery().raft_sound = None;
+        self.write(false)
     }
 
     /// Wrap this `RunState` in a shared handle suitable for [`crate::recovery::Hello::register`].
@@ -394,5 +425,28 @@ mod tests {
         rs.clear_rejoin_fence().unwrap();
         let (rs, _) = RunState::begin(d.path(), "boot-b").unwrap();
         assert!(!rs.is_rejoin_fenced(Some("inc-1")));
+    }
+
+    #[test]
+    fn mark_dirty_retains_dirty_on_same_boot_and_seed_applied_binds_to_plan_id() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut rs, _) = RunState::begin(d.path(), "boot-a").unwrap();
+        rs.mark_dirty().unwrap();
+        assert_eq!(as_0_10_3(d.path(), "boot-a"), Prior::HostCrashed);
+        // Same boot AND reboot both report HostCrashed (dirty) until recovered.
+        let (mut rs, p_same) = RunState::begin(d.path(), "boot-a").unwrap();
+        assert_eq!(p_same, Prior::HostCrashed);
+        let (_, p_reboot) = RunState::begin(d.path(), "boot-b").unwrap();
+        assert_eq!(p_reboot, Prior::HostCrashed);
+
+        // PlanSeedApplied only matches its exact plan_id and clears on plan_done.
+        rs.set_seed_applied("plan-1-", Some((1, 1, 100))).unwrap();
+        assert_eq!(rs.seed_applied_for("plan-1-"), Some((1, 1, 100)));
+        assert_eq!(rs.seed_applied_for("plan-2-plan-1"), None);
+        let (mut rs, _) = RunState::begin(d.path(), "boot-b").unwrap();
+        assert_eq!(rs.seed_applied_for("plan-1-"), Some((1, 1, 100)));
+        assert_eq!(rs.seed_applied_for("plan-2-plan-1"), None);
+        rs.plan_done().unwrap();
+        assert_eq!(rs.seed_applied_for("plan-1-"), None);
     }
 }

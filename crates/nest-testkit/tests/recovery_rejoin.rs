@@ -1058,7 +1058,7 @@ async fn lost_commit_ttl_restart_and_second_cut_cannot_split_or_lose_writes() {
             local_a.incarnation.clone(),
             local_a.refounds,
             None,
-            local_a.seed_applied,
+            local_a.applied_log_id.map(LogPos::from_log_id),
             Some(rs_a.clone()),
         );
         let hello_b = Hello::register(
@@ -1067,7 +1067,7 @@ async fn lost_commit_ttl_restart_and_second_cut_cannot_split_or_lose_writes() {
             local_b.incarnation.clone(),
             local_b.refounds,
             None,
-            local_b.seed_applied,
+            local_b.applied_log_id.map(LogPos::from_log_id),
             Some(rs_b.clone()),
         );
         // Intercept `HelloReq::Commit` on B so B accepts Propose (persisting
@@ -1131,8 +1131,13 @@ async fn lost_commit_ttl_restart_and_second_cut_cannot_split_or_lose_writes() {
         {
             let mut rs = rs_a.lock();
             if plan_p.seed == 1 {
-                rs.set_seed_applied(local_a.seed_applied.map(|p| p.to_tuple()))
-                    .unwrap();
+                rs.set_seed_applied(
+                    &plan_p.id,
+                    local_a
+                        .applied_log_id
+                        .map(|l| LogPos::from_log_id(l).to_tuple()),
+                )
+                .unwrap();
             }
             rs.set_aside(Some(plan_p.clone())).unwrap();
         }
@@ -1614,4 +1619,389 @@ async fn minority_wiped_and_partitioned_nodes_cannot_split_brain() {
         }
         stop_running(&mut c).await;
     }
+}
+
+/// Review #5394 [BLOCKER] #1 regression:
+/// When voter `flush_on_shutdown()` fails on orderly shutdown, `Node::shutdown`
+/// MUST NOT write `end_clean()`; it must retain a dirty recovery marker so the
+/// next start (even on the same kernel boot or after a reboot) treats the node
+/// as dirty (`Prior::HostCrashed`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn voter_shutdown_sync_failure_retains_dirty_marker() {
+    let mut c = ready(3).await;
+    write_file(&c, 1, "before-bad-shutdown").await;
+    c.converge().await;
+
+    let leader = c.wait_leader().await;
+    let follower = (1..=3).find(|&i| i != leader).unwrap();
+    let dir = c.state_dir(follower);
+    let boot = c.boot_id(follower);
+
+    let hook = nest_raft::storage_hook::HookGuard::register(&dir);
+    hook.set_shutdown_sync_fail(true);
+    c.stop(follower).await;
+    drop(hook);
+
+    // run.json MUST NOT record clean: true.
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        raw["clean"].as_bool(),
+        Some(false),
+        "failed voter shutdown flush must never record clean: true ({raw})"
+    );
+    assert!(
+        !raw["recovery"].is_null(),
+        "failed voter shutdown flush must retain pending recovery marker ({raw})"
+    );
+
+    // Both same-boot and reboot starts classify this host as dirty (`HostCrashed`).
+    let (_, prior_same_boot) = RunState::begin(&dir, &boot).unwrap();
+    assert!(
+        prior_same_boot.dirty(),
+        "same-boot restart after failed shutdown sync must be dirty, got {prior_same_boot:?}"
+    );
+    let (_, prior_reboot) = RunState::begin(&dir, "next-boot").unwrap();
+    assert!(
+        prior_reboot.dirty(),
+        "reboot after failed shutdown sync must be dirty, got {prior_reboot:?}"
+    );
+    stop_running(&mut c).await;
+}
+
+/// Review #5394 [BLOCKER] #2 regression:
+/// A dirty relaxed-mode returnee with a pending repair floor (`repair_pending`
+/// + `repair_floor` persisted under `synchronous=FULL`) must:
+/// 1. Refuse `RaftReq::DurableLog(true)` certification while repair is pending
+///    (`is_durable_log()` and `is_durable_log_on_disk()` stay `false`), and
+///    advertise `voter_frontier() == None` (`Ineligible`).
+/// 2. Across a second crash BEFORE catch-up completes, reload persisted
+///    `repair_pending == true` and `repair_floor == Some(F)` on restart, fail
+///    closed on leaderless rejoin, and continue enforcing `vote_floor >= F`
+///    (rejecting votes below `F`) until it actually catches up and
+///    `finish_dirty_repair()` fsyncs the WAL!
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pending_repair_floor_persists_across_durable_log_rpc_and_second_crash() {
+    let mut c = ready(7).await;
+    let f0 = write_file(&c, 1, "base").await;
+    c.converge().await;
+
+    // Save relaxed (`durable_log == false`) snapshots for all 7 hosts.
+    let mut saved = BTreeMap::new();
+    for i in 1..=7 {
+        c.stop(i).await;
+        saved.insert(i, c.save_disk(i));
+    }
+    let off = [6, 7];
+    let five = [1, 2, 3, 4, 5];
+    c.restart_many(&five).await;
+    c.eventually("five serving", Duration::from_secs(15), |c| {
+        five.iter()
+            .all(|&i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+
+    let leader = c.wait_leader().await;
+    let rest: Vec<u64> = five.iter().copied().filter(|&i| i != leader).collect();
+    let victim = rest[0];
+    // Commit newer entries on the remaining 4 voters while `victim` is down
+    // with its rolled-back relaxed disk.
+    c.power_loss(victim, Some(&saved[&victim])).await;
+    let f_new = write_file(&c, leader, "after-victim-rollback").await;
+    c.converge().await;
+    let target_floor = c
+        .node(leader)
+        .meta
+        .voter_frontier()
+        .expect("leader frontier");
+
+    // Start `victim`'s `MetaNode` in dirty-repair mode (`repair_pending = true`,
+    // `vote_floor = Some(target_floor)`) while isolated from all peers so it
+    // CANNOT catch up yet.
+    let cfg_v = c.node_config(victim);
+    let rpc_v = Rpc::bind(RpcConfig {
+        node: NodeId(victim),
+        cluster: cfg_v.cluster.name.clone(),
+        secret: b"testkit-secret".to_vec(),
+        listen: cfg_v.node.listen,
+        connect_timeout: Duration::from_millis(300),
+    })
+    .await
+    .unwrap();
+    for i in 1..=7 {
+        if i != victim {
+            rpc_v.filter().block(NodeId(i));
+        }
+    }
+    let mut mc = nest_raft::MetaNodeConfig::new(
+        NodeId(victim),
+        cfg_v.node.state_dir.clone(),
+        cfg_v.cluster.name.clone(),
+    );
+    mc.vote_floor = Some(target_floor);
+    mc.repair_pending = true;
+    let meta_v =
+        nest_raft::MetaNode::start(mc, rpc_v.clone(), Arc::new(|_: &nest_raft::SmEvent| {}))
+            .await
+            .unwrap();
+
+    // While repair is pending:
+    // - `is_repair_pending()` is true, `vote_floor()` == Some(target_floor),
+    //   `voter_frontier()` is None (never counted as a certified RunningVoter).
+    // - `set_durable_log(true)` (same path as `RaftReq::DurableLog(true)`)
+    //   MUST refuse to certify `durable_log = true` on disk!
+    assert!(meta_v.is_repair_pending());
+    assert_eq!(meta_v.vote_floor(), Some(target_floor));
+    assert_eq!(meta_v.voter_frontier(), None);
+    assert!(
+        meta_v.set_durable_log(true).await.is_err(),
+        "DurableLog(true) must not certify an incomplete repairing WAL"
+    );
+    assert!(!meta_v.is_durable_log());
+    assert!(
+        !nest_raft::log_store::LogStore::is_durable_log_on_disk(
+            &cfg_v.node.state_dir.join("raft.sqlite")
+        )
+        .unwrap(),
+        "raft.sqlite on disk must NOT report durable_log == true while repair is pending"
+    );
+    // `finish_dirty_repair()` must also fail closed while behind `target_floor`.
+    assert!(meta_v.finish_dirty_repair().await.is_err());
+
+    // Simulate a second crash BEFORE catch-up completes.
+    meta_v.shutdown().await;
+    rpc_v.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.power_loss(victim, None).await;
+
+    // Inspect disk after the second crash: persisted repair state MUST survive!
+    let raft_path = cfg_v.node.state_dir.join("raft.sqlite");
+    assert!(
+        !nest_raft::log_store::LogStore::is_durable_log_on_disk(&raft_path).unwrap(),
+        "second crash before repair completes must NOT see durable_log == true"
+    );
+    assert_eq!(
+        nest_raft::log_store::LogStore::repair_state_on_disk(&raft_path).unwrap(),
+        (true, Some(target_floor)),
+        "persisted repair_pending and repair_floor must survive second crash"
+    );
+
+    // Even if `victim` starts a fresh `MetaNode` with `vote_floor = None,
+    // repair_pending = false`, `MetaNode::start` reloads the persisted floor!
+    let rpc_v2 = Rpc::bind(RpcConfig {
+        node: NodeId(victim),
+        cluster: cfg_v.cluster.name.clone(),
+        secret: b"testkit-secret".to_vec(),
+        listen: cfg_v.node.listen,
+        connect_timeout: Duration::from_millis(300),
+    })
+    .await
+    .unwrap();
+    for i in 1..=7 {
+        if i != victim {
+            rpc_v2.filter().block(NodeId(i));
+        }
+    }
+    let mc2 = nest_raft::MetaNodeConfig::new(
+        NodeId(victim),
+        cfg_v.node.state_dir.clone(),
+        cfg_v.cluster.name.clone(),
+    );
+    let meta_v2 =
+        nest_raft::MetaNode::start(mc2, rpc_v2.clone(), Arc::new(|_: &nest_raft::SmEvent| {}))
+            .await
+            .unwrap();
+    assert!(meta_v2.is_repair_pending());
+    assert_eq!(meta_v2.vote_floor(), Some(target_floor));
+    assert!(!meta_v2.is_durable_log());
+    meta_v2.shutdown().await;
+    rpc_v2.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.power_loss(victim, None).await;
+
+    // Now restart `victim` normally against the live 4-voter cluster: it catches
+    // up, completes `finish_dirty_repair()`, clears `repair_pending`/`repair_floor`,
+    // and receives `durable_log = true` from the leader (since `off` are still off)!
+    tokio::time::timeout(Duration::from_secs(15), c.restart(victim))
+        .await
+        .expect("victim completes repair and rejoins live cluster");
+    c.eventually(
+        "victim caught up and durable",
+        Duration::from_secs(15),
+        |c| {
+            c.node(victim).data.caught_up()
+                && c.node(victim).data.lease_valid()
+                && !c.node(victim).meta.is_repair_pending()
+                && c.node(victim).meta.is_durable_log()
+        },
+    )
+    .await;
+    assert_eq!(
+        nest_raft::log_store::LogStore::repair_state_on_disk(&raft_path).unwrap(),
+        (false, None)
+    );
+    assert!(nest_raft::log_store::LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+    assert_eq!(read_all(&c, victim, f0).await, b"base");
+    assert_eq!(read_all(&c, victim, f_new).await, b"after-victim-rollback");
+    let _ = off;
+    stop_running(&mut c).await;
+}
+
+/// Review #5394 [IMPORTANT] #1 regression:
+/// Across successive re-founds (`I0 -> I1 -> I2`), `I0` advances to a high log
+/// index `N_0` before re-founding to `I1` (so `I1`'s `meta.sqlite` stores
+/// `refound_seed_applied = (I1, N_0)`). `I1` then runs at a LOWER index `N_1 <
+/// N_0`. When `A` is isolated at `N_1` while `B + C` advance `I1` to `N_1'`
+/// (with `N_1 < N_1' < N_0`), a stale re-found plan `P2` built from `A` MUST
+/// advertise `I1`'s actual `N_1` (NOT `I0`'s stale `N_0`), so `B` refuses `P2`
+/// via `under_way()` instead of falsely accepting `N_1' < N_0`! And a real
+/// `I1 -> I2` re-found records `I1`'s applied position as `I2`'s seed frontier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn successive_refounds_advertise_current_incarnation_applied_not_stale_parent_seed() {
+    let mut c = ready(3).await;
+    // Advance I0 to a high log index N_0 (> 25).
+    for k in 0..20 {
+        write_file(&c, 1, &format!("i0-file-{k}")).await;
+    }
+    c.converge().await;
+    // Outage #1: full re-found I0 -> I1. Partition before cutting so
+    // sequential power_loss calls cannot hand off leadership between hosts.
+    c.partition(&[1], &[2, 3]);
+    c.partition(&[2], &[3]);
+    for i in 1..=3 {
+        c.power_loss(i, None).await;
+    }
+    let n0 = (1..=3)
+        .filter_map(|i| {
+            nest_raft::seed::applied_log_id_of(&c.state_dir(i).join("meta.sqlite")).unwrap()
+        })
+        .max()
+        .unwrap();
+    assert!(n0.index() >= 25, "expected high I0 index, got {n0}");
+    c.heal();
+    tokio::time::timeout(Duration::from_secs(20), c.restart_many(&[1, 2, 3]))
+        .await
+        .expect("I0 -> I1 re-found succeeds");
+    c.eventually("I1 serving", Duration::from_secs(15), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    let inc1 = c.node(1).meta.incarnation().expect("I1 incarnation");
+    let f_i1_base = write_file(&c, 1, "i1-base").await;
+    c.converge().await;
+
+    // Confirm I1's meta.sqlite carries I0's high `n0` as `seed_applied_of`,
+    // while I1's own `applied_log_id` (`n1`) is strictly LOWER than `n0`!
+    let n1 = nest_raft::seed::applied_log_id_of(&c.state_dir(1).join("meta.sqlite"))
+        .unwrap()
+        .unwrap();
+    {
+        let conn = nest_meta::open_read(&c.state_dir(1).join("meta.sqlite")).unwrap();
+        assert_eq!(nest_raft::seed::seed_applied_of(&conn).unwrap(), Some(n0));
+    }
+    assert!(
+        n1.index() < n0.index(),
+        "I1 applied index ({n1}) must be strictly below I0 seed index ({n0})"
+    );
+
+    // Isolate A (1) at `n1`, while B (2) + C (3) advance I1 to `n1_newer`
+    // (still with index < n0.index()!).
+    c.partition(&[1], &[2, 3]);
+    let f_i1_newer = write_file(&c, 2, "i1-newer-on-bc").await;
+    c.eventually("C applied i1-newer-on-bc", Duration::from_secs(10), |c| {
+        c.lookup(3, FileId::ROOT, "i1-newer-on-bc").is_some()
+    })
+    .await;
+    // Power-cut all 3 hosts (isolating 2 from 3 first so no extra handoff
+    // entry lands between stops) and check what `Local::read` + `Hello` on A
+    // actually advertise when A commits a stale plan P2 out of I1: MUST be
+    // `n1`, NOT `n0`!
+    c.partition(&[2], &[3]);
+    c.power_loss(1, None).await;
+    c.power_loss(2, None).await;
+    c.power_loss(3, None).await;
+    c.heal();
+    let n1_newer = [2, 3]
+        .into_iter()
+        .filter_map(|i| {
+            nest_raft::seed::applied_log_id_of(&c.state_dir(i).join("meta.sqlite")).unwrap()
+        })
+        .max()
+        .unwrap();
+    assert!(n1_newer > n1 && n1_newer.index() < n0.index());
+
+    let cfg_a = c.node_config(1);
+    let (rs_a, prior_a) = RunState::begin(&cfg_a.node.state_dir, &c.boot_id(1)).unwrap();
+    let local_a = Local::read(&cfg_a.node.state_dir, &rs_a, prior_a.dirty(), NodeId(1)).unwrap();
+    assert_eq!(local_a.incarnation.as_deref(), Some(inc1.as_str()));
+    assert_eq!(local_a.applied_log_id, Some(n1));
+    assert_eq!(
+        local_a.plan_seed_applied, None,
+        "booting in I1 with no active plan must NOT inherit I0's seed_applied"
+    );
+
+    // Have A advertise a real committed P2 using `Hello::register` with
+    // `local_a.applied_log_id` + `local_a.plan_seed_applied` (exact `Node::start`
+    // wiring) and verify B (at `n1_newer < n0`) refuses stale P2!
+    let rpc_a = Rpc::bind(RpcConfig {
+        node: NodeId(1),
+        cluster: cfg_a.cluster.name.clone(),
+        secret: b"testkit-secret".to_vec(),
+        listen: cfg_a.node.listen,
+        connect_timeout: Duration::from_millis(300),
+    })
+    .await
+    .unwrap();
+    let parent_own = inc1.split_once('-').map_or(inc1.as_str(), |(o, _)| o);
+    let p2_stale = Plan {
+        id: format!("00000000000000p2-{parent_own}"),
+        coordinator: 1,
+        seed: 1,
+        participants: vec![1, 2],
+    };
+    let rs_a = rs_a.shared();
+    let _hello_a = Hello::register(
+        &rpc_a,
+        local_a.phase(),
+        local_a.incarnation.clone(),
+        local_a.refounds,
+        Some((&p2_stale, local_a.applied_log_id.map(LogPos::from_log_id))),
+        local_a.applied_log_id.map(LogPos::from_log_id),
+        Some(rs_a),
+    );
+    let adopt = tokio::time::timeout(Duration::from_secs(3), c.restart(2)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        adopt.is_err(),
+        "B at n1_newer ({n1_newer}) must refuse stale P2 seeded from A at n1 ({n1}), even though n1_newer < n0 ({n0})"
+    );
+    rpc_a.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Now perform a genuine second re-found `I1 -> I2` across all 3 hosts:
+    // B/C win seed selection (at `n1_newer`), both `i1-base` and
+    // `i1-newer-on-bc` survive, and `I2`'s `seed_applied_of` records `I1`'s
+    // `n1_newer` (NOT `I0`'s `n0`)!
+    tokio::time::timeout(Duration::from_secs(20), c.restart_many(&[1, 2, 3]))
+        .await
+        .expect("I1 -> I2 re-found succeeds");
+    c.eventually("I2 serving", Duration::from_secs(15), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    c.converge().await;
+    let inc2 = c.node(1).meta.incarnation().expect("I2 incarnation");
+    assert_ne!(inc2, inc1);
+    for i in 1..=3 {
+        assert_eq!(c.node(i).meta.incarnation().as_deref(), Some(inc2.as_str()));
+        assert_eq!(read_all(&c, i, f_i1_base).await, b"i1-base", "n{i}");
+        assert_eq!(read_all(&c, i, f_i1_newer).await, b"i1-newer-on-bc", "n{i}");
+        let conn = nest_meta::open_read(&c.state_dir(i).join("meta.sqlite")).unwrap();
+        assert_eq!(
+            nest_raft::seed::seed_applied_of(&conn).unwrap(),
+            Some(n1_newer),
+            "n{i}: I2 seed_applied_of must record I1's applied position {n1_newer}, not I0's {n0}"
+        );
+    }
+    stop_running(&mut c).await;
 }

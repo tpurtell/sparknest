@@ -35,6 +35,9 @@ pub struct LogStore {
     pub purged_next: Arc<AtomicU64>,
     pub(crate) log_tail: Arc<Mutex<Option<LogId>>>,
     durable_log: Arc<AtomicBool>,
+    durable_requested: Arc<AtomicBool>,
+    repair_pending: Arc<AtomicBool>,
+    repair_floor: Arc<Mutex<Option<LogId>>>,
     db: Arc<Mutex<Connection>>,
     _sync_fd: Arc<std::fs::File>,
     path: PathBuf,
@@ -154,8 +157,9 @@ impl LogStore {
     }
 
     /// Whether `raft.sqlite` on disk records that every acknowledged Raft log
-    /// append before shutdown/power loss was fsynced (`synchronous=FULL`),
-    /// proving no un-fsynced WAL rollback occurred (#1433).
+    /// append before shutdown/power loss was fsynced (`synchronous=FULL`) AND
+    /// no dirty-rejoin repair is pending, proving zero un-fsynced WAL rollback
+    /// (#1433 / Review #5394).
     pub fn is_durable_log_on_disk(path: &Path) -> rusqlite::Result<bool> {
         if !path.exists() {
             return Ok(false);
@@ -169,7 +173,32 @@ impl LogStore {
         if !has_state {
             return Ok(false);
         }
-        Ok(Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false))
+        let durable = Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false);
+        let repair_pending = Self::get_state::<bool>(&c, "repair_pending")?.unwrap_or(false);
+        let repair_floor: Option<LogId> =
+            Self::get_state::<Option<LogId>>(&c, "repair_floor")?.flatten();
+        Ok(durable && !repair_pending && repair_floor.is_none())
+    }
+
+    /// Durable dirty-rejoin repair state `(repair_pending, repair_floor)`
+    /// persisted in `raft.sqlite` under `PRAGMA synchronous = FULL` (#1433 /
+    /// Review #5394).
+    pub fn repair_state_on_disk(path: &Path) -> rusqlite::Result<(bool, Option<LogId>)> {
+        if !path.exists() {
+            return Ok((false, None));
+        }
+        let c = Connection::open(path)?;
+        let has_state: bool = c.query_row(
+            "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_state {
+            return Ok((false, None));
+        }
+        let repair_pending = Self::get_state::<bool>(&c, "repair_pending")?.unwrap_or(false);
+        let repair_floor = Self::get_state::<Option<LogId>>(&c, "repair_floor")?.flatten();
+        Ok((repair_pending || repair_floor.is_some(), repair_floor))
     }
 
     /// The fsynced Raft [`Vote`] (`save_vote`, always written under
@@ -238,7 +267,12 @@ impl LogStore {
         if Self::get_state::<u32>(&c, "raft_format")?.is_none() {
             Self::put_state(&c, "raft_format", &RAFT_FORMAT)?;
         }
-        let initial_durable = Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false);
+        let initial_repair_floor = Self::get_state::<Option<LogId>>(&c, "repair_floor")?.flatten();
+        let initial_repair_pending = Self::get_state::<bool>(&c, "repair_pending")?
+            .unwrap_or(false)
+            || initial_repair_floor.is_some();
+        let initial_durable =
+            !initial_repair_pending && Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false);
         if initial_durable {
             c.pragma_update(None, "synchronous", "FULL")?;
         }
@@ -249,6 +283,9 @@ impl LogStore {
         let db = Arc::new(Mutex::new(c));
         let mem = Arc::new(Mutex::new(MemLog::default()));
         let durable_log = Arc::new(AtomicBool::new(initial_durable));
+        let durable_requested = Arc::new(AtomicBool::new(initial_durable));
+        let repair_pending = Arc::new(AtomicBool::new(initial_repair_pending));
+        let repair_floor = Arc::new(Mutex::new(initial_repair_floor));
         role.attach_log(LogDb {
             db: db.clone(),
             sync_fd: sync_fd.clone(),
@@ -256,12 +293,16 @@ impl LogStore {
             ckpt: ckpt.clone(),
             mem: mem.clone(),
             durable_log: durable_log.clone(),
+            durable_requested: durable_requested.clone(),
         });
         Ok(LogStore {
             node,
             purged_next: Arc::new(AtomicU64::new(next)),
             log_tail: Arc::new(Mutex::new(initial_tail)),
             durable_log,
+            durable_requested,
+            repair_pending,
+            repair_floor,
             db,
             _sync_fd: sync_fd,
             path: path.to_path_buf(),
@@ -274,7 +315,132 @@ impl LogStore {
     /// Whether voter Raft log appends on this store are currently fsynced
     /// (`synchronous=FULL`) with durable on-disk proof (`durable_log = true`).
     pub fn is_durable_log(&self) -> bool {
-        self.durable_log.load(Ordering::Acquire)
+        self.durable_log.load(Ordering::Acquire) && !self.repair_pending.load(Ordering::Acquire)
+    }
+
+    /// Whether this voter entered dirty rejoin and has not yet completed
+    /// catch-up + WAL fsync through its repair frontier (#1433 / Review #5394).
+    pub fn is_repair_pending(&self) -> bool {
+        self.repair_pending.load(Ordering::Acquire)
+    }
+
+    /// The persisted dirty-rejoin repair floor, if any (#1433 / Review #5394).
+    pub fn persisted_repair_floor(&self) -> Option<LogId> {
+        *self.repair_floor.lock()
+    }
+
+    /// Durably record that this dirty voter is repairing its Raft log (and
+    /// merge any required `floor` monotonically) under `PRAGMA synchronous =
+    /// FULL` BEFORE `Raft::new` starts, clearing any `durable_log` flag so a
+    /// subsequent crash before catch-up completes can never falsely certify an
+    /// incomplete WAL (#1433 / Review #5394).
+    pub async fn begin_dirty_repair(&self, floor: Option<LogId>) -> io::Result<Option<LogId>> {
+        let _guard = self.role.transition.read().await;
+        if self.role.is_learner() {
+            return Ok(None);
+        }
+        let durable_log = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
+        let repair_pending = self.repair_pending.clone();
+        let repair_floor = self.repair_floor.clone();
+        self.blocking(move |c| {
+            let effective = match (*repair_floor.lock(), floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            c.pragma_update(None, "synchronous", "FULL")?;
+            let tx = c.transaction()?;
+            Self::put_state(&tx, "durable_log", &false)?;
+            Self::put_state(&tx, "repair_pending", &true)?;
+            Self::put_state(&tx, "repair_floor", &effective)?;
+            tx.commit()?;
+            durable_log.store(false, Ordering::Release);
+            repair_pending.store(true, Ordering::Release);
+            *repair_floor.lock() = effective;
+            if !durable_requested.load(Ordering::Acquire) {
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            Ok(effective)
+        })
+        .await
+    }
+
+    /// Fsync the Raft WAL up through `floor` under `synchronous = FULL` and
+    /// clear the persisted `repair_floor` once local state has caught up to
+    /// `floor` (leaving `repair_pending = true` until full recovery catch-up
+    /// finishes, #1433 / Review #5394).
+    pub async fn clear_repair_floor(&self, floor: LogId) -> io::Result<()> {
+        let _guard = self.role.transition.read().await;
+        if self.role.is_learner() {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let durable_log = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
+        let repair_floor = self.repair_floor.clone();
+        self.blocking(move |c| {
+            let cur = *repair_floor.lock();
+            if cur.is_some_and(|f| f > floor) {
+                return Ok(());
+            }
+            c.pragma_update(None, "synchronous", "FULL")?;
+            crate::checkpoint::sync_wal(&path).map_err(|e| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                    Some(e.to_string()),
+                )
+            })?;
+            Self::put_state(c, "repair_floor", &None::<LogId>)?;
+            *repair_floor.lock() = None;
+            if !durable_log.load(Ordering::Acquire) && !durable_requested.load(Ordering::Acquire) {
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Complete dirty-rejoin Raft repair after leader read-barrier catch-up:
+    /// fsync the entire repaired WAL under `PRAGMA synchronous = FULL`, clear
+    /// `repair_pending` and `repair_floor`, and (if the leader has requested
+    /// `durable_log`) certify `durable_log = true` atomically (#1433 / Review
+    /// #5394).
+    pub async fn complete_repair(&self) -> io::Result<()> {
+        let _guard = self.role.transition.read().await;
+        if self.role.is_learner() {
+            return Ok(());
+        }
+        if !self.repair_pending.load(Ordering::Acquire) && self.repair_floor.lock().is_none() {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let durable_log = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
+        let repair_pending = self.repair_pending.clone();
+        let repair_floor = self.repair_floor.clone();
+        self.blocking(move |c| {
+            c.pragma_update(None, "synchronous", "FULL")?;
+            crate::checkpoint::sync_wal(&path).map_err(|e| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                    Some(e.to_string()),
+                )
+            })?;
+            let certify = durable_requested.load(Ordering::Acquire);
+            let tx = c.transaction()?;
+            Self::put_state(&tx, "repair_floor", &None::<LogId>)?;
+            Self::put_state(&tx, "repair_pending", &false)?;
+            Self::put_state(&tx, "durable_log", &certify)?;
+            tx.commit()?;
+            *repair_floor.lock() = None;
+            repair_pending.store(false, Ordering::Release);
+            durable_log.store(certify, Ordering::Release);
+            if !certify {
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Switch voter `raft.sqlite` between relaxed ADR-026 durability
@@ -282,11 +448,18 @@ impl LogStore {
     /// Raft log appends (`synchronous=FULL`, `durable_log = true`, #1433).
     ///
     /// Ordering invariants (all under `db.lock()`):
-    /// - Entering `enabled == true`: fsync the existing WAL (`sync_wal`) and
-    ///   persist `durable_log = true` under `synchronous=FULL`, then keep
-    ///   `synchronous=FULL` for all subsequent voter appends. Thus a disk with
-    ///   `durable_log == true` after power loss has suffered zero Raft log
-    ///   rollback (both before and after the transition).
+    /// - While `repair_pending` is true (a dirty relaxed-mode returnee has not
+    ///   yet completed catch-up), `enabled == true` records the request and
+    ///   enables `synchronous=FULL` for incoming catch-up appends, but REFUSES
+    ///   to persist `durable_log = true` (returning an error so the leader
+    ///   retries) until [`Self::complete_repair`] proves the full WAL is caught
+    ///   up and fsynced (Review #5394 [BLOCKER] #2).
+    /// - Entering `enabled == true` (when not repairing): fsync the existing
+    ///   WAL (`sync_wal`) and persist `durable_log = true` under
+    ///   `synchronous=FULL`, then keep `synchronous=FULL` for all subsequent
+    ///   voter appends. Thus a disk with `durable_log == true` after power loss
+    ///   has suffered zero Raft log rollback (both before and after the
+    ///   transition).
     /// - Leaving `enabled == false`: persist `durable_log = false` under
     ///   `synchronous=FULL` BEFORE lowering SQLite back to `synchronous=NORMAL`
     ///   so any subsequent relaxed append can never appear beside
@@ -297,17 +470,23 @@ impl LogStore {
         if self.role.is_learner() {
             return Ok(());
         }
-        if self.durable_log.load(Ordering::Acquire) == enabled {
-            return Ok(());
-        }
         let path = self.path.clone();
         let durable_log = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
+        let repair_pending = self.repair_pending.clone();
         self.blocking(move |c| {
-            if durable_log.load(Ordering::Acquire) == enabled {
-                return Ok(());
-            }
-            c.pragma_update(None, "synchronous", "FULL")?;
+            durable_requested.store(enabled, Ordering::Release);
             if enabled {
+                c.pragma_update(None, "synchronous", "FULL")?;
+                if repair_pending.load(Ordering::Acquire) {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some("recovery repair pending; deferring durable_log certification".into()),
+                    ));
+                }
+                if durable_log.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 crate::checkpoint::sync_wal(&path).map_err(|e| {
                     rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
@@ -317,8 +496,11 @@ impl LogStore {
                 Self::put_state(c, "durable_log", &true)?;
                 durable_log.store(true, Ordering::Release);
             } else {
-                Self::put_state(c, "durable_log", &false)?;
-                durable_log.store(false, Ordering::Release);
+                if durable_log.load(Ordering::Acquire) {
+                    c.pragma_update(None, "synchronous", "FULL")?;
+                    Self::put_state(c, "durable_log", &false)?;
+                    durable_log.store(false, Ordering::Release);
+                }
                 c.pragma_update(None, "synchronous", "NORMAL")?;
             }
             Ok(())
@@ -499,6 +681,7 @@ impl LogStore {
 
     async fn strict_save_vote(&self, v: Vote) -> io::Result<()> {
         let durable = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -514,7 +697,7 @@ impl LogStore {
             }
             c.pragma_update(None, "synchronous", "FULL")?;
             let r = Self::put_state(c, "vote", &v);
-            if !durable.load(Ordering::Acquire) {
+            if !durable.load(Ordering::Acquire) && !durable_requested.load(Ordering::Acquire) {
                 c.pragma_update(None, "synchronous", "NORMAL")?;
             }
             r
@@ -1091,6 +1274,75 @@ mod tests {
             LogStore::last_log_id(&raft_path).unwrap(),
             Some(e1.log_id),
             "purged log falls back to last_purged"
+        );
+    }
+
+    /// Review #5394 [BLOCKER] #2: pending dirty-rejoin repair floor persists
+    /// durably across restarts, blocks `DurableLog(true)` from certifying an
+    /// incomplete WAL, and certifies `durable_log = true` only after
+    /// `complete_repair()` fsyncs the repaired WAL.
+    #[tokio::test]
+    async fn dirty_repair_blocks_durable_log_certification_and_persists_floor_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let raft_path = dir.path().join("raft.sqlite");
+        let floor = LogId::new(*Vote::new_committed(5, 7).leader_id(), 101);
+        let lower_floor = LogId::new(*Vote::new_committed(5, 1).leader_id(), 102);
+
+        let store = LogStore::open(&raft_path, nest_types::NodeId(2)).unwrap();
+        assert_eq!(
+            store.begin_dirty_repair(Some(floor)).await.unwrap(),
+            Some(floor)
+        );
+        assert!(store.is_repair_pending());
+        assert!(!store.is_durable_log());
+        assert!(!LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        assert_eq!(
+            LogStore::repair_state_on_disk(&raft_path).unwrap(),
+            (true, Some(floor))
+        );
+
+        // `DurableLog(true)` while repairing enables synchronous=FULL for
+        // incoming appends, refuses to certify durable_log = true, and returns
+        // an error so the leader retries.
+        assert!(store.set_durable_log(true).await.is_err());
+        assert!(!store.is_durable_log());
+        assert!(!LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        let sync_level: i64 = store
+            .db
+            .lock()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_level, 2);
+
+        // Crash / reopen: persisted repair_pending + repair_floor survive and
+        // cannot be downgraded by a lower floor.
+        drop(store);
+        assert!(!LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        assert_eq!(
+            LogStore::repair_state_on_disk(&raft_path).unwrap(),
+            (true, Some(floor))
+        );
+        let store = LogStore::open(&raft_path, nest_types::NodeId(2)).unwrap();
+        assert!(store.is_repair_pending());
+        assert!(!store.is_durable_log());
+        assert_eq!(store.persisted_repair_floor(), Some(floor));
+        assert_eq!(
+            store.begin_dirty_repair(Some(lower_floor)).await.unwrap(),
+            Some(floor),
+            "repair floor must remain monotonic across restarts"
+        );
+        assert!(store.set_durable_log(true).await.is_err());
+
+        // Completing repair fsyncs WAL, clears repair_pending + repair_floor,
+        // and atomically certifies durable_log = true because it was requested.
+        store.complete_repair().await.unwrap();
+        assert!(!store.is_repair_pending());
+        assert_eq!(store.persisted_repair_floor(), None);
+        assert!(store.is_durable_log());
+        assert!(LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        assert_eq!(
+            LogStore::repair_state_on_disk(&raft_path).unwrap(),
+            (false, None)
         );
     }
 }

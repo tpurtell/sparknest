@@ -417,9 +417,10 @@ impl MetaNode {
             .await;
     }
 
-    /// Shut down Raft, stop background checkpointers, and durably flush both
-    /// `meta.sqlite` (first) and `raft.sqlite` (second) on voters and learners
-    /// alike. Returns `true` iff the final durability flush succeeded.
+    /// Shut down Raft, hand off leadership, stop background checkpointers, and
+    /// durably flush both `meta.sqlite` (first) and `raft.sqlite` (second) on
+    /// voters and learners alike. Returns `true` iff the final durability flush
+    /// succeeded (safe to record a clean shutdown; `#1433`, `#1599`, `#1680`).
     pub async fn shutdown(&self) -> bool {
         self.lead.stopping.store(true, Ordering::Relaxed);
         let budget = self.cfg.handoff.shutdown_wait + Duration::from_millis(500);

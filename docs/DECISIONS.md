@@ -4807,8 +4807,16 @@ Neither side counted the other, leaving five up voters permanently stuck
    all voter appends until all committed voters stay healthy continuously for
    `10 * election_max_ms` (when `durable_log = false` is fsynced under `FULL`
    *before* lowering back to `NORMAL`). Orderly voter shutdown also fsyncs
-   `raft.sqlite`. Thus any voter with `!dirty || durable_log` has durable
-   proof of zero Raft log rollback.
+   `raft.sqlite`; if that flush fails, `Node::shutdown` retains a dirty
+   recovery marker (`RunState::mark_dirty`) instead of recording `end_clean()`.
+   Dirty relaxed-mode voters entering normal rejoin durably persist
+   `repair_pending = true` and their monotonic `repair_floor` in `raft.sqlite`
+   under `synchronous=FULL` before Raft starts; while repair is pending they
+   advertise `RejoinState::Ineligible`, refuse `RaftReq::DurableLog(true)`
+   certification (enabling `FULL` for incoming appends without persisting
+   `durable_log = true`), and reload the persisted repair state across a
+   second crash until `MetaNode::finish_dirty_repair` verifies catch-up and
+   fsyncs the full repaired WAL under `FULL`.
 2. **Intact committed-voter rejoin without a leader.** A returning configured
    voter may rejoin via `Outcome::Normal` without a confirmed `live` leader
    only when ALL of the following hold:
@@ -4819,7 +4827,8 @@ Neither side counted the other, leaving five up voters permanently stuck
      excluding uncommitted learner→voter promotions and stale voter configs),
    - `!local.set_aside` (excluding `Exit::LeftBehind` hosts with intact disk
      files), `plan.is_none()`, and `!local.rejoin_fenced`,
-   - durable Raft log proof (`!local.dirty || local.durable_log`), failing
+   - durable Raft log proof (`!local.repair_pending && local.repair_floor.is_none()
+     && (!local.dirty || local.durable_log)`), failing
      closed on dirty relaxed-mode voters when no leader is running; or, if a
      running `RunningVoter` currently leads in the exact committed
      `(term, node_id)` already fsynced to `raft.sqlite` (`save_vote`, always
@@ -4843,10 +4852,14 @@ Neither side counted the other, leaving five up voters permanently stuck
    `rejoin_state` so returning peers never deadlock on stale metadata.
    `Hello::try_leave_for_normal()` atomically checks `!proposing && !committed
    && accepted.is_none() && fenced_incarnation != Some(incarnation)` and closes
-   `open = false`. As a second layer, seeds persist and advertise their
-   parent-incarnation applied `LogPos` (`RejoinState::Refounding(Some(pos))`),
-   and `under_way()` refuses any committed plan whose seed lags local applied
-   metadata on the parent incarnation.
+   `open = false`. As a second layer, seeds bind their persisted
+   parent-incarnation applied `LogPos` strictly to `plan.id`
+   (`PlanSeedApplied` + `refound_seed_applied` keyed by `refound_id`, using
+   current `applied_log_id` for brand-new plans so successive re-founds
+   `I0 -> I1 -> I2` never inherit a stale parent's seed position) and
+   advertise it in `RejoinState::Refounding(Some(pos))`; `under_way()` refuses
+   any committed plan whose seed lags local applied metadata on the parent
+   incarnation.
 4. **Full OpenRaft `LogId` `(term, node_id, index)` and fail-closed
    `RejoinState`.** OpenRaft `0.10.0-alpha.35` (`leader_id_adv`) totally orders
    `LogId` by `(term, node_id, index)`, not `(term, index)`. `HELLO Info`

@@ -89,6 +89,7 @@ struct HookState {
     raft_write_delay_us: AtomicU64,
     meta_write_delay_us: AtomicU64,
     fail_checkpoint: AtomicBool,
+    fail_shutdown_sync: AtomicBool,
     counters: Counters,
     events: Mutex<Vec<HookEvent>>,
     observer: Mutex<Option<EventObserver>>,
@@ -114,6 +115,7 @@ impl HookGuard {
             raft_write_delay_us: AtomicU64::new(0),
             meta_write_delay_us: AtomicU64::new(0),
             fail_checkpoint: AtomicBool::new(false),
+            fail_shutdown_sync: AtomicBool::new(false),
             counters: Counters::default(),
             events: Mutex::new(Vec::new()),
             observer: Mutex::new(None),
@@ -154,6 +156,12 @@ impl HookGuard {
     /// even when SQLite's in-process `pUnused` pool holds an `O_RDWR` fd).
     pub fn set_checkpoint_fail(&self, fail: bool) {
         self.state.fail_checkpoint.store(fail, Ordering::Release);
+    }
+
+    /// Force orderly-shutdown Raft/meta flush & fsync on matching databases to
+    /// fail with a synthetic I/O error (#1433 / Review #5394).
+    pub fn set_shutdown_sync_fail(&self, fail: bool) {
+        self.state.fail_shutdown_sync.store(fail, Ordering::Release);
     }
 
     pub fn stats(&self) -> Stats {
@@ -339,4 +347,10 @@ pub(crate) fn should_fail_checkpoint(path: &Path) -> bool {
     find_matching(path)
         .iter()
         .any(|h| h.fail_checkpoint.load(Ordering::Acquire))
+}
+
+pub(crate) fn should_fail_shutdown_sync(path: &Path) -> bool {
+    find_matching(path)
+        .iter()
+        .any(|h| h.fail_shutdown_sync.load(Ordering::Acquire))
 }

@@ -254,7 +254,11 @@ struct State {
     /// that incarnation and MUST NOT rejoin it without a confirmed live
     /// majority (#1433).
     fenced_incarnation: Option<Option<String>>,
-    /// Parent-incarnation applied frontier of the committed plan's seed.
+    /// Current incarnation's local applied [`LogPos`] from `meta.sqlite`
+    /// (used when committing a brand-new re-found plan seeded from this host,
+    /// #1433 / Review #5394).
+    local_applied: Option<LogPos>,
+    /// Parent-incarnation applied frontier of the active committed plan's seed.
     seed_applied: Option<LogPos>,
     /// Local effective [`LogPos`] when this recovering host is an intact,
     /// committed, unfenced, durable-log voter eligible for leaderless rejoin.
@@ -280,16 +284,16 @@ fn expire_accepted(st: &mut State) {
 }
 
 impl Hello {
-    /// `mine`: the plan this seed host was carrying out when it ended. The
-    /// others must hear of it with the first answer, or they could agree on
-    /// another one.
+    /// `mine`: the plan (and its parent-incarnation seed applied position) this
+    /// seed host was carrying out when it ended. The others must hear of it
+    /// with the first answer, or they could agree on another one.
     pub fn register(
         rpc: &Rpc,
         phase: Phase,
         incarnation: Option<String>,
         refounds: u64,
-        mine: Option<&Plan>,
-        seed_applied: Option<LogPos>,
+        mine: Option<(&Plan, Option<LogPos>)>,
+        local_applied: Option<LogPos>,
         runstate: Option<Arc<Mutex<RunState>>>,
     ) -> Hello {
         let fenced_incarnation = runstate.as_ref().and_then(|rs| {
@@ -302,13 +306,14 @@ impl Hello {
                 phase,
                 incarnation,
                 refounds: Some(refounds),
-                accepted: mine.map(|p| (p.clone(), Instant::now())),
+                accepted: mine.map(|(p, _)| (p.clone(), Instant::now())),
                 committed: mine.is_some(),
                 seed: None,
                 open: false,
                 proposing: false,
                 fenced_incarnation,
-                seed_applied,
+                local_applied,
+                seed_applied: mine.and_then(|(_, pos)| pos),
                 intact_rejoin_log: None,
                 meta: None,
             })),
@@ -509,6 +514,7 @@ impl Handler for Hello {
                     let mut st = me.st.lock();
                     if st.accepted.as_ref().is_some_and(|(p, _)| p.id == id) {
                         st.committed = true;
+                        st.seed_applied = st.seed_applied.or(st.local_applied);
                         HelloResp::Ok
                     } else {
                         HelloResp::Refused("not accepted".into())
@@ -623,8 +629,15 @@ pub struct Local {
     pub raft_log: Option<nest_raft::LogId>,
     /// Whether `raft.sqlite` on disk carries durable proof (`durable_log = true`)
     /// that all acknowledged appends before shutdown/power loss were fsynced
-    /// (`synchronous=FULL`), guaranteeing zero WAL rollback (#1433).
+    /// (`synchronous=FULL`) and no dirty-rejoin repair is pending (#1433).
     pub durable_log: bool,
+    /// Whether `raft.sqlite` on disk still has an incomplete dirty-rejoin
+    /// repair pending (`repair_pending = true` or `repair_floor.is_some()`,
+    /// #1433 / Review #5394).
+    pub repair_pending: bool,
+    /// Persisted dirty-rejoin repair floor from `raft.sqlite`, if any
+    /// (#1433 / Review #5394).
+    pub repair_floor: Option<nest_raft::LogId>,
     /// Fsynced Raft vote (`save_vote`, always `PRAGMA synchronous = FULL`) in
     /// `raft.sqlite`, when `disk == Found::Current`.
     pub saved_vote: Option<nest_raft::Vote>,
@@ -635,9 +648,10 @@ pub struct Local {
     /// Whether this node is a committed voter in `meta.sqlite`'s persisted Raft
     /// `membership` row of `RAFT_FORMAT` (#1433).
     pub committed_voter: bool,
-    /// Parent-incarnation applied frontier recorded inside a re-found seed
-    /// `meta.sqlite` (or in `run.json`), if any (#1433).
-    pub seed_applied: Option<LogPos>,
+    /// Parent-incarnation applied frontier bound strictly to the active
+    /// `run.plan()` (if any), never inherited from a completed earlier re-found
+    /// (#1433 / Review #5394).
+    pub plan_seed_applied: Option<LogPos>,
     pub incarnation: Option<String>,
     /// See [`Info::refounds`].
     pub refounds: u64,
@@ -663,15 +677,21 @@ impl Local {
     pub fn read(dir: &Path, run: &RunState, dirty: bool, node: NodeId) -> anyhow::Result<Local> {
         let raft_path = dir.join("raft.sqlite");
         let disk = LogStore::probe(&raft_path, node).context("inspecting raft.sqlite")?;
-        let (raft_log, durable_log, saved_vote) = if disk == Found::Current {
+        let (raft_log, durable_log, repair_pending, repair_floor, saved_vote) = if disk
+            == Found::Current
+        {
+            let (repair_pending, repair_floor) = LogStore::repair_state_on_disk(&raft_path)
+                .context("reading raft.sqlite repair state")?;
             (
                 LogStore::last_log_id(&raft_path).context("reading raft.sqlite log position")?,
                 LogStore::is_durable_log_on_disk(&raft_path)
                     .context("reading raft.sqlite durable_log flag")?,
+                repair_pending,
+                repair_floor,
                 LogStore::saved_vote(&raft_path).context("reading raft.sqlite saved vote")?,
             )
         } else {
-            (None, false, None)
+            (None, false, false, None, None)
         };
         let meta = dir.join("meta.sqlite");
         let applied_log_id = nest_raft::seed::applied_log_id_of(&meta)?;
@@ -687,20 +707,35 @@ impl Local {
             None => (0, vec![], false, None),
         };
         let inc = incarnation(dir)?;
-        let seed_applied = meta_seed_applied
-            .or_else(|| run.seed_applied().map(LogPos::from_tuple))
-            .or_else(|| applied_log_id.map(LogPos::from_log_id));
+        // Bind `plan_seed_applied` strictly to an active `run.plan()`:
+        // - When `plan` is already installed (`inc == Some(p.id)`), read
+        //   `meta_seed_applied` (already keyed by `p.id`) or `run.seed_applied_for(p.id)`.
+        // - When still on the parent incarnation before installing `p`, use
+        //   `run.seed_applied_for(p.id)` or the current incarnation's `applied_log_id`.
+        // - When no plan is active (`run.plan().is_none()`), leave `None` so
+        //   a subsequent re-found never inherits a prior re-found's seed position.
+        let plan_seed_applied = run.plan().and_then(|p| {
+            if inc.as_deref() == Some(p.id.as_str()) {
+                meta_seed_applied.or_else(|| run.seed_applied_for(&p.id).map(LogPos::from_tuple))
+            } else {
+                run.seed_applied_for(&p.id)
+                    .map(LogPos::from_tuple)
+                    .or_else(|| applied_log_id.map(LogPos::from_log_id))
+            }
+        });
         let rejoin_fenced = run.is_rejoin_fenced(inc.as_deref());
         Ok(Local {
             dirty,
             disk,
             raft_log,
             durable_log,
+            repair_pending,
+            repair_floor,
             saved_vote,
             applied,
             applied_log_id,
             committed_voter,
-            seed_applied,
+            plan_seed_applied,
             incarnation: inc,
             refounds,
             learners,
@@ -745,10 +780,22 @@ pub enum Outcome {
 
 fn vote_floor_for(local: &Local, max_frontier: Option<LogPos>) -> Option<nest_raft::LogId> {
     let max_id = max_frontier.map(LogPos::to_log_id);
-    if local.dirty && max_id > local.effective_log() {
-        max_id
-    } else {
-        None
+    let persisted = local.repair_floor;
+    if !local.dirty && persisted.is_none() {
+        return None;
+    }
+    let candidate = match (max_id, persisted) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let effective = local.effective_log();
+    match (effective, candidate) {
+        (Some(cur), Some(floor)) if cur < floor => Some(floor),
+        (None, Some(floor)) => Some(floor),
+        // Keep enforcing an unfinished persisted `repair_floor` until
+        // `clear_repair_floor` / `complete_repair` durably fsyncs past it.
+        (_, Some(_)) if persisted.is_some() => persisted,
+        _ => None,
     }
 }
 
@@ -1030,6 +1077,8 @@ pub async fn decide(
     // State started anew in a recovery counts once the group has filled it.
     let settled = local.disk == Found::Current
         && !local.dirty
+        && !local.repair_pending
+        && local.repair_floor.is_none()
         && plan.is_none()
         && (!local.set_aside || local.applied.is_some());
     if fresh || peers.is_empty() {
@@ -1063,7 +1112,10 @@ pub async fn decide(
     // guaranteeing this voter never silently rolled back an acknowledged append
     // even if another survivor holding a committed suffix is partitioned,
     // delayed on HELLO, or running a pre-#1433 build (#1433 / Review #5388).
-    let can_leaderless_rejoin = intact_voter && (!local.dirty || local.durable_log);
+    let can_leaderless_rejoin = intact_voter
+        && !local.repair_pending
+        && local.repair_floor.is_none()
+        && (!local.dirty || local.durable_log);
     let intact_rejoin_log = can_leaderless_rejoin
         .then(|| local.effective_log().map(LogPos::from_log_id))
         .flatten();
@@ -1102,7 +1154,7 @@ pub async fn decide(
         here.retain(|_, i| matches!(i.phase, Phase::Recovering { .. }));
         share_counts(&mut here);
         if let Some((p, seed_applied)) = mine
-            .map(|p| (p, local.seed_applied))
+            .map(|p| (p, local.plan_seed_applied))
             .or_else(|| under_way(&infos, me, local))
         {
             tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
@@ -1245,7 +1297,7 @@ pub async fn decide(
                 let seed = choose_seed(&here).unwrap_or(me);
                 let of_seed = here.get(&seed).and_then(|i| i.incarnation.as_deref());
                 let seed_applied = if seed == me {
-                    local.seed_applied
+                    local.applied_log_id.map(LogPos::from_log_id)
                 } else {
                     here.get(&seed).and_then(|i| match i.rejoin_state {
                         RejoinState::RecoveringVoter(pos) => Some(pos),
@@ -1376,7 +1428,7 @@ async fn propose(
         let mut st = hello.st.lock();
         st.fenced_incarnation = Some(inc);
         st.seed_applied = if plan.seed == plan.coordinator {
-            seed_applied.or(st.seed_applied)
+            seed_applied.or(st.local_applied)
         } else {
             seed_applied
         };
@@ -1874,11 +1926,13 @@ mod tests {
             disk: Found::Current,
             raft_log: raft_log.map(LogPos::to_log_id),
             durable_log,
+            repair_pending: false,
+            repair_floor: None,
             saved_vote: None,
             applied: applied.map(|p| (p.term, p.index)),
             applied_log_id: applied.map(LogPos::to_log_id),
             committed_voter,
-            seed_applied: applied,
+            plan_seed_applied: None,
             incarnation: None,
             refounds: 0,
             learners: vec![],
@@ -2645,5 +2699,114 @@ mod tests {
         for r in rpcs {
             r.shutdown();
         }
+    }
+
+    /// Review #5394 [IMPORTANT] #1: across successive re-founds (`I0 -> I1 -> I2`),
+    /// `Local::read` and `Hello` must advertise `I1`'s actual `applied_log_id`
+    /// when starting `I2`, NEVER `I0`'s stale `refound_seed_applied` stored in
+    /// `I1`'s `meta.sqlite`.
+    #[tokio::test]
+    async fn successive_refounds_do_not_inherit_stale_parent_seed_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_i0 = dir.path().join("meta-i0.sqlite");
+        {
+            let c = nest_meta::open_write(&meta_i0).unwrap();
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('last_applied', ?1)",
+                rusqlite::params![nest_rpc::encode(&Some((1u64, 1u64, 100u64))).unwrap()],
+            )
+            .unwrap();
+        }
+        // Build I1 seed from I0 (last_applied = (1, 1, 100)), install as meta.sqlite,
+        // then advance I1 to (1, 1, 20) (lower index than I0's 100!).
+        let seed_i1 = dir.path().join("seed-i1.sqlite");
+        let inc1 = "1111111111111111-";
+        nest_raft::seed::build(&meta_i0, &seed_i1, inc1).unwrap();
+        std::fs::copy(&seed_i1, dir.path().join("meta.sqlite")).unwrap();
+        {
+            let c = nest_meta::open_write(&dir.path().join("meta.sqlite")).unwrap();
+            assert_eq!(
+                nest_raft::seed::seed_applied_of(&c).unwrap(),
+                Some(lid(1, 1, 100)),
+                "I1 meta.sqlite records I0's seed applied position"
+            );
+            c.execute(
+                "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('last_applied', ?1)",
+                rusqlite::params![nest_rpc::encode(&Some((1u64, 1u64, 20u64))).unwrap()],
+            )
+            .unwrap();
+        }
+
+        // Booting in I1 with no active plan: `plan_seed_applied` MUST be None
+        // (must NOT inherit I0's (1, 1, 100)), while `applied_log_id` is I1's (1, 1, 20).
+        let (rs, _) = RunState::begin(dir.path(), "boot-1").unwrap();
+        let local = Local::read(dir.path(), &rs, true, NodeId(1)).unwrap();
+        assert_eq!(local.incarnation.as_deref(), Some(inc1));
+        assert_eq!(local.applied_log_id, Some(lid(1, 1, 20)));
+        assert_eq!(local.plan_seed_applied, None);
+
+        // Committing a brand-new plan P2 out of I1 must advertise I1's (1, 1, 20)!
+        let rpc = Rpc::bind(nest_rpc::RpcConfig {
+            node: NodeId(1),
+            cluster: "succ".into(),
+            secret: b"test".to_vec(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        let rs = Arc::new(Mutex::new(rs));
+        let hello = Hello::register(
+            &rpc,
+            local.phase(),
+            local.incarnation.clone(),
+            local.refounds,
+            None,
+            local.applied_log_id.map(LogPos::from_log_id),
+            Some(rs.clone()),
+        );
+        hello.open_recovery(None);
+        let p2 = Plan {
+            id: format!("2222222222222222-{}", own(Some(inc1))),
+            coordinator: 2,
+            seed: 1,
+            participants: vec![1, 2],
+        };
+        let r_prop = hello
+            .call(
+                NodeId(2),
+                nest_rpc::encode(&HelloReq::Propose(p2.clone()))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            nest_rpc::decode::<HelloResp>(&r_prop).unwrap(),
+            HelloResp::Ok
+        ));
+        let r_commit = hello
+            .call(
+                NodeId(2),
+                nest_rpc::encode(&HelloReq::Commit(p2.id.clone()))
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            nest_rpc::decode::<HelloResp>(&r_commit).unwrap(),
+            HelloResp::Ok
+        ));
+        assert_eq!(
+            hello.info().rejoin_state,
+            RejoinState::Refounding(Some(pos(1, 1, 20))),
+            "committed P2 must advertise I1's (1, 1, 20), NOT I0's stale (1, 1, 100)"
+        );
+        rpc.shutdown();
     }
 }

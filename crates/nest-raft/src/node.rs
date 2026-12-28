@@ -60,6 +60,11 @@ pub struct MetaNodeConfig {
     /// returning dirty voter will vote for (and below which it will not
     /// campaign) until its own Raft state catches up to that frontier (#1433).
     pub vote_floor: Option<crate::LogId>,
+    /// True when a dirty relaxed-mode voter enters normal rejoin and has not
+    /// yet caught up + fsynced its Raft WAL. Persisted durably in `raft.sqlite`
+    /// so `RaftReq::DurableLog(true)` cannot certify an incomplete WAL across
+    /// a second crash (#1433 / Review #5394).
+    pub repair_pending: bool,
 }
 
 impl MetaNodeConfig {
@@ -79,6 +84,7 @@ impl MetaNodeConfig {
             handoff: HandoffConfig::default(),
             checkpoint_interval: crate::checkpoint::INTERVAL,
             vote_floor: None,
+            repair_pending: false,
         }
     }
 }
@@ -351,6 +357,18 @@ impl MetaNode {
                 "reconciled learner raft log with applied metadata after ungraceful stop"
             );
         }
+        let effective_floor = if !is_committed_learner
+            && (cfg.repair_pending
+                || cfg.vote_floor.is_some()
+                || log.is_repair_pending()
+                || log.persisted_repair_floor().is_some())
+        {
+            log.begin_dirty_repair(cfg.vote_floor)
+                .await
+                .context("persisting dirty-rejoin repair state")?
+        } else {
+            cfg.vote_floor
+        };
         let startup_committed = log.persisted_committed()?.unwrap_or(0);
         let meta_path = sm.meta_path().to_path_buf();
         let incarnation = crate::seed::refound_of(&nest_meta::open_read(&meta_path)?)?
@@ -373,13 +391,13 @@ impl MetaNode {
             enable_leader_restore: Some(false),
             // A returning dirty voter whose WAL rolled back behind a running or
             // peer voter's frontier must not campaign until caught up (#1433).
-            enable_elect: cfg.vote_floor.is_none(),
+            enable_elect: effective_floor.is_none(),
             ..Default::default()
         }
         .validate()?;
         let founding = Arc::new(AtomicBool::new(cfg.founding));
         let log_tail = log.log_tail.clone();
-        let vote_floor = Arc::new(Mutex::new(cfg.vote_floor));
+        let vote_floor = Arc::new(Mutex::new(effective_floor));
         let snap_dir = sm.snap_dir().to_path_buf();
         let lead = Arc::new(leadership::State::new());
         let raft = Raft::new(
@@ -410,11 +428,12 @@ impl MetaNode {
             lead.legacy.clone(),
             vote_floor.clone(),
         );
-        if let Some(floor) = cfg.vote_floor {
+        if let Some(floor) = effective_floor {
             let mut m = raft.metrics();
             let vf = vote_floor.clone();
             let lt = log_tail.clone();
             let r = raft.clone();
+            let lh = log_handle.clone();
             let reached = move |m: &Metrics| {
                 m.last_applied
                     .max(m.local_committed)
@@ -422,21 +441,34 @@ impl MetaNode {
                     .is_some_and(|cur| cur >= floor)
             };
             if reached(&m.borrow_and_update()) {
-                *vf.lock() = None;
-                r.runtime_config().elect(true);
+                if lh.clear_repair_floor(floor).await.is_ok() {
+                    *vf.lock() = None;
+                    r.runtime_config().elect(true);
+                }
             } else {
                 tokio::spawn(async move {
                     while m.changed().await.is_ok() {
                         if reached(&m.borrow_and_update()) {
-                            let cleared = vf.lock().take().is_some();
-                            r.runtime_config().elect(true);
-                            if cleared {
-                                tracing::info!(
-                                    %floor,
-                                    "recovery: caught up to running cluster log floor; elections re-enabled"
-                                );
+                            match lh.clear_repair_floor(floor).await {
+                                Ok(()) => {
+                                    let cleared = vf.lock().take().is_some();
+                                    r.runtime_config().elect(true);
+                                    if cleared {
+                                        tracing::info!(
+                                            %floor,
+                                            "recovery: durably caught up to running cluster log floor; elections re-enabled"
+                                        );
+                                    }
+                                    return;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        %floor,
+                                        error = %e,
+                                        "recovery: fsyncing WAL for repair floor failed; keeping vote floor active"
+                                    );
+                                }
                             }
-                            return;
                         }
                     }
                 });
@@ -709,6 +741,17 @@ impl MetaNode {
         self.log.is_durable_log()
     }
 
+    /// Whether dirty-rejoin Raft log repair is still pending on this node
+    /// (#1433 / Review #5394).
+    pub fn is_repair_pending(&self) -> bool {
+        self.log.is_repair_pending()
+    }
+
+    /// Active startup vote floor, if any.
+    pub fn vote_floor(&self) -> Option<crate::LogId> {
+        *self.vote_floor.lock()
+    }
+
     /// Toggle voter durable Raft log appends (`synchronous=FULL` + on-disk
     /// proof) on this node (#1433).
     pub async fn set_durable_log(&self, enabled: bool) -> std::io::Result<()> {
@@ -716,16 +759,20 @@ impl MetaNode {
     }
 
     /// Whether this node is an initialized committed voter in its Raft
-    /// membership (and not a one-voter founding seed), and if so its full
-    /// OpenRaft [`crate::LogId`] (`(term, node_id, index)`) frontier
+    /// membership (and not a one-voter founding seed or still repairing from
+    /// an uncertified dirty rejoin), and if so its full OpenRaft
+    /// [`crate::LogId`] (`(term, node_id, index)`) frontier
     /// `max(last_applied, local_committed, log_tail)`. Returns `None` while
-    /// uninitialized, founding, pending uncommitted learner promotion, or
-    /// demoted/removed.
+    /// uninitialized, founding, repairing, pending uncommitted learner
+    /// promotion, or demoted/removed.
     ///
     /// Including `log_tail` preserves entries that were quorum-committed by a
     /// leader that lost power before broadcasting the commit index to this
     /// running follower (#1433).
     pub fn voter_frontier(&self) -> Option<crate::LogId> {
+        if self.log.is_repair_pending() {
+            return None;
+        }
         let m = self.metrics();
         voter_frontier_from_metrics(
             self.cfg.node.0,
@@ -735,12 +782,29 @@ impl MetaNode {
         )
     }
 
-    /// Clear any startup vote log floor and re-enable elections once recovery
-    /// catch-up completes.
-    pub fn clear_vote_floor(&self) {
+    /// Finish dirty-rejoin Raft repair once recovery catch-up completes: verify
+    /// any remaining `vote_floor` has been met, durably fsync the repaired WAL
+    /// and clear persisted `repair_pending`/`repair_floor` (certifying
+    /// `durable_log = true` if requested by the leader), then clear the
+    /// in-memory `vote_floor` and re-enable elections (#1433 / Review #5394).
+    pub async fn finish_dirty_repair(&self) -> std::io::Result<()> {
+        if let Some(floor) = *self.vote_floor.lock() {
+            let m = self.metrics();
+            let cur = m
+                .last_applied
+                .max(m.local_committed)
+                .max(*self.log_tail.lock());
+            if cur.is_none_or(|c| c < floor) {
+                return Err(std::io::Error::other(format!(
+                    "cannot finish dirty repair before reaching floor {floor} (at {cur:?})"
+                )));
+            }
+        }
+        self.log.complete_repair().await?;
         if self.vote_floor.lock().take().is_some() {
             self.raft.runtime_config().elect(true);
         }
+        Ok(())
     }
 
     /// Right after founding a group from a seed: snapshot and drop the log,

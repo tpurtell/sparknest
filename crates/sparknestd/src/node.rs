@@ -209,14 +209,19 @@ impl Node {
             let plan = rs.plan().cloned();
             (local, plan)
         };
-        let mine = plan.as_ref().filter(|p| p.seed == id.0);
+        let mine = plan
+            .as_ref()
+            .filter(|p| p.seed == id.0)
+            .map(|p| (p, local.plan_seed_applied));
         let hello = crate::recovery::Hello::register(
             &rpc,
             local.phase(),
             local.incarnation.clone(),
             local.refounds,
             mine,
-            local.seed_applied,
+            local
+                .applied_log_id
+                .map(crate::recovery::LogPos::from_log_id),
             Some(runstate.clone()),
         );
         let outcome = crate::recovery::decide(
@@ -249,7 +254,14 @@ impl Node {
                 {
                     let mut rs = runstate.lock();
                     if plan.seed == id.0 {
-                        rs.set_seed_applied(local.seed_applied.map(|p| p.to_tuple()))?;
+                        let seed_pos = if local.incarnation.as_deref() == Some(plan.id.as_str()) {
+                            local.plan_seed_applied
+                        } else {
+                            local
+                                .applied_log_id
+                                .map(crate::recovery::LogPos::from_log_id)
+                        };
+                        rs.set_seed_applied(&plan.id, seed_pos.map(|p| p.to_tuple()))?;
                     }
                     rs.set_aside(Some(plan.clone()))?;
                 }
@@ -258,8 +270,10 @@ impl Node {
                 runstate.lock().installed(plan.seed == id.0)?;
             }
         }
-        let trust_local =
-            prior.checked() && matches!(outcome, crate::recovery::Outcome::Normal { .. });
+        let trust_local = prior.checked()
+            && !local.repair_pending
+            && local.repair_floor.is_none()
+            && matches!(outcome, crate::recovery::Outcome::Normal { .. });
         step::at("installed");
         // Transfers into the live store write directly, 4 × 4 MiB in flight:
         // enough to saturate raptor's NVMe (6.7 GB/s measured; 3.5 at 1),
@@ -311,6 +325,10 @@ impl Node {
         mc.checkpoint_interval = tuning.checkpoint_interval;
         if let crate::recovery::Outcome::Normal { vote_floor } = &outcome {
             mc.vote_floor = *vote_floor;
+            mc.repair_pending = (prior.dirty() && !local.durable_log)
+                || local.repair_pending
+                || local.repair_floor.is_some()
+                || vote_floor.is_some();
         }
         if let crate::recovery::Outcome::Join(inc) = &outcome {
             mc.join_incarnation = inc.clone();
@@ -854,7 +872,9 @@ impl Node {
         let ours = meta.incarnation();
         crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), plan, catch_up)
             .await?;
-        meta.clear_vote_floor();
+        meta.finish_dirty_repair()
+            .await
+            .context("finishing Raft dirty-rejoin repair")?;
         runstate.lock().raft_sound()?;
         step::at("caught up");
         // Ensure caught-up metadata is durable on a majority of voters before
@@ -984,14 +1004,21 @@ impl Node {
             self.data.drain_in_flight().await;
         }
         self.rpc.shutdown();
-        if mark_clean && flushed {
+        let fatal = self.meta.fatal_error().is_some();
+        if mark_clean && flushed && !fatal {
             if let Err(e) = self.runstate.lock().end_clean() {
                 tracing::warn!(error = %e, "could not record a clean shutdown");
             }
-        } else if mark_clean {
+        } else {
             tracing::warn!(
-                "not recording a clean shutdown because flushing metadata/Raft WAL failed; a reboot before next start will trigger dirty-host recovery (same-boot restart continues from page cache)"
+                mark_clean,
+                flushed,
+                fatal,
+                "retaining dirty recovery marker because metadata/Raft state did not flush cleanly on shutdown"
             );
+            if let Err(e) = self.runstate.lock().mark_dirty() {
+                tracing::warn!(error = %e, "could not persist dirty shutdown marker");
+            }
         }
     }
 }

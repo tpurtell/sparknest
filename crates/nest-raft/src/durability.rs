@@ -89,6 +89,7 @@ pub(crate) struct LogDb {
     pub(crate) ckpt: Checkpointer,
     pub(crate) mem: Arc<Mutex<MemLog>>,
     pub(crate) durable_log: Arc<AtomicBool>,
+    pub(crate) durable_requested: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -605,7 +606,8 @@ impl RoleState {
         // Clear any voter-only `durable_log` flag before entering learner
         // MemLog mode so a demoted former voter cannot carry a stale durable
         // log marker on disk (#1433).
-        if log.durable_log.load(Ordering::Acquire) {
+        if log.durable_log.load(Ordering::Acquire) || log.durable_requested.load(Ordering::Acquire)
+        {
             let log2 = log.clone();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let c = log2.db.lock();
@@ -617,6 +619,7 @@ impl RoleState {
             .await
             .map_err(io::Error::other)??;
             log.durable_log.store(false, Ordering::Release);
+            log.durable_requested.store(false, Ordering::Release);
         }
 
         // `meta.sqlite` stays at `PRAGMA synchronous = NORMAL` and
@@ -771,7 +774,9 @@ impl RoleState {
                             }
                             tx.commit()
                         })();
-                        let sync_mode = if log2.durable_log.load(Ordering::Acquire) {
+                        let sync_mode = if log2.durable_log.load(Ordering::Acquire)
+                            || log2.durable_requested.load(Ordering::Acquire)
+                        {
                             "FULL"
                         } else {
                             "NORMAL"
@@ -860,10 +865,16 @@ impl RoleState {
         let Some(log) = log else {
             return Ok(());
         };
-        self.flush_log_locked(&log, false).await
+        self.flush_log_locked(&log, false, false).await
     }
 
-    async fn flush_log_locked(&self, log: &LogDb, checkpoint_truncate: bool) -> io::Result<()> {
+    async fn flush_log_locked(
+        &self,
+        log: &LogDb,
+        checkpoint_truncate: bool,
+        #[cfg_attr(not(any(test, feature = "test-hooks")), allow(unused_variables))]
+        is_shutdown: bool,
+    ) -> io::Result<()> {
         let snap = {
             let m = log.mem.lock();
             if !m.active {
@@ -886,6 +897,10 @@ impl RoleState {
         let Some(snap) = snap else {
             let log2 = log.clone();
             return tokio::task::spawn_blocking(move || -> io::Result<()> {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if is_shutdown && storage_hook::should_fail_shutdown_sync(&log2.path) {
+                    return Err(io::Error::other("injected shutdown sync EIO"));
+                }
                 let c = log2.db.lock();
                 let ckpt_res = if checkpoint_truncate {
                     best_effort_checkpoint_truncate(&c, &log2.path)
@@ -906,6 +921,10 @@ impl RoleState {
             .max(snap.last_purged.map_or(0, |l| l.index.saturating_add(1)));
         let log2 = log.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if is_shutdown && storage_hook::should_fail_shutdown_sync(&log2.path) {
+                return Err(io::Error::other("injected shutdown sync EIO"));
+            }
             let ckpt_res = {
                 let mut c = log2.db.lock();
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -977,6 +996,10 @@ impl RoleState {
             let applied_before = self.meta_applied();
             let (ckpt_res, sync_res) =
                 tokio::task::spawn_blocking(move || -> (io::Result<()>, io::Result<()>) {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if storage_hook::should_fail_shutdown_sync(&meta.path) {
+                        return (Ok(()), Err(io::Error::other("injected shutdown sync EIO")));
+                    }
                     let c = meta.db.lock();
                     let ckpt_res = if checkpoint_truncate {
                         best_effort_checkpoint_truncate(&c, &meta.path)
@@ -999,7 +1022,7 @@ impl RoleState {
             }
         }
         if let Some(log) = self.log.get().cloned()
-            && let Err(e) = self.flush_log_locked(&log, checkpoint_truncate).await
+            && let Err(e) = self.flush_log_locked(&log, checkpoint_truncate, true).await
             && first_err.is_none()
         {
             first_err = Some(e);
@@ -1159,6 +1182,7 @@ mod tests {
             ckpt: raft_ckpt.clone(),
             mem: mem.clone(),
             durable_log: Arc::new(AtomicBool::new(false)),
+            durable_requested: Arc::new(AtomicBool::new(false)),
         });
         role.record_meta_applied(7);
 
@@ -1261,6 +1285,7 @@ mod tests {
             ckpt: raft_ckpt,
             mem: Arc::new(Mutex::new(MemLog::default())),
             durable_log: Arc::new(AtomicBool::new(false)),
+            durable_requested: Arc::new(AtomicBool::new(false)),
         });
 
         let hook = HookGuard::register(dir.path());
