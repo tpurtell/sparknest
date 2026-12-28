@@ -1,5 +1,6 @@
 //! [`MetaNode`]: the replicated metadata service as the daemon sees it.
 
+use crate::durability::{RoleState, is_non_voting_learner_in};
 use crate::log_store::LogStore;
 use crate::network::{self, NetworkFactory};
 use crate::state_machine::{EffectHandler, StateMachine};
@@ -52,6 +53,8 @@ pub struct MetaNodeConfig {
     pub founding: bool,
     /// Leadership handoffs: on shutdown and to the preferred leader.
     pub handoff: HandoffConfig,
+    /// Interval between background WAL checkpoints.
+    pub checkpoint_interval: Duration,
 }
 
 impl MetaNodeConfig {
@@ -69,6 +72,7 @@ impl MetaNodeConfig {
             join_incarnation: None,
             founding: false,
             handoff: HandoffConfig::default(),
+            checkpoint_interval: crate::checkpoint::INTERVAL,
         }
     }
 }
@@ -111,6 +115,7 @@ pub struct MetaNode {
     seq: AtomicU64,
     founding: Arc<AtomicBool>,
     lead: Arc<leadership::State>,
+    role: Arc<RoleState>,
     /// Shared by membership changes (Raft orders them, and one may wait for
     /// a host for as long as it is off), exclusive for the activation.
     membership_change: tokio::sync::RwLock<()>,
@@ -257,12 +262,49 @@ impl MetaNode {
     ) -> anyhow::Result<Arc<MetaNode>> {
         std::fs::create_dir_all(&cfg.dir)
             .with_context(|| format!("creating {}", cfg.dir.display()))?;
-        let log =
-            LogStore::open(&cfg.dir.join("raft.sqlite"), cfg.node).context("opening raft log")?;
+        let role = RoleState::new(cfg.node);
+        let log = LogStore::open_with_role(
+            &cfg.dir.join("raft.sqlite"),
+            cfg.node,
+            cfg.checkpoint_interval,
+            role.clone(),
+        )
+        .context("opening raft log")?;
         let log_handle = log.clone();
+        let sm = StateMachine::open_with_role(
+            &cfg.dir,
+            cfg.node,
+            handler,
+            cfg.checkpoint_interval,
+            role.clone(),
+        )
+        .context("opening state machine")?;
+        let (startup_applied, startup_membership) = sm
+            .applied_state_sync()
+            .context("reading applied state machine metadata")?;
+        let is_committed_learner = startup_membership.log_id().is_some()
+            && is_non_voting_learner_in(startup_membership.membership(), cfg.node);
+        let max_voter_in_log = log
+            .max_voter_membership_after(startup_applied.map_or(0, |l| l.index()))
+            .context("scanning raft log for voter promotions")?;
+        if let Some(v_idx) = max_voter_in_log {
+            role.record_voter_membership(v_idx);
+        }
+        if is_committed_learner
+            && max_voter_in_log.is_none()
+            && let Some(applied) = startup_applied
+            && log
+                .reconcile_learner_with_applied(applied)
+                .context("reconciling learner raft log with applied metadata")?
+        {
+            sm.clear_stale_snapshot_below(applied);
+            tracing::info!(
+                node = cfg.node.0,
+                %applied,
+                "reconciled learner raft log with applied metadata after ungraceful stop"
+            );
+        }
         let startup_committed = log.persisted_committed()?.unwrap_or(0);
-        let sm =
-            StateMachine::open(&cfg.dir, cfg.node, handler).context("opening state machine")?;
         let meta_path = sm.meta_path().to_path_buf();
         let incarnation = crate::seed::refound_of(&nest_meta::open_read(&meta_path)?)?
             .or_else(|| cfg.join_incarnation.clone());
@@ -301,6 +343,12 @@ impl MetaNode {
             sm,
         )
         .await?;
+        if is_committed_learner && max_voter_in_log.is_none() {
+            let m_idx = startup_membership.log_id().map(|l| l.index()).unwrap_or(0);
+            role.maybe_enter_learner(m_idx)
+                .await
+                .context("entering learner durability mode on startup")?;
+        }
         network::register(
             &rpc,
             raft.clone(),
@@ -359,6 +407,7 @@ impl MetaNode {
             seq: AtomicU64::new(1),
             founding,
             lead,
+            role,
             membership_change: tokio::sync::RwLock::new(()),
         });
         leadership::watch_leader(&node);
@@ -373,6 +422,12 @@ impl MetaNode {
 
     pub fn id(&self) -> NodeId {
         self.cfg.node
+    }
+
+    /// Whether this node is currently running in non-voting learner durability
+    /// mode (in-memory Raft log overlay and fsync-free state-machine applies).
+    pub fn is_learner_durability(&self) -> bool {
+        self.role.is_learner()
     }
 
     /// The re-found this node's metadata descends from, if any.

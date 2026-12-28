@@ -16,6 +16,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod checkpoint;
+pub mod durability;
 pub mod log_store;
 pub mod network;
 pub mod node;
@@ -23,6 +24,8 @@ pub mod seed;
 pub mod state_machine;
 pub mod stats;
 pub mod step;
+#[doc(hidden)]
+pub mod storage_hook;
 
 pub use node::{HandoffConfig, MetaNode, MetaNodeConfig, PeerHealth};
 pub use state_machine::{EffectHandler, SmEvent};

@@ -186,6 +186,8 @@ pub struct DataNode {
     /// When the lease last lapsed while caught up (for the log line when it
     /// comes back).
     lapsed_at: Mutex<Option<std::time::Instant>>,
+    /// Number of times this node's lease lapsed while caught up.
+    lease_lapses: AtomicU64,
     /// Pooled read-only metadata connections for hot paths (opening one
     /// costs far more than a query).
     readers: Mutex<Vec<rusqlite::Connection>>,
@@ -298,6 +300,7 @@ impl DataNode {
             lease_until: Mutex::new(None),
             lease,
             lapsed_at: Mutex::new(None),
+            lease_lapses: AtomicU64::new(0),
             readers: Mutex::new(Vec::new()),
             archives: Mutex::new(HashMap::new()),
             disks: Mutex::new(HashMap::new()),
@@ -719,6 +722,11 @@ impl DataNode {
                 .lease_until
                 .lock()
                 .is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// Number of times this node's read lease lapsed while caught up.
+    pub fn lease_lapses(&self) -> u64 {
+        self.lease_lapses.load(Ordering::Relaxed)
     }
 
     /// The configured lease period.
@@ -1296,6 +1304,7 @@ impl DataNode {
                     let mut l = d.lapsed_at.lock();
                     if l.is_none() {
                         *l = Some(std::time::Instant::now());
+                        d.lease_lapses.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             "not serving: could not confirm with the cluster within the lease"
                         );

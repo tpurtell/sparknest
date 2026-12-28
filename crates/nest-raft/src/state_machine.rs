@@ -1,5 +1,6 @@
 //! Raft state machine over `meta.sqlite`.
 
+use crate::durability::{MetaDb, RoleState, is_non_voting_learner_in, is_voter_in};
 use crate::{Entry, LogId, RAFT_FORMAT, Request, Response, TypeConfig};
 use futures::{Stream, TryStreamExt};
 use nest_meta::{Effect, Reply};
@@ -85,7 +86,8 @@ pub struct StateMachine {
     snap_dir: PathBuf,
     handler: Arc<dyn EffectHandler>,
     current: Arc<Mutex<Option<CurrentSnapshot>>>,
-    _ckpt: crate::checkpoint::Checkpointer,
+    ckpt: crate::checkpoint::Checkpointer,
+    role: Arc<RoleState>,
 }
 
 type Applied = (Option<LogId>, Membership);
@@ -147,6 +149,22 @@ impl StateMachine {
         node: nest_types::NodeId,
         handler: Arc<dyn EffectHandler>,
     ) -> rusqlite::Result<Self> {
+        Self::open_with_role(
+            dir,
+            node,
+            handler,
+            crate::checkpoint::INTERVAL,
+            RoleState::new(node),
+        )
+    }
+
+    pub(crate) fn open_with_role(
+        dir: &Path,
+        node: nest_types::NodeId,
+        handler: Arc<dyn EffectHandler>,
+        interval: std::time::Duration,
+        role: Arc<RoleState>,
+    ) -> rusqlite::Result<Self> {
         let meta_path = dir.join("meta.sqlite");
         let snap_dir = dir.join("snapshots");
         std::fs::create_dir_all(&snap_dir).map_err(|e| {
@@ -200,18 +218,44 @@ impl StateMachine {
                 let _ = std::fs::remove_file(p);
             }
         }
-        let ckpt = crate::checkpoint::start(&meta_path, crate::checkpoint::INTERVAL);
+        let ckpt = crate::checkpoint::start(&meta_path, interval);
+        let db = Arc::new(Mutex::new(c));
+        role.attach_meta(MetaDb {
+            db: db.clone(),
+            path: meta_path.clone(),
+            ckpt: ckpt.clone(),
+        });
         Ok(StateMachine {
             node,
             #[cfg(test)]
             pause: None,
-            db: Arc::new(Mutex::new(c)),
+            db,
             meta_path,
             snap_dir,
             handler,
             current: Arc::new(Mutex::new(current)),
-            _ckpt: ckpt,
+            ckpt,
+            role,
         })
+    }
+
+    pub(crate) fn applied_state_sync(&self) -> rusqlite::Result<Applied> {
+        read_applied(&self.db.lock())
+    }
+
+    /// Clear any cached local snapshot older than `applied` after a learner
+    /// crash reconciliation advanced `last_purged` to `applied` so openraft's
+    /// `purged <= snapshot` startup invariant holds (openraft will rebuild a
+    /// fresh snapshot at `applied` from `meta.sqlite`).
+    pub(crate) fn clear_stale_snapshot_below(&self, applied: LogId) {
+        let mut cur = self.current.lock();
+        if cur
+            .as_ref()
+            .is_some_and(|s| s.meta.last_log_id < Some(applied))
+            && let Some(stale) = cur.take()
+        {
+            let _ = std::fs::remove_file(stale.path);
+        }
     }
 
     pub fn meta_path(&self) -> &Path {
@@ -363,15 +407,26 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         if batch.is_empty() {
             return Ok(());
         }
+        let last_membership = batch.iter().rev().find_map(|e| match &e.payload {
+            EntryPayload::Membership(m) => Some((e.log_id.index, m.clone())),
+            _ => None,
+        });
         let db = self.db.clone();
         let node = self.node;
+        let meta_path = self.meta_path.clone();
+        let pending = self.ckpt.wal_restart_pending();
         let (responses, effects, index) = tokio::task::spawn_blocking(move || {
             // A busy database is transient (a reader or checkpoint in the
             // way); the transaction rolled back, so retrying is safe. Anything
             // else is fatal for this node, as openraft requires.
             let mut attempt = 0;
             loop {
-                match apply_entries(node, &mut db.lock(), batch.clone()) {
+                let mut guard = db.lock();
+                if attempt == 0 {
+                    crate::storage_hook::on_disk_write(&meta_path);
+                    crate::storage_hook::maybe_wal_restart_fsync(&guard, &meta_path, &pending);
+                }
+                match apply_entries(node, &mut guard, batch.clone()) {
                     Err(rusqlite::Error::SqliteFailure(e, _))
                         if e.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 20 =>
                     {
@@ -386,6 +441,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         .map_err(io::Error::other)?
         .map_err(sm_err)?;
         self.handler.on_event(&SmEvent::Applied { index, effects });
+        if let Some((m_idx, m)) = last_membership {
+            if is_non_voting_learner_in(&m, self.node) {
+                self.role.maybe_enter_learner(m_idx).await?;
+            } else if is_voter_in(&m, self.node) {
+                self.role.record_voter_membership(m_idx);
+                if self.role.is_learner() {
+                    self.role.promote_to_voter(None, None, Some(m_idx)).await?;
+                }
+            }
+        }
         for (responder, resp) in responders.into_iter().zip(responses) {
             if let Some(r) = responder {
                 r.send(resp);
@@ -405,9 +470,28 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn install_snapshot(&mut self, meta: &Meta, snapshot: SnapshotFile) -> io::Result<()> {
+        let mem = meta.last_membership.membership();
+        let is_voter = is_voter_in(mem, self.node);
+        let is_learner = is_non_voting_learner_in(mem, self.node);
+        if is_voter {
+            let voter_idx = meta
+                .last_membership
+                .log_id()
+                .or(meta.last_log_id)
+                .map(|l| l.index());
+            if let Some(v_idx) = voter_idx {
+                self.role.record_voter_membership(v_idx);
+            }
+            if self.role.is_learner() {
+                self.role.promote_to_voter(None, None, voter_idx).await?;
+            }
+        } else if !is_learner && self.role.is_learner() {
+            self.role.promote_to_voter(None, None, None).await?;
+        }
         let incoming = snapshot.0;
         let db = self.db.clone();
         let snap_dir = self.snap_dir.clone();
+        let role = self.role.clone();
         let want = meta.last_log_id;
         let final_path = tokio::task::spawn_blocking(move || -> rusqlite::Result<PathBuf> {
             let Some((embedded, id)) = snapshot_meta_of(&incoming)? else {
@@ -420,6 +504,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             c.restore(MAIN_DB, &incoming, None::<fn(rusqlite::backup::Progress)>)?;
             nest_meta::schema::init(&c)?;
             c.execute_batch(SM_SCHEMA)?;
+            role.apply_meta_pragmas_for_current_mode(&c)?;
             let fp = snap_dir.join(format!("snapshot-{id}.sqlite"));
             std::fs::rename(&incoming, &fp).map_err(|e| {
                 rusqlite::Error::SqliteFailure(
@@ -443,6 +528,19 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         }
         let index = meta.last_log_id.map(|l| l.index()).unwrap_or(0);
         self.handler.on_event(&SmEvent::Resync { index });
+        if is_voter {
+            let path = self.meta_path.clone();
+            tokio::task::spawn_blocking(move || crate::checkpoint::sync_wal(&path))
+                .await
+                .map_err(io::Error::other)??;
+        } else if is_learner {
+            let m_idx = meta
+                .last_membership
+                .log_id()
+                .map(|l| l.index())
+                .unwrap_or(0);
+            self.role.maybe_enter_learner(m_idx).await?;
+        }
         Ok(())
     }
 

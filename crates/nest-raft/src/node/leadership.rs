@@ -427,5 +427,8 @@ impl MetaNode {
             tracing::info!("leadership handoff took too long; stopping anyway");
         }
         let _ = self.raft.shutdown().await;
+        if let Err(e) = self.role.flush_on_shutdown().await {
+            tracing::warn!(error = %e, "flushing learner state on shutdown failed");
+        }
     }
 }

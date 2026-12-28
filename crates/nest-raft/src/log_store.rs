@@ -1,17 +1,24 @@
 //! Raft log in `raft.sqlite` (openraft 0.10, ADR-026).
 //!
-//! WAL mode with `synchronous=NORMAL`: an append is readable and reported
-//! complete as soon as its transaction commits, without an fsync. Durability
-//! comes from our checkpoint thread (about once a second), from
+//! Voters run WAL mode with `synchronous=NORMAL`: an append is readable and
+//! reported complete as soon as its transaction commits, without an fsync.
+//! Durability comes from our checkpoint thread (about once a second), from
 //! [`LogStore::sync`] (the barrier behind an application's fsync), and from
 //! votes, which are always fsynced: a host that forgot a vote could vote
 //! twice in one term. The commit index is stored with the same relaxed
 //! durability; openraft allows it to lag.
+//!
+//! Confirmed non-voting learners (#1460) keep their Raft log in an in-memory
+//! overlay (`MemLog`) so local disk stalls cannot freeze `RaftCore` heartbeats
+//! or replication. Any promotion to voter (or incoming non-committed vote)
+//! synchronously flushes and fsyncs all buffered state to `raft.sqlite` before
+//! acknowledging the RPC.
 
+use crate::durability::{LogDb, MemLog, RoleState, is_voter_in};
 use crate::{Entry, LogId, RAFT_FORMAT, TypeConfig, Vote};
-use openraft::OptionalSend;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
+use openraft::{EntryPayload, OptionalSend};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::Debug;
@@ -23,10 +30,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct LogStore {
+    node: nest_types::NodeId,
     pub purged_next: Arc<AtomicU64>,
     db: Arc<Mutex<Connection>>,
     path: PathBuf,
-    _ckpt: crate::checkpoint::Checkpointer,
+    ckpt: crate::checkpoint::Checkpointer,
+    mem: Arc<Mutex<MemLog>>,
+    role: Arc<RoleState>,
 }
 
 fn sql(e: rusqlite::Error) -> io::Error {
@@ -107,6 +117,20 @@ impl LogStore {
     }
 
     pub fn open(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Self> {
+        Self::open_with_role(
+            path,
+            node,
+            crate::checkpoint::INTERVAL,
+            RoleState::new(node),
+        )
+    }
+
+    pub(crate) fn open_with_role(
+        path: &Path,
+        node: nest_types::NodeId,
+        interval: std::time::Duration,
+        role: Arc<RoleState>,
+    ) -> rusqlite::Result<Self> {
         match Self::probe(path, node)? {
             Found::Empty | Found::Current => {}
             Found::Other(v) => {
@@ -133,13 +157,93 @@ impl LogStore {
         }
         let next =
             Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index.saturating_add(1));
-        let ckpt = crate::checkpoint::start(path, crate::checkpoint::INTERVAL);
-        Ok(LogStore {
-            purged_next: Arc::new(AtomicU64::new(next)),
-            db: Arc::new(Mutex::new(c)),
+        let ckpt = crate::checkpoint::start(path, interval);
+        let db = Arc::new(Mutex::new(c));
+        let mem = Arc::new(Mutex::new(MemLog::default()));
+        role.attach_log(LogDb {
+            db: db.clone(),
             path: path.to_path_buf(),
-            _ckpt: ckpt,
+            ckpt: ckpt.clone(),
+            mem: mem.clone(),
+        });
+        Ok(LogStore {
+            node,
+            purged_next: Arc::new(AtomicU64::new(next)),
+            db,
+            path: path.to_path_buf(),
+            ckpt,
+            mem,
+            role,
         })
+    }
+
+    /// Scan `raft.sqlite` entries strictly after `after_idx` for any
+    /// membership entry that makes this node a voter. Called at startup before
+    /// `Raft::new` so an uncommitted promotion survives a crash safely.
+    pub(crate) fn max_voter_membership_after(
+        &self,
+        after_idx: u64,
+    ) -> rusqlite::Result<Option<u64>> {
+        let c = self.db.lock();
+        let mut st = c.prepare_cached("SELECT idx, entry FROM log WHERE idx > ?1 ORDER BY idx")?;
+        let mut rows = st.query(params![after_idx as i64])?;
+        let mut max_voter = None;
+        while let Some(row) = rows.next()? {
+            let idx = row.get::<_, i64>(0)? as u64;
+            let bytes: Vec<u8> = row.get(1)?;
+            let entry: Entry = dec(&bytes)?;
+            if let EntryPayload::Membership(m) = &entry.payload
+                && is_voter_in(m, self.node)
+            {
+                max_voter = Some(idx);
+            }
+        }
+        Ok(max_voter)
+    }
+
+    /// Reconcile a confirmed non-voting learner's stale on-disk `raft.sqlite`
+    /// with `meta.sqlite`'s `last_applied` after an ungraceful stop (where the
+    /// learner's in-memory `MemLog` tail was not flushed).
+    ///
+    /// Returns `true` if `raft.sqlite` was reset to `last_purged = committed = applied`.
+    pub(crate) fn reconcile_learner_with_applied(&self, applied: LogId) -> rusqlite::Result<bool> {
+        let mut c = self.db.lock();
+        let last_purged: Option<LogId> = Self::get_state(&c, "last_purged")?;
+        let committed: Option<LogId> = Self::get_state::<Option<LogId>>(&c, "committed")?.flatten();
+        let vote: Option<Vote> = Self::get_state(&c, "vote")?;
+        let last: Option<Vec<u8>> = c
+            .prepare_cached("SELECT entry FROM log ORDER BY idx DESC LIMIT 1")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let last_log_id = match last {
+            Some(b) => Some(dec::<Entry>(&b)?.log_id),
+            None => last_purged,
+        };
+        let leader_id = applied.committed_leader_id();
+        let min_vote = Vote::new_committed(leader_id.term, leader_id.node_id);
+        let log_mismatch = if last_purged < Some(applied) {
+            Self::log_id_at_conn(&c, applied.index)? != Some(applied)
+        } else {
+            false
+        };
+        let needs_reconcile = last_log_id < Some(applied)
+            || committed < Some(applied)
+            || vote.is_none_or(|v| v < min_vote)
+            || log_mismatch;
+        if !needs_reconcile {
+            return Ok(false);
+        }
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM log", [])?;
+        Self::put_state(&tx, "last_purged", &applied)?;
+        Self::put_state(&tx, "committed", &Some(applied))?;
+        if vote.is_none_or(|v| v < min_vote) {
+            Self::put_state(&tx, "vote", &min_vote)?;
+        }
+        tx.commit()?;
+        self.purged_next
+            .store(applied.index.saturating_add(1), Ordering::Release);
+        Ok(true)
     }
 
     /// The commit index recorded by the previous run, if any. Entries up
@@ -153,6 +257,18 @@ impl LogStore {
 
     /// The last entry in the log, if any.
     pub fn last_index(&self) -> rusqlite::Result<Option<u64>> {
+        {
+            let m = self.mem.lock();
+            if m.active {
+                if let Some((&max_mem, _)) = m.entries.last_key_value() {
+                    return Ok(Some(max_mem));
+                }
+                if m.disk_valid_end > m.last_purged_next() {
+                    return Ok(Some(m.disk_valid_end - 1));
+                }
+                return Ok(None);
+            }
+        }
         let c = self.db.lock();
         c.query_row("SELECT max(idx) FROM log", [], |r| {
             r.get::<_, Option<i64>>(0)
@@ -162,7 +278,25 @@ impl LogStore {
 
     /// The id of the entry at `index`, if the log holds it.
     pub fn log_id_at(&self, index: u64) -> rusqlite::Result<Option<LogId>> {
+        {
+            let m = self.mem.lock();
+            if m.active {
+                if index < m.last_purged_next() {
+                    return Ok(None);
+                }
+                if let Some(e) = m.entries.get(&index) {
+                    return Ok(Some(e.log_id));
+                }
+                if index >= m.disk_valid_end {
+                    return Ok(None);
+                }
+            }
+        }
         let c = self.db.lock();
+        Self::log_id_at_conn(&c, index)
+    }
+
+    fn log_id_at_conn(c: &Connection, index: u64) -> rusqlite::Result<Option<LogId>> {
         let b: Option<Vec<u8>> = c
             .prepare_cached("SELECT entry FROM log WHERE idx = ?1")?
             .query_row(params![index as i64], |r| r.get(0))
@@ -172,10 +306,7 @@ impl LogStore {
 
     /// Make every entry appended so far durable (fsync the WAL).
     pub async fn sync(&self) -> io::Result<()> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || crate::checkpoint::sync_wal(&path))
-            .await
-            .map_err(io::Error::other)?
+        self.role.flush_for_sync().await
     }
 
     async fn blocking<T: Send + 'static>(
@@ -205,6 +336,46 @@ impl LogStore {
             .execute(params![k, enc(v)])?;
         Ok(())
     }
+
+    async fn strict_save_vote(&self, v: Vote) -> io::Result<()> {
+        let path = self.path.clone();
+        let pending = self.ckpt.wal_restart_pending();
+        self.blocking(move |c| {
+            // The one durable write: fsync this commit (and everything
+            // before it in the WAL).
+            pending.store(false, Ordering::Release);
+            crate::storage_hook::on_disk_write(&path);
+            crate::storage_hook::on_fsync(&path, crate::storage_hook::FsyncKind::SaveVote);
+            c.pragma_update(None, "synchronous", "FULL")?;
+            let r = Self::put_state(c, "vote", &v);
+            c.pragma_update(None, "synchronous", "NORMAL")?;
+            r
+        })
+        .await
+    }
+
+    async fn strict_append(&self, entries: Vec<Entry>) -> io::Result<()> {
+        let rows: Vec<(i64, Vec<u8>)> = entries
+            .into_iter()
+            .map(|e| (e.index() as i64, enc(&e)))
+            .collect();
+        let path = self.path.clone();
+        let pending = self.ckpt.wal_restart_pending();
+        self.blocking(move |c| {
+            crate::storage_hook::on_disk_write(&path);
+            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            let tx = c.transaction()?;
+            {
+                let mut st =
+                    tx.prepare_cached("INSERT OR REPLACE INTO log (idx, entry) VALUES (?1, ?2)")?;
+                for (i, b) in &rows {
+                    st.execute(params![i, b])?;
+                }
+            }
+            tx.commit()
+        })
+        .await
+    }
 }
 
 impl RaftLogReader<TypeConfig> for LogStore {
@@ -212,16 +383,61 @@ impl RaftLogReader<TypeConfig> for LogStore {
         &mut self,
         range: RB,
     ) -> io::Result<Vec<Entry>> {
-        let start = match range.start_bound() {
-            Bound::Included(s) => *s as i64,
-            Bound::Excluded(s) => *s as i64 + 1,
+        let _guard = self.role.transition.read().await;
+        let start_u64 = match range.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) => s.saturating_add(1),
             Bound::Unbounded => 0,
         };
-        let end = match range.end_bound() {
-            Bound::Included(e) => *e as i64 + 1,
-            Bound::Excluded(e) => *e as i64,
-            Bound::Unbounded => i64::MAX,
+        let end_u64 = match range.end_bound() {
+            Bound::Included(e) => e.saturating_add(1),
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => u64::MAX,
         };
+        let mem_plan = {
+            let m = self.mem.lock();
+            if m.active {
+                let lo = start_u64.max(m.last_purged_next());
+                if lo >= end_u64 {
+                    Some((None, Vec::new()))
+                } else {
+                    let disk_hi = end_u64.min(m.disk_valid_end);
+                    let disk_range = (lo < disk_hi).then_some((lo, disk_hi));
+                    let mem_lo = lo.max(disk_hi);
+                    let mem_entries: Vec<Entry> = if mem_lo < end_u64 {
+                        m.entries
+                            .range(mem_lo..end_u64)
+                            .map(|(_, e)| e.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Some((disk_range, mem_entries))
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((disk_range, mem_entries)) = mem_plan {
+            let Some((lo, hi)) = disk_range else {
+                return Ok(mem_entries);
+            };
+            let mut out = self
+                .blocking(move |c| {
+                    let mut st = c.prepare_cached(
+                        "SELECT entry FROM log WHERE idx >= ?1 AND idx < ?2 ORDER BY idx",
+                    )?;
+                    let rows =
+                        st.query_map(params![lo as i64, hi as i64], |r| r.get::<_, Vec<u8>>(0))?;
+                    rows.map(|b| dec(&b?)).collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .await?;
+            out.extend(mem_entries);
+            return Ok(out);
+        }
+
+        let start = start_u64.min(i64::MAX as u64) as i64;
+        let end = end_u64.min(i64::MAX as u64) as i64;
         self.blocking(move |c| {
             let mut st = c.prepare_cached(
                 "SELECT entry FROM log WHERE idx >= ?1 AND idx < ?2 ORDER BY idx",
@@ -244,6 +460,13 @@ impl RaftLogReader<TypeConfig> for LogStore {
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        let _guard = self.role.transition.read().await;
+        {
+            let m = self.mem.lock();
+            if m.active {
+                return Ok(m.vote);
+            }
+        }
         self.blocking(|c| Self::get_state(c, "vote")).await
     }
 }
@@ -252,6 +475,35 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
+        let _guard = self.role.transition.read().await;
+        let mem_state = {
+            let m = self.mem.lock();
+            if m.active {
+                let last_purged = m.last_purged;
+                if let Some((_, e)) = m.entries.last_key_value() {
+                    Some((last_purged, Some(e.log_id), None))
+                } else if m.disk_valid_end > m.last_purged_next() {
+                    Some((last_purged, None, Some(m.disk_valid_end - 1)))
+                } else {
+                    Some((last_purged, last_purged, None))
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((last_purged, ready_last, disk_idx)) = mem_state {
+            let last_log_id = match disk_idx {
+                Some(idx) => self
+                    .blocking(move |c| Self::log_id_at_conn(c, idx))
+                    .await?
+                    .or(last_purged),
+                None => ready_last,
+            };
+            return Ok(LogState {
+                last_purged_log_id: last_purged,
+                last_log_id,
+            });
+        }
         self.blocking(|c| {
             let last_purged: Option<LogId> = Self::get_state(c, "last_purged")?;
             let last: Option<Vec<u8>> = c
@@ -276,23 +528,57 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let v = *vote;
+        if !v.is_committed() {
+            // Candidate vote request: always enforce strict voter durability
+            // and flush/fsync any buffered learner state before granting.
+            self.role.record_uncommitted_vote();
+            let guard = self.role.transition.read().await;
+            if !self.mem.lock().active {
+                let r = self.strict_save_vote(v).await;
+                drop(guard);
+                return r;
+            }
+            drop(guard);
+            return self.role.promote_to_voter(None, Some(v), None).await;
+        }
+        let _guard = self.role.transition.read().await;
+        {
+            let mut m = self.mem.lock();
+            if m.active {
+                m.vote = Some(v);
+                return Ok(());
+            }
+        }
+        self.strict_save_vote(v).await
+    }
+
+    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
+        let _guard = self.role.transition.read().await;
+        {
+            let mut m = self.mem.lock();
+            if m.active {
+                m.committed = committed;
+                return Ok(());
+            }
+        }
+        let path = self.path.clone();
+        let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
-            // The one durable write: fsync this commit (and everything
-            // before it in the WAL).
-            c.pragma_update(None, "synchronous", "FULL")?;
-            let r = Self::put_state(c, "vote", &v);
-            c.pragma_update(None, "synchronous", "NORMAL")?;
-            r
+            crate::storage_hook::on_disk_write(&path);
+            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
+            Self::put_state(c, "committed", &committed)
         })
         .await
     }
 
-    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
-        self.blocking(move |c| Self::put_state(c, "committed", &committed))
-            .await
-    }
-
     async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        let _guard = self.role.transition.read().await;
+        {
+            let m = self.mem.lock();
+            if m.active {
+                return Ok(m.committed);
+            }
+        }
         self.blocking(|c| Ok(Self::get_state::<Option<LogId>>(c, "committed")?.flatten()))
             .await
     }
@@ -302,24 +588,52 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let rows: Vec<(i64, Vec<u8>)> = entries
-            .into_iter()
-            .map(|e| (e.index() as i64, enc(&e)))
-            .collect();
-        let res = self
-            .blocking(move |c| {
-                let tx = c.transaction()?;
-                {
-                    let mut st = tx.prepare_cached(
-                        "INSERT OR REPLACE INTO log (idx, entry) VALUES (?1, ?2)",
-                    )?;
-                    for (i, b) in &rows {
-                        st.execute(params![i, b])?;
-                    }
-                }
-                tx.commit()
+        let entries: Vec<Entry> = entries.into_iter().collect();
+        let promote_idx = entries
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EntryPayload::Membership(m) if is_voter_in(m, self.node) => Some(e.index()),
+                _ => None,
             })
-            .await;
+            .max();
+        if let Some(v_idx) = promote_idx {
+            // Immediately fence against concurrent `maybe_enter_learner`.
+            self.role.record_voter_membership(v_idx);
+            let guard = self.role.transition.read().await;
+            let res = if self.mem.lock().active {
+                drop(guard);
+                self.role
+                    .promote_to_voter(Some(entries), None, Some(v_idx))
+                    .await
+            } else {
+                let r = self.strict_append(entries).await;
+                drop(guard);
+                r
+            };
+            match &res {
+                Ok(()) => callback.io_completed(Ok(())),
+                Err(e) => callback.io_completed(Err(io::Error::other(e.to_string()))),
+            }
+            return res;
+        }
+
+        let _guard = self.role.transition.read().await;
+        {
+            let mut m = self.mem.lock();
+            if m.active {
+                for e in entries {
+                    let idx = e.index();
+                    if idx < m.disk_valid_end {
+                        m.disk_valid_end = idx;
+                    }
+                    m.entries.insert(idx, e);
+                }
+                drop(m);
+                callback.io_completed(Ok(()));
+                return Ok(());
+            }
+        }
+        let res = self.strict_append(entries).await;
         // Committed to the WAL: readable now, and durable by our policy
         // (the checkpoint thread or a barrier fsyncs it; ADR-026).
         match &res {
@@ -330,8 +644,24 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> io::Result<()> {
-        let from = last_log_id.map(|l| l.index() as i64 + 1).unwrap_or(0);
+        let _guard = self.role.transition.read().await;
+        let from_u64 = last_log_id
+            .map(|l| l.index().saturating_add(1))
+            .unwrap_or(0);
+        {
+            let mut m = self.mem.lock();
+            if m.active {
+                m.disk_valid_end = m.disk_valid_end.min(from_u64);
+                let _ = m.entries.split_off(&from_u64);
+                return Ok(());
+            }
+        }
+        let from = from_u64 as i64;
+        let path = self.path.clone();
+        let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
+            crate::storage_hook::on_disk_write(&path);
+            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
             c.execute("DELETE FROM log WHERE idx >= ?1", params![from])
                 .map(|_| ())
         })
@@ -339,13 +669,28 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
+        let _guard = self.role.transition.read().await;
+        {
+            let mut m = self.mem.lock();
+            if m.active {
+                let keep_from = log_id.index.saturating_add(1);
+                m.last_purged = Some(log_id);
+                m.entries = m.entries.split_off(&keep_from);
+                self.purged_next.fetch_max(keep_from, Ordering::Release);
+                return Ok(());
+            }
+        }
         let next = self.purged_next.clone();
+        let path = self.path.clone();
+        let pending = self.ckpt.wal_restart_pending();
         self.blocking(move |c| {
+            crate::storage_hook::on_disk_write(&path);
+            crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
             let tx = c.transaction()?;
             Self::put_state(&tx, "last_purged", &log_id)?;
             tx.execute(
                 "DELETE FROM log WHERE idx <= ?1",
-                params![log_id.index() as i64],
+                params![log_id.index as i64],
             )?;
             tx.commit()?;
             // Publish before releasing the database lock to readers.

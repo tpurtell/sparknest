@@ -79,6 +79,7 @@ pub fn fast_tuning() -> Tuning {
             return_after: Duration::from_secs(1),
         },
         config_path: None,
+        checkpoint_interval: nest_raft::checkpoint::INTERVAL,
     }
 }
 
