@@ -22,12 +22,16 @@ use crate::selector;
 use nest_data::{Archive, Claim, Found, Vfs};
 use nest_meta::{Command, Reply, SealPolicy, query};
 use nest_store::ObjectKey;
+pub use nest_types::move_guard::{
+    ProtectedKind, ProtectedRoot, check_hf_import_move_with_roots, check_move_source_with_roots,
+    check_move_tree_with_roots, check_not_fuse_path,
+};
 use nest_types::{FileId, FileKind, NestError, NestResult, StoreId, Timestamp};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,83 +223,59 @@ fn stored_blob(vfs: &Vfs, dir: FileId, file: FileId) -> NestResult<FileId> {
         .map_err(sql)?
 }
 
-const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
-
-fn is_fuse_magic(f_type: i64) -> bool {
-    f_type == FUSE_SUPER_MAGIC
+/// Gather every SparkNest-owned filesystem root on this host that
+/// `import --move` must never move from, move inside, or move a parent of:
+/// `state_dir`, split `data_dir`, local disk stores, gateway archive stores,
+/// and the configured mountpoint (even if currently unmounted).
+pub fn protected_roots(vfs: &Vfs, mountpoint: Option<&str>) -> Vec<ProtectedRoot> {
+    let data = vfs.data();
+    let state_dir = data.state_dir().to_path_buf();
+    let mut roots = vec![ProtectedRoot::new(
+        ProtectedKind::StateDir,
+        state_dir.clone(),
+    )];
+    let data_dir = data.store().root().to_path_buf();
+    if data_dir != state_dir {
+        roots.push(ProtectedRoot::new(ProtectedKind::DataDir, data_dir));
+    }
+    for (_id, name, path) in data.disk_rows() {
+        roots.push(ProtectedRoot::new(
+            ProtectedKind::DiskStore(name),
+            PathBuf::from(path),
+        ));
+    }
+    for (_id, name, path) in data.gateway_archive_rows() {
+        roots.push(ProtectedRoot::new(
+            ProtectedKind::ArchiveStore(name),
+            PathBuf::from(path),
+        ));
+    }
+    if let Some(mp) = mountpoint.filter(|m| !m.is_empty()) {
+        roots.push(ProtectedRoot::new(
+            ProtectedKind::Mountpoint,
+            PathBuf::from(mp),
+        ));
+    }
+    roots
 }
 
 /// Fail closed unless `path` can be resolved and confirmed not to lie on a
-/// FUSE filesystem (catching the SparkNest mount itself, symlinks to it, and
-/// bind mounts of it).
-pub fn check_move_source(path: &std::path::Path) -> NestResult<PathBuf> {
-    let real = std::fs::canonicalize(path).map_err(|e| {
-        NestError::Invalid(format!(
-            "cannot verify import --move source {}: {e}",
-            path.display()
-        ))
-    })?;
-    check_not_fuse_path(&real)?;
-    Ok(real)
+/// FUSE filesystem or carry SparkNest store markers (catching the SparkNest
+/// mount itself, symlinks to it, bind mounts of it, and marked store dirs).
+pub fn check_move_source(path: &Path) -> NestResult<PathBuf> {
+    check_move_source_with_roots(path, &[])
 }
 
-fn check_not_fuse_path(path: &std::path::Path) -> NestResult<()> {
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        NestError::Invalid(format!(
-            "cannot verify import --move source {}: path contains NUL byte",
-            path.display()
-        ))
-    })?;
-    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `c` is a valid NUL-terminated path and `st` points to writable
-    // `libc::statfs` storage for the duration of the call.
-    let rc = unsafe { libc::statfs(c.as_ptr(), st.as_mut_ptr()) };
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(NestError::Invalid(format!(
-            "cannot verify import --move source {}: statfs failed: {e}",
-            path.display()
-        )));
-    }
-    // SAFETY: `statfs` returned 0, so `st` is initialized.
-    let f_type = unsafe { st.assume_init().f_type };
-    #[allow(clippy::unnecessary_cast)]
-    if is_fuse_magic(f_type as i64) {
-        return Err(NestError::Invalid(format!(
-            "refusing import --move from FUSE filesystem ({}): moving from a FUSE mount (such as SparkNest, a symlink to it, or a bind mount of it) could delete cluster data",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Walk `root` without following symlinks and fail closed if the root or any
-/// entry on another device (such as a nested bind mount) resides on FUSE.
-fn check_tree_not_fuse(root: &std::path::Path, root_dev: u64) -> NestResult<()> {
-    check_not_fuse_path(root)?;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(md) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if md.file_type().is_symlink() {
-                // `run` only unlinks symlinks themselves (never follows them).
-                continue;
-            }
-            if md.dev() != root_dev {
-                check_not_fuse_path(&p)?;
-            }
-            if md.is_dir() {
-                stack.push(p);
-            }
-        }
-    }
-    Ok(())
+/// Fail closed unless `path` can be resolved and confirmed not to overlap this
+/// daemon's state/data/disk/archive folders, configured mountpoint, active
+/// FUSE mounts, bind mounts of protected roots, or FUSE filesystems (#1530).
+pub fn check_move_source_for_vfs(
+    path: &Path,
+    vfs: &Vfs,
+    mountpoint: Option<&str>,
+) -> NestResult<PathBuf> {
+    let roots = protected_roots(vfs, mountpoint);
+    check_move_source_with_roots(path, &roots)
 }
 
 pub async fn run(
@@ -303,21 +283,32 @@ pub async fn run(
     opts: ImportOptions,
     progress: Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
+    run_with_mountpoint(vfs, opts, None, progress).await
+}
+
+pub async fn run_with_mountpoint(
+    vfs: Arc<Vfs>,
+    opts: ImportOptions,
+    mountpoint: Option<&str>,
+    progress: Arc<Mutex<ImportProgress>>,
+) -> NestResult<()> {
     let src = if opts.r#move {
-        let real = check_move_source(&opts.src)?;
-        let root_md = std::fs::metadata(&real)
-            .map_err(|e| NestError::Invalid(format!("{}: {e}", real.display())))?;
-        if !root_md.is_dir() {
-            return Err(NestError::Invalid(
-                "import source must be a directory".into(),
-            ));
-        }
-        let check_root = real.clone();
-        let root_dev = root_md.dev();
-        tokio::task::spawn_blocking(move || check_tree_not_fuse(&check_root, root_dev))
-            .await
-            .map_err(|e| NestError::Io(e.to_string()))??;
-        real
+        let roots = protected_roots(&vfs, mountpoint);
+        let check_src = opts.src.clone();
+        tokio::task::spawn_blocking(move || {
+            let real = check_move_source_with_roots(&check_src, &roots)?;
+            let root_md = std::fs::metadata(&real)
+                .map_err(|e| NestError::Invalid(format!("{}: {e}", real.display())))?;
+            if !root_md.is_dir() {
+                return Err(NestError::Invalid(
+                    "import source must be a directory".into(),
+                ));
+            }
+            check_move_tree_with_roots(&real, root_md.dev(), &roots)?;
+            Ok::<_, NestError>(real)
+        })
+        .await
+        .map_err(|e| NestError::Io(e.to_string()))??
     } else {
         let src_md = std::fs::metadata(&opts.src)
             .map_err(|e| NestError::Invalid(format!("{}: {e}", opts.src.display())))?;
@@ -328,6 +319,76 @@ pub async fn run(
         }
         opts.src.clone()
     };
+    run_checked(vfs, src, opts, progress).await
+}
+
+/// Internal import used exclusively by `Node::mount_with_rescue` (ADR-027) to
+/// move files rescued from a bare mountpoint out of
+/// `<state_dir>/unmounted-<stamp>` into `/.lost+found/`.
+///
+/// Strictly requires `opts.src` to be a direct child of `state_dir` whose name
+/// starts with `unmounted-`, while still enforcing FUSE and non-state-dir
+/// store/mount protections.
+pub async fn run_rescued(
+    vfs: Arc<Vfs>,
+    opts: ImportOptions,
+    mountpoint: Option<&str>,
+    progress: Arc<Mutex<ImportProgress>>,
+) -> NestResult<()> {
+    let state_dir = vfs.data().state_dir().to_path_buf();
+    let other_roots: Vec<ProtectedRoot> = protected_roots(&vfs, mountpoint)
+        .into_iter()
+        .filter(|r| r.kind != ProtectedKind::StateDir)
+        .collect();
+    let check_src = opts.src.clone();
+    let src = tokio::task::spawn_blocking(move || {
+        let state_real = std::fs::canonicalize(&state_dir).map_err(|e| {
+            NestError::Invalid(format!(
+                "cannot verify rescue state_dir {}: {e}",
+                state_dir.display()
+            ))
+        })?;
+        let real = std::fs::canonicalize(&check_src).map_err(|e| {
+            NestError::Invalid(format!(
+                "cannot verify rescued import source {}: {e}",
+                check_src.display()
+            ))
+        })?;
+        let valid_rescue_child = real.parent() == Some(state_real.as_path())
+            && real
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("unmounted-"));
+        if !valid_rescue_child {
+            return Err(NestError::Invalid(format!(
+                "refusing rescued import from {}: expected direct <state_dir>/unmounted-* child",
+                real.display()
+            )));
+        }
+        let root_md = std::fs::metadata(&real)
+            .map_err(|e| NestError::Invalid(format!("{}: {e}", real.display())))?;
+        if !root_md.is_dir() {
+            return Err(NestError::Invalid(
+                "rescued import source must be a directory".into(),
+            ));
+        }
+        // Validate against FUSE, mountpoints, split data_dir, disks, archives
+        // (without triggering on state_dir's own `.sparknest-host` ancestor).
+        check_not_fuse_path(&real)?;
+        check_move_tree_with_roots(&real, root_md.dev(), &other_roots)?;
+        Ok::<_, NestError>(real)
+    })
+    .await
+    .map_err(|e| NestError::Io(e.to_string()))??;
+    run_checked(vfs, src, opts, progress).await
+}
+
+async fn run_checked(
+    vfs: Arc<Vfs>,
+    src: PathBuf,
+    opts: ImportOptions,
+    progress: Arc<Mutex<ImportProgress>>,
+) -> NestResult<()> {
     let scan_src = src.clone();
     let (tf, tb) = tokio::task::spawn_blocking(move || scan(&scan_src))
         .await
@@ -831,10 +892,17 @@ pub async fn import_entries(
     progress: &Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
     if mv {
+        let mut roots = protected_roots(vfs, None);
+        if let Some(a) = archive {
+            roots.push(ProtectedRoot::new(
+                ProtectedKind::ArchiveStore(a.name.clone()),
+                a.store.root().to_path_buf(),
+            ));
+        }
         let srcs: Vec<PathBuf> = entries.iter().map(|e| e.src.clone()).collect();
         tokio::task::spawn_blocking(move || {
             for s in &srcs {
-                check_move_source(s)?;
+                check_move_source_with_roots(s, &roots)?;
             }
             Ok::<_, NestError>(())
         })
@@ -925,6 +993,7 @@ pub async fn import_entries(
 #[cfg(test)]
 mod move_fuse_guard_tests {
     use super::*;
+    use nest_types::move_guard::is_fuse_magic;
 
     #[test]
     fn fuse_magic_classification_and_missing_path_fails_closed() {

@@ -57,8 +57,8 @@ fn make_hf_cache(root: &Path) {
 async fn import_seal_replicate_evict_rules() {
     let c = ready(3).await;
     let n1 = c.node(1);
-    // Source must share a filesystem with node 1's store.
-    let src = c.state_dir(1).join("import-src");
+    // Source must share a filesystem with node 1's store (sibling of state_dir).
+    let src = c.root_dir().join("import-src");
     make_hf_cache(&src);
 
     // Prepare /hub for HF and import with --move.
@@ -378,13 +378,13 @@ async fn import_on_another_host_adopts_blobs_the_namespace_has() {
         .await
         .unwrap();
 
-    let src1 = c.state_dir(1).join("cache1");
+    let src1 = c.root_dir().join("cache1");
     make_hf_cache(&src1);
     std::fs::write(src1.join("blobs/0f/0fweights.refs"), b"models--org--tiny\n").unwrap();
     let p = run_import(&c, 1, src1, true).await;
     assert!(p.errors.is_empty() && p.adopted == 0, "{p:?}");
 
-    let src2 = c.state_dir(2).join("cache2");
+    let src2 = c.root_dir().join("cache2");
     make_hf_cache(&src2);
     std::fs::write(src2.join("blobs/0f/0fweights.refs"), b"models--org--tiny\n").unwrap();
     let repo2 = src2.join("models--org--tiny");

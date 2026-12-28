@@ -1028,9 +1028,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nest-push",
+ "nest-types",
  "nix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
 ]
@@ -1258,6 +1260,7 @@ version = "0.11.2"
 dependencies = [
  "libc",
  "serde",
+ "tempfile",
  "thiserror",
 ]
 

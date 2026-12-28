@@ -741,14 +741,7 @@ impl Node {
         self.mount_at(mp)?;
         if let Some((dir, stamp)) = rescued {
             let dst = format!("/.lost+found/{stamp}/{}/unmounted", self.cfg.node.name);
-            let job = self.placer.import(nest_place::import::ImportOptions {
-                src: dir,
-                dst: dst.clone(),
-                r#move: true,
-                seal: nest_place::import::SealMode::None,
-                // The rescue sits in the state directory, next to the store.
-                copy: true,
-            });
+            let job = self.placer.import_rescued(dir, dst.clone());
             tracing::warn!(job, to = %dst, "importing files written while sparknest was not mounted");
         }
         Ok(())

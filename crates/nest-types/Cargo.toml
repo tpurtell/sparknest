@@ -9,3 +9,6 @@ license.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

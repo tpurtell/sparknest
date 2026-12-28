@@ -6,8 +6,14 @@ use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
+use nest_types::NestError;
+use nest_types::move_guard::{
+    DEFAULT_STATE_DIR, HOST_MARKER, ProtectedKind, ProtectedRoot, STORE_MARKER,
+    check_hf_import_move_with_roots, check_move_source_with_roots,
+};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod push_bench;
@@ -379,10 +385,6 @@ Examples:
     nest import ~/data/imagenet datasets/imagenet
   From a NAS mount, copying, and deleting the source afterwards:
     nest import /mnt/nas/corpus corpora --copy --move --wait";
-
-const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
-
-const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
 const HF_IMPORT_EXAMPLES: &str = "\
 Examples:
@@ -1343,10 +1345,13 @@ fn print_listing_status(v: &Value) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Hf {
-        cmd: HfCmd::Import { mv, .. },
+        cmd: HfCmd::Import { src, mv, .. },
     } = &cli.cmd
     {
-        reject_hf_import_move(*mv)?;
+        reject_hf_import_move(src, *mv, &cli_protected_roots(&cli))?;
+    }
+    if let Cmd::Import { src, mv: true, .. } = &cli.cmd {
+        reject_import_move(src, &cli_protected_roots(&cli))?;
     }
     let c = Client {
         sock: find_socket(&cli)?,
@@ -2878,7 +2883,7 @@ async fn main() -> Result<()> {
                     wait,
                 },
         } => {
-            reject_hf_import_move(*mv)?;
+            reject_hf_import_move(src, *mv, &cli_protected_roots(&cli))?;
             let src = std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
             let hf = if *offline {
                 None
@@ -2914,10 +2919,11 @@ async fn main() -> Result<()> {
             copy,
             wait,
         } => {
-            let src = std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
-            if *mv {
-                reject_fuse_move(&src)?;
-            }
+            let src = if *mv {
+                reject_import_move(src, &cli_protected_roots(&cli))?
+            } else {
+                std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?
+            };
             let v = c
                 .post(
                     "/v1/import",
@@ -3401,43 +3407,247 @@ fn print_cluster_remove(v: &serde_json::Value) {
     }
 }
 
-fn reject_hf_import_move(mv: bool) -> Result<()> {
-    if mv {
-        bail!("{HF_IMPORT_MOVE_DISABLED_MSG}");
-    }
-    Ok(())
+fn default_config_candidates() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    vec![
+        PathBuf::from("/srv/sparknest/node.toml"),
+        PathBuf::from(format!("{home}/sparknest-test/state/node.toml")),
+        PathBuf::from("/srv/sparknest-test/node.toml"),
+    ]
 }
 
-fn reject_fuse_move(path: &std::path::Path) -> Result<()> {
-    let st = nix::sys::statfs::statfs(path)
-        .with_context(|| format!("cannot verify import --move source {}", path.display()))?;
-    #[allow(clippy::unnecessary_cast)]
-    if st.filesystem_type().0 as i64 == FUSE_SUPER_MAGIC {
-        bail!(
-            "refusing import --move from FUSE filesystem ({}): moving from a FUSE mount (such as SparkNest, a symlink to it, or a bind mount of it) could delete cluster data",
-            path.display()
-        );
+fn push_node_toml_roots(path: &Path, out: &mut Vec<ProtectedRoot>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(v) = toml::from_str::<toml::Value>(&text) else {
+        return;
+    };
+    let Some(node) = v.get("node") else {
+        return;
+    };
+    if let Some(dir) = node.get("state_dir").and_then(|d| d.as_str())
+        && !dir.is_empty()
+    {
+        out.push(ProtectedRoot::new(ProtectedKind::StateDir, dir));
     }
-    Ok(())
+    if let Some(dir) = node.get("data_dir").and_then(|d| d.as_str())
+        && !dir.is_empty()
+    {
+        out.push(ProtectedRoot::new(ProtectedKind::DataDir, dir));
+    }
+    if let Some(mp) = node.get("mountpoint").and_then(|m| m.as_str())
+        && !mp.is_empty()
+    {
+        out.push(ProtectedRoot::new(ProtectedKind::Mountpoint, mp));
+    }
+}
+
+fn has_sparknest_state_markers(dir: &Path) -> bool {
+    [
+        "meta.sqlite",
+        "objects",
+        HOST_MARKER,
+        STORE_MARKER,
+        "node.toml",
+        "runstate.json",
+    ]
+    .iter()
+    .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+fn is_generic_parent_dir(dir: &Path) -> bool {
+    matches!(
+        dir.to_str(),
+        Some("/" | "/tmp" | "/var" | "/var/tmp" | "/run" | "/var/run")
+    )
+}
+
+fn cli_protected_roots_from(
+    config: Option<&Path>,
+    socket: Option<&Path>,
+    default_configs: &[PathBuf],
+    default_state_dir: &Path,
+) -> Vec<ProtectedRoot> {
+    let mut roots = Vec::new();
+    if let Some(cfg) = config {
+        push_node_toml_roots(cfg, &mut roots);
+    }
+    if let Some(sock) = socket
+        && let Some(parent) = sock.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        push_node_toml_roots(&parent.join("node.toml"), &mut roots);
+        let is_api_sock =
+            sock.file_name() == Some(OsStr::new("api.sock")) && !is_generic_parent_dir(parent);
+        if is_api_sock || has_sparknest_state_markers(parent) {
+            roots.push(ProtectedRoot::new(ProtectedKind::StateDir, parent));
+        }
+    }
+    for cfg in default_configs {
+        push_node_toml_roots(cfg, &mut roots);
+    }
+    if (config.is_none() && socket.is_none())
+        || std::fs::symlink_metadata(default_state_dir).is_ok()
+    {
+        roots.push(ProtectedRoot::new(
+            ProtectedKind::StateDir,
+            default_state_dir,
+        ));
+    }
+    let mut deduped = Vec::with_capacity(roots.len());
+    for r in roots {
+        if !deduped.contains(&r) {
+            deduped.push(r);
+        }
+    }
+    deduped
+}
+
+fn cli_protected_roots(cli: &Cli) -> Vec<ProtectedRoot> {
+    cli_protected_roots_from(
+        cli.config.as_deref(),
+        cli.socket.as_deref(),
+        &default_config_candidates(),
+        Path::new(DEFAULT_STATE_DIR),
+    )
+}
+
+fn map_move_guard_err(err: NestError) -> anyhow::Error {
+    match err {
+        NestError::Invalid(msg) => anyhow::anyhow!("{msg}"),
+        other => anyhow::Error::from(other),
+    }
+}
+
+fn reject_hf_import_move(src: &Path, mv: bool, roots: &[ProtectedRoot]) -> Result<()> {
+    check_hf_import_move_with_roots(src, mv, roots).map_err(map_move_guard_err)
+}
+
+fn reject_import_move(src: &Path, roots: &[ProtectedRoot]) -> Result<PathBuf> {
+    check_move_source_with_roots(src, roots).map_err(map_move_guard_err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nest_types::move_guard::HF_IMPORT_MOVE_DISABLED_MSG;
+    use std::fs;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn hf_import_move_parses_and_is_refused_with_clear_message() {
         let cli = Cli::try_parse_from(["nest", "hf", "import", "/tmp/hf-cache", "--move"]).unwrap();
         let Cmd::Hf {
-            cmd: HfCmd::Import { mv, .. },
+            cmd: HfCmd::Import { src, mv, .. },
         } = cli.cmd
         else {
             panic!("expected hf import");
         };
         assert!(mv);
-        let err = reject_hf_import_move(mv).unwrap_err().to_string();
+        let err = reject_hf_import_move(&src, mv, &[])
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, HF_IMPORT_MOVE_DISABLED_MSG);
-        assert!(reject_hf_import_move(false).is_ok());
+        assert!(reject_hf_import_move(&src, false, &[]).is_ok());
+    }
+
+    #[test]
+    fn cli_protected_roots_guard_import_and_hf_import_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let state = base.join("srv-state");
+        let data = base.join("split-data");
+        let mount = base.join("mnt-sparknest");
+        let external = base.join("srv-state-external");
+        fs::create_dir_all(state.join("blobs/00")).unwrap();
+        fs::create_dir_all(data.join("objects/00")).unwrap();
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(state.join("meta.sqlite"), b"meta").unwrap();
+        fs::write(state.join("blobs/00/a"), b"blob").unwrap();
+        fs::write(external.join("ok.bin"), b"ok").unwrap();
+
+        let cfg_path = base.join("node.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[node]\nid = 1\nname = \"n1\"\nstate_dir = {:?}\ndata_dir = {:?}\nmountpoint = {:?}\n",
+                state.display().to_string(),
+                data.display().to_string(),
+                mount.display().to_string(),
+            ),
+        )
+        .unwrap();
+
+        let roots = cli_protected_roots_from(
+            Some(&cfg_path),
+            None,
+            &[],
+            &base.join("nonexistent-default-state"),
+        );
+        let sym_state = base.join("sym-state");
+        let sym_mount = base.join("sym-mount");
+        symlink(state.join("blobs"), &sym_state).unwrap();
+        symlink(&mount, &sym_mount).unwrap();
+
+        for (p, expect) in [
+            (state.clone(), "state directory"),
+            (state.join("blobs/00"), "state directory"),
+            (state.join("meta.sqlite"), "state directory"),
+            (state.join("missing/child"), "state directory"),
+            (sym_state, "state directory"),
+            (data.clone(), "data directory"),
+            (data.join("objects/00"), "data directory"),
+            (mount.clone(), "FUSE"),
+            (sym_mount, "FUSE"),
+            (base.clone(), "contains"),
+        ] {
+            let err = reject_import_move(&p, &roots).unwrap_err().to_string();
+            assert!(
+                err.contains("refusing import --move") && err.contains(expect),
+                "import --move {}: {err}",
+                p.display()
+            );
+            let hf_err = reject_hf_import_move(&p, true, &roots)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                hf_err.contains("refusing import --move") && hf_err.contains(expect),
+                "hf import --move {}: {hf_err}",
+                p.display()
+            );
+        }
+
+        // Socket-only discovery (no node.toml): parent with api.sock is still protected.
+        let sock_roots = cli_protected_roots_from(
+            None,
+            Some(&state.join("api.sock")),
+            &[],
+            &base.join("nonexistent-default-state"),
+        );
+        assert!(reject_import_move(&state, &sock_roots).is_err());
+        assert!(reject_import_move(&base, &sock_roots).is_err());
+
+        // Default /srv/sparknest fallback when neither --config nor --socket is given.
+        let default_state = base.join("default-srv-sparknest");
+        let default_roots = cli_protected_roots_from(None, None, &[], &default_state);
+        let def_err = reject_import_move(&default_state.join("objects"), &default_roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            def_err.contains("refusing import --move") && def_err.contains("state directory"),
+            "{def_err}"
+        );
+
+        // Legitimate external sibling succeeds for import --move and hits MOVE_DISABLED_MSG
+        // for hf import --move.
+        assert_eq!(reject_import_move(&external, &roots).unwrap(), external);
+        assert_eq!(
+            reject_hf_import_move(&external, true, &roots)
+                .unwrap_err()
+                .to_string(),
+            HF_IMPORT_MOVE_DISABLED_MSG
+        );
     }
 
     #[test]

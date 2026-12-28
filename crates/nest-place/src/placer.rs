@@ -2151,9 +2151,34 @@ impl Placer {
     /// Import a local directory into the namespace (this node's store).
     pub fn import(self: &Arc<Self>, opts: crate::import::ImportOptions) -> u64 {
         let what = format!("import {} -> {}", opts.src.display(), opts.dst);
+        let mountpoint = self.admin.mountpoint.clone();
         tracing::info!(src = %opts.src.display(), dst = %opts.dst, r#move = opts.r#move, copy = opts.copy, "import started");
-        self.local_job(what, move |vfs, progress, _| {
-            crate::import::run(vfs, opts, progress)
+        self.local_job(what, move |vfs, progress, _| async move {
+            crate::import::run_with_mountpoint(vfs, opts, mountpoint.as_deref(), progress).await
+        })
+    }
+
+    /// Internal import used exclusively by `Node::mount_with_rescue` (ADR-027)
+    /// to move files rescued from a bare mountpoint out of
+    /// `<state_dir>/unmounted-<stamp>` into `/.lost+found/`.
+    pub fn import_rescued(self: &Arc<Self>, src: std::path::PathBuf, dst: String) -> u64 {
+        let what = format!("import {} -> {}", src.display(), dst);
+        let mountpoint = self.admin.mountpoint.clone();
+        tracing::info!(src = %src.display(), %dst, "rescued unmounted import started");
+        self.local_job(what, move |vfs, progress, _| async move {
+            crate::import::run_rescued(
+                vfs,
+                crate::import::ImportOptions {
+                    src,
+                    dst,
+                    r#move: true,
+                    seal: crate::import::SealMode::None,
+                    copy: true,
+                },
+                mountpoint.as_deref(),
+                progress,
+            )
+            .await
         })
     }
 
@@ -2166,11 +2191,20 @@ impl Placer {
             if opts.spread { " (spread)" } else { "" }
         );
         let me = self.clone();
+        let mountpoint = self.admin.mountpoint.clone();
         tracing::info!(src = %opts.src.display(), hub = %opts.hub, r#move = opts.r#move, hf = ?opts.hf, "hf import started");
         self.local_job(what, move |vfs, progress, notes| async move {
             let outcomes = Arc::new(Mutex::new(Vec::new()));
             let spread = opts.spread.then(|| me.clone());
-            let r = crate::hfimport::run(vfs, opts, progress, outcomes.clone(), spread).await;
+            let r = crate::hfimport::run_with_mountpoint(
+                vfs,
+                opts,
+                mountpoint.as_deref(),
+                progress,
+                outcomes.clone(),
+                spread,
+            )
+            .await;
             let mut n = notes.lock();
             for o in outcomes.lock().iter() {
                 n.push(format!(

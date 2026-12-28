@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Refusal message returned whenever `hf import --move` is requested (#1512).
-pub const MOVE_DISABLED_MSG: &str = "--move is disabled in 0.11.2 for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
+pub const MOVE_DISABLED_MSG: &str = nest_types::move_guard::HF_IMPORT_MOVE_DISABLED_MSG;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HfImportOptions {
@@ -403,8 +403,31 @@ pub async fn run(
     outcomes: Arc<Mutex<Vec<RepoOutcome>>>,
     spread: Option<Arc<crate::placer::Placer>>,
 ) -> NestResult<()> {
+    run_with_mountpoint(vfs, opts, None, progress, outcomes, spread).await
+}
+
+pub async fn run_with_mountpoint(
+    vfs: Arc<Vfs>,
+    opts: HfImportOptions,
+    mountpoint: Option<&str>,
+    progress: Arc<Mutex<ImportProgress>>,
+    outcomes: Arc<Mutex<Vec<RepoOutcome>>>,
+    spread: Option<Arc<crate::placer::Placer>>,
+) -> NestResult<()> {
     if opts.r#move {
-        return Err(NestError::Invalid(MOVE_DISABLED_MSG.into()));
+        let mut roots = crate::import::protected_roots(&vfs, mountpoint);
+        if let Some(mh) = &opts.mount_hub {
+            roots.push(crate::import::ProtectedRoot::new(
+                crate::import::ProtectedKind::Mountpoint,
+                mh.clone(),
+            ));
+        }
+        let check = opts.src.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::import::check_hf_import_move_with_roots(&check, true, &roots)
+        })
+        .await
+        .map_err(|e| NestError::Io(e.to_string()))??;
     }
     let archive = match &opts.archive {
         Some(name) => Some(archive_here(&vfs, name)?),

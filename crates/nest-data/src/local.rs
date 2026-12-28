@@ -335,6 +335,11 @@ impl DataNode {
         self.meta.get().expect("DataNode::attach not called")
     }
 
+    /// True once [`DataNode::attach`] has attached metadata.
+    pub fn has_meta(&self) -> bool {
+        self.meta.get().is_some()
+    }
+
     /// Number of object deletions completed (for tests and metrics).
     pub fn deletions(&self) -> u64 {
         self.deletions.load(Ordering::Relaxed)
@@ -399,6 +404,9 @@ impl DataNode {
 
     /// The disks metadata records for this host: (id, name, path).
     pub fn disk_rows(&self) -> Vec<(StoreId, String, String)> {
+        if !self.has_meta() {
+            return Vec::new();
+        }
         self.with_reader(query::stores)
             .unwrap_or_default()
             .into_iter()
@@ -406,6 +414,24 @@ impl DataNode {
             .filter_map(|r| {
                 let cfg: DiskConfig = serde_json::from_str(&r.config).ok()?;
                 Some((r.id, r.name, cfg.path))
+            })
+            .collect()
+    }
+
+    /// Archive stores metadata records with this host as a gateway: (id, name, path).
+    pub fn gateway_archive_rows(&self) -> Vec<(StoreId, String, String)> {
+        if !self.has_meta() {
+            return Vec::new();
+        }
+        self.with_reader(query::stores)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| is_archive(r.id))
+            .filter_map(|r| {
+                let cfg: ArchiveConfig = serde_json::from_str(&r.config).ok()?;
+                cfg.gateways
+                    .contains(&self.id)
+                    .then_some((r.id, r.name, cfg.path))
             })
             .collect()
     }

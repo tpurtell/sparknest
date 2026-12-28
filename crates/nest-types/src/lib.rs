@@ -1,12 +1,14 @@
 //! Shared vocabulary for every sparknest crate.
 //!
 //! Identifiers are plain newtypes over integers so they are cheap to copy,
-//! store in SQLite, and put on the wire. Nothing in here performs I/O.
+//! store in SQLite, and put on the wire. [`move_guard`] holds the shared
+//! path-safety checks for `import --move` and `hf import --move`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 mod error;
+pub mod move_guard;
 pub use error::{NestError, NestResult};
 
 macro_rules! id_type {

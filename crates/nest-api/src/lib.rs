@@ -1014,10 +1014,13 @@ struct ImportReq {
 async fn import(State(api): State<Api>, Json(r): Json<ImportReq>) -> R<serde_json::Value> {
     let src: std::path::PathBuf = r.src.into();
     if r.r#move {
+        let roots = nest_place::import::protected_roots(&api.vfs, api.mountpoint.as_deref());
         let check = src.clone();
-        tokio::task::spawn_blocking(move || nest_place::import::check_move_source(&check))
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+        tokio::task::spawn_blocking(move || {
+            nest_place::import::check_move_source_with_roots(&check, &roots)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     }
     let opts = ImportOptions {
         src,
@@ -1069,18 +1072,28 @@ struct HfImportReq {
 }
 
 async fn hf_import(State(api): State<Api>, Json(r): Json<HfImportReq>) -> R<serde_json::Value> {
+    let src: std::path::PathBuf = r.src.into();
     if r.r#move {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            nest_place::hfimport::MOVE_DISABLED_MSG.into(),
-        ));
+        let roots = nest_place::import::protected_roots(&api.vfs, api.mountpoint.as_deref());
+        let check = src.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            nest_place::import::check_hf_import_move_with_roots(&check, true, &roots)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Err(err) = res {
+            return Err(match err {
+                NestError::Invalid(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+                other => ApiError::from(other),
+            });
+        }
     }
     let mount_hub = api
         .mountpoint
         .as_ref()
         .map(|m| std::path::Path::new(m).join(api.hub.trim_start_matches('/')));
     let opts = nest_place::hfimport::HfImportOptions {
-        src: r.src.into(),
+        src,
         hub: api.hub.clone(),
         mount_hub,
         hf: r.hf.map(Into::into),
