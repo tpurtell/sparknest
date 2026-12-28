@@ -1280,10 +1280,10 @@ impl Handler for AdminService {
                 AdminReq::Net => AdminResp::Net(Box::new(a.net())),
                 AdminReq::PushLoads { group } => AdminResp::PushLoads(a.push_loads(group)),
                 AdminReq::PushTimes => AdminResp::PushTimes(
-                    a.push_loads(None)
-                        .into_iter()
-                        .map(|r| (r.group, r.source_times))
-                        .collect(),
+                    a.push
+                        .get()
+                        .and_then(|w| w.upgrade())
+                        .map_or_else(Vec::new, |p| p.source_times()),
                 ),
                 AdminReq::StoreReads => AdminResp::StoreReads(a.vfs.store_reads()),
                 AdminReq::Disks => {
@@ -1682,7 +1682,7 @@ mod tests {
             r.source_times = vec![
                 nest_data::push_record::SourceTimes {
                     read_wait_us: 11,
-                    copy_us: 22,
+                    pack_us: 22,
                     credit_wait_us: 33,
                     send_wait_us: 44,
                 };

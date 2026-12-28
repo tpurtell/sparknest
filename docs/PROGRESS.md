@@ -5,7 +5,7 @@ what is next. Keep entries short; link to benchmarks and ADRs.
 
 ## 2026-12-28 — A push load's record says where each source spent its time (after 0.11.2; #1526, ADR-122)
 
-Each source's task times its waits for reads, its copying, its waits for
+Each source's task times its waits for reads, its packing, its waits for
 credits and its waits for a send in flight; `/v1/push/loads` shows them
 per source as `source_times`. Measured with a private cluster
 (benchmarks/M18-PUSH-SOURCE.md): alone a source is as fast as its disk;

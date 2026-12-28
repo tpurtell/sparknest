@@ -26,18 +26,24 @@ pub enum Outcome {
     Failed,
 }
 
-/// Where a source's one task spent its time, in microseconds (cumulative):
-/// what limits a source that is slower than its disk. The rest of its time
-/// is planning its reads and handing slots to their sends.
+/// Where a source's one task spent its time, in microseconds (cumulative,
+/// and of a wait in progress what has passed of it). They point to what
+/// holds a source up; they do not prove it. The rest of its time is planning
+/// its reads and handing slots to their sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceTimes {
-    /// Waiting for its next read: the disk is the limit.
+    /// Waiting for its next read (or, after that failed, for the same
+    /// bytes from another holder): the disk is behind.
     pub read_wait_us: u64,
-    /// Copying what it read into slots.
-    pub copy_us: u64,
+    /// Packing what it read into slots, less the waits below. Not the
+    /// copying alone: a lock it waited for and a processor it did not get
+    /// are in it too (a slot for a rank on its own host is copied into the
+    /// ring under the push state's lock, which the task also takes).
+    pub pack_us: u64,
     /// Waiting for a rank host's credit, with full slots set aside.
     pub credit_wait_us: u64,
-    /// Waiting for a send in flight to finish: its place or its staging.
+    /// Waiting for a send in flight: its place or its staging slot, and at
+    /// the stream's end its completion.
     pub send_wait_us: u64,
 }
 
@@ -150,7 +156,7 @@ impl Record {
             return;
         };
         now.read_wait_us = now.read_wait_us.max(t.read_wait_us);
-        now.copy_us = now.copy_us.max(t.copy_us);
+        now.pack_us = now.pack_us.max(t.pack_us);
         now.credit_wait_us = now.credit_wait_us.max(t.credit_wait_us);
         now.send_wait_us = now.send_wait_us.max(t.send_wait_us);
     }
@@ -242,9 +248,9 @@ mod tests {
     #[test]
     fn a_sources_times_never_go_backwards() {
         let mut r = Record::new(1, "h".into(), 0, vec!["a".into(), "b".into()], vec![], 0);
-        let t = |read_wait_us, copy_us, credit_wait_us, send_wait_us| SourceTimes {
+        let t = |read_wait_us, pack_us, credit_wait_us, send_wait_us| SourceTimes {
             read_wait_us,
-            copy_us,
+            pack_us,
             credit_wait_us,
             send_wait_us,
         };

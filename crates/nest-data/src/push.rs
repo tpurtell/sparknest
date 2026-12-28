@@ -719,6 +719,8 @@ pub struct Push {
     /// Tests: hold each RDMA landing this many milliseconds before it is
     /// handed on, as when the completion thread falls behind.
     landing_delay_ms: AtomicU64,
+    /// Tests: this hub takes a source's `Times` only after this long.
+    times_delay_ms: AtomicU64,
     /// Tests: how long resolving and ordering a plan take longer, and what
     /// `PLAN_WAIT` is instead.
     slow_plans: Mutex<Option<SlowPlans>>,
@@ -897,6 +899,7 @@ impl Push {
             fail_lane: AtomicBool::new(false),
             reject_posts: AtomicBool::new(false),
             landing_delay_ms: AtomicU64::new(0),
+            times_delay_ms: AtomicU64::new(0),
             slow_plans: Default::default(),
             buffered: Default::default(),
         });
@@ -1189,6 +1192,10 @@ impl Push {
                     source,
                     times,
                 } => {
+                    let delay = me.times_delay_ms.load(Ordering::Relaxed);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
                     me.times(group, source, times);
                     Ok(())
                 }
@@ -1747,7 +1754,10 @@ impl Push {
         }
     }
 
-    /// A source's times so far: into the load's record.
+    /// A source's times so far: into the load's record, while the load
+    /// runs. What a source reports after the hub ended the load (it failed,
+    /// or its last source was done) is dropped: the record then has the
+    /// times of the source's last report before, at most a tick older.
     fn times(&self, group: u64, source: Src, times: crate::push_record::SourceTimes) {
         let mut st = self.state.lock();
         let State { hub, history, .. } = &mut *st;
@@ -1760,6 +1770,22 @@ impl Push {
         if let Some(r) = history.get_mut(group) {
             r.times(i, times);
         }
+    }
+
+    /// Tests: take every source's `Times` only after `d`.
+    pub fn delay_times(&self, d: Duration) {
+        self.times_delay_ms
+            .store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Each recorded load's sources' times, by group: what `history`'s
+    /// records carry, without copying the records and their bins.
+    pub fn source_times(&self) -> Vec<(u64, Vec<crate::push_record::SourceTimes>)> {
+        let st = self.state.lock();
+        st.history
+            .all()
+            .map(|r| (r.group, r.source_times.clone()))
+            .collect()
     }
 
     /// End the load's record.
@@ -2779,14 +2805,18 @@ impl Push {
                     loop {
                         t.tick().await;
                         let _ = me2.send(hub, c.msg(group, src)).await;
-                        let _ = me2.send(hub, c.times(group, src)).await;
+                        let times = me2.send(hub, c.times(group, src));
+                        let _ = tokio::time::timeout(TIMES_WAIT, times).await;
                     }
                 })
             };
             let failed = s.run(&patterns, files).await;
             ticker.abort();
             let _ = me.send(hub, counters.msg(group, src)).await;
-            let _ = me.send(hub, counters.times(group, src)).await;
+            // Its last times, if the hub takes them at once: after
+            // `SourceDone` the hub may have closed the load's record.
+            let times = me.send(hub, counters.times(group, src));
+            let _ = tokio::time::timeout(TIMES_WAIT, times).await;
             let slots = std::mem::take(&mut s.sent);
             // After a whole load its buffers are free before the hub hears
             // that it is done. After a cancelled one, reads still running in
@@ -3098,13 +3128,9 @@ struct Counters {
     local: AtomicU64,
     /// A lane failure can flush many writes. Send one End per stream.
     ending: AtomicBool,
-    /// Where the stream's task has spent its time, in nanoseconds: waiting
-    /// for a read, copying into slots, waiting for a credit, and waiting
-    /// for a send in flight to finish (its place, or its staging slot).
-    read_wait: AtomicU64,
-    copy: AtomicU64,
-    credit_wait: AtomicU64,
-    send_wait: AtomicU64,
+    /// Where the stream's task has spent its time, and what it waits for
+    /// now. A lock taken once per wait and per read, and by each report.
+    times: Mutex<TaskTimes>,
 }
 
 impl Counters {
@@ -3130,25 +3156,85 @@ impl Counters {
         }
     }
 
+    /// The task starts to wait for `what`.
+    fn waiting(&self, what: Wait) {
+        self.times.lock().running = Some((what, std::time::Instant::now()));
+    }
+
+    /// Its wait is over; how long it was, in nanoseconds.
+    fn waited(&self) -> u64 {
+        let mut t = self.times.lock();
+        let Some((what, since)) = t.running.take() else {
+            return 0;
+        };
+        let ns = since.elapsed().as_nanos() as u64;
+        *t.of(what) += ns;
+        ns
+    }
+
+    /// It packed a read for `ns` nanoseconds, its waits not counted.
+    fn packed(&self, ns: u64) {
+        self.times.lock().pack += ns;
+    }
+
+    /// The times so far, with the wait that runs now up to this moment: a
+    /// source that hangs waiting shows what it waits for. That wait is
+    /// added to its total only when it ends, so never twice.
     fn times(&self, group: u64, source: Src) -> PushMsg {
-        let us = |a: &AtomicU64| a.load(Ordering::Relaxed) / 1000;
+        let mut t = *self.times.lock();
+        if let Some((what, since)) = t.running {
+            *t.of(what) += since.elapsed().as_nanos() as u64;
+        }
         PushMsg::Times {
             group,
             source,
             times: crate::push_record::SourceTimes {
-                read_wait_us: us(&self.read_wait),
-                copy_us: us(&self.copy),
-                credit_wait_us: us(&self.credit_wait),
-                send_wait_us: us(&self.send_wait),
+                read_wait_us: t.read / 1000,
+                pack_us: t.pack / 1000,
+                credit_wait_us: t.credit / 1000,
+                send_wait_us: t.send / 1000,
             },
         }
     }
 }
 
-/// Add the time since `since` to `to`.
-fn spent(to: &AtomicU64, since: std::time::Instant) {
-    to.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+/// What a source's task waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// A read: its own, or after that failed the same bytes from another
+    /// holder.
+    Read,
+    /// A rank host's credit.
+    Credit,
+    /// A send in flight: its place, its staging slot, or at the end of the
+    /// stream its completion.
+    Send,
 }
+
+/// A source's times in nanoseconds, and its wait in progress.
+#[derive(Clone, Copy, Default)]
+struct TaskTimes {
+    read: u64,
+    pack: u64,
+    credit: u64,
+    send: u64,
+    running: Option<(Wait, std::time::Instant)>,
+}
+
+impl TaskTimes {
+    fn of(&mut self, what: Wait) -> &mut u64 {
+        match what {
+            Wait::Read => &mut self.read,
+            Wait::Credit => &mut self.credit,
+            Wait::Send => &mut self.send,
+        }
+    }
+}
+
+/// How long a source waits for the hub to take its times: they are for
+/// the record only, and must hold up neither its reports of what it sent
+/// nor the end of its stream.
+const TIMES_WAIT: Duration = Duration::from_millis(200);
 
 struct Stream {
     hub: NodeId,
@@ -3180,7 +3266,7 @@ struct Stream {
     counters: Arc<Counters>,
     /// Nanoseconds this stream's task has waited (for a credit, or for a
     /// send in flight) since it last began packing a read: taken off that
-    /// read's packing time, the rest is copying.
+    /// read's packing time.
     waited: u64,
 }
 
@@ -3336,14 +3422,14 @@ impl Stream {
                 }));
                 next += 1;
             }
-            let waiting = std::time::Instant::now();
+            self.counters.waiting(Wait::Read);
             let read = ahead
                 .pop_front()
                 .expect("a read in flight")
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
-            spent(&self.counters.read_wait, waiting);
+            self.counters.waited();
             if reads.get(k + 1).is_none_or(|r| r.0 != i) {
                 objs[i] = Opened::default();
             }
@@ -3355,9 +3441,12 @@ impl Stream {
                 Err(why) if !self.cancelled() => {
                     let f = &files[i];
                     tracing::warn!(file = f.file.0, offset = at, %why, "push read failed; trying another holder");
-                    vfs.push_read_any(f.file, f.generation, at, (end - at) as usize)
-                        .await
-                        .map_err(|e| format!("{why}; from another copy: {e}"))
+                    self.counters.waiting(Wait::Read);
+                    let other = vfs
+                        .push_read_any(f.file, f.generation, at, (end - at) as usize)
+                        .await;
+                    self.counters.waited();
+                    other.map_err(|e| format!("{why}; from another copy: {e}"))
                 }
                 other => other,
             };
@@ -3367,9 +3456,10 @@ impl Stream {
                 Ok(buf) => self.pack(patterns, &index[i], at, end, &buf).await,
                 Err(e) => Err(e),
             };
-            // Packing is copying, but for the waits within it.
-            let copying = (packing.elapsed().as_nanos() as u64).saturating_sub(self.waited);
-            self.counters.copy.fetch_add(copying, Ordering::Relaxed);
+            // All of it but the waits within it: the copies, and whatever
+            // else kept the task (a lock, a busy processor).
+            let all = packing.elapsed().as_nanos() as u64;
+            self.counters.packed(all.saturating_sub(self.waited));
             if let Err(e) = packed {
                 failed.push((files[i].index, e));
                 if self.cancelled() {
@@ -3392,7 +3482,11 @@ impl Stream {
         if let Err(e) = last.and(self.drain(0).await) {
             failed.push((u32::MAX, e));
         }
-        while let Some(r) = self.sends.join_next().await {
+        loop {
+            self.counters.waiting(Wait::Send);
+            let r = self.sends.join_next().await;
+            self.counters.waited();
+            let Some(r) = r else { break };
             if let Err(e) = r.map_err(|e| e.to_string()).and_then(|x| x) {
                 failed.push((u32::MAX, e));
             }
@@ -3437,9 +3531,9 @@ impl Stream {
                 let buf = match &self.pool {
                     _ if host == self.me.host => SlotBuf::Local(self.bufs.slot(len)),
                     Some(p) if len <= p.slot_bytes() => {
-                        let waiting = std::time::Instant::now();
+                        self.counters.waiting(Wait::Send);
                         let slot = p.acquire(len).await;
-                        self.wait_over(waiting, false);
+                        self.waited += self.counters.waited();
                         SlotBuf::Staged(slot)
                     }
                     _ => SlotBuf::Plain(vec![0u8; len]),
@@ -3493,22 +3587,13 @@ impl Stream {
             if self.n_parked <= keep {
                 return Ok(());
             }
-            let waiting = std::time::Instant::now();
+            self.counters.waiting(Wait::Credit);
             let late = tokio::time::timeout(STALL, woken).await.is_err();
-            self.wait_over(waiting, true);
+            self.waited += self.counters.waited();
             if late {
                 return Err("no credit came".into());
             }
         }
-    }
-
-    /// The task waited since `since`: for a credit, or for a send in flight.
-    fn wait_over(&mut self, since: std::time::Instant, credit: bool) {
-        let ns = since.elapsed().as_nanos() as u64;
-        self.waited += ns;
-        let c = &self.counters;
-        let to = if credit { &c.credit_wait } else { &c.send_wait };
-        to.fetch_add(ns, Ordering::Relaxed);
     }
 
     /// Tell each rank's host whether this stream needs its grants: it does
@@ -3541,9 +3626,9 @@ impl Stream {
                 .unwrap_or(0),
         );
         while self.sends.len() >= limit {
-            let waiting = std::time::Instant::now();
+            self.counters.waiting(Wait::Send);
             let res = self.sends.join_next().await;
-            self.wait_over(waiting, false);
+            self.waited += self.counters.waited();
             if let Some(res) = res {
                 res.map_err(|e| e.to_string())??;
             }
@@ -3784,6 +3869,53 @@ fn is_lane_failure(e: &NestError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn times_of(c: &Counters) -> crate::push_record::SourceTimes {
+        let src = Src::host(NodeId(1));
+        match c.times(1, src) {
+            PushMsg::Times { times, .. } => times,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A report taken while the task waits has that wait up to now; once
+    /// the wait is over it is counted once, not again on top.
+    #[test]
+    fn a_wait_in_progress_is_reported_and_never_counted_twice() {
+        let c = Counters::new(1);
+        c.waiting(Wait::Credit);
+        std::thread::sleep(Duration::from_millis(30));
+        let during = times_of(&c);
+        assert!(during.credit_wait_us >= 30_000, "{during:?}");
+        assert_eq!(
+            (during.read_wait_us, during.send_wait_us, during.pack_us),
+            (0, 0, 0)
+        );
+        let ns = c.waited();
+        let after = times_of(&c);
+        assert_eq!(after.credit_wait_us, ns / 1000);
+        assert!(after.credit_wait_us >= during.credit_wait_us);
+        assert!(
+            after.credit_wait_us < 2 * during.credit_wait_us + 20_000,
+            "{after:?}"
+        );
+        // No wait runs now: time passing adds nothing, nor does a second end.
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(c.waited(), 0);
+        assert_eq!(times_of(&c), after);
+        // Each kind to its own total, packing beside them.
+        c.waiting(Wait::Read);
+        c.waited();
+        c.waiting(Wait::Send);
+        std::thread::sleep(Duration::from_millis(2));
+        c.packed(7_000_000);
+        let last = times_of(&c);
+        assert!(
+            last.send_wait_us >= 2_000 && last.pack_us == 7_000,
+            "{last:?}"
+        );
+        assert_eq!(last.credit_wait_us, after.credit_wait_us);
+    }
 
     fn rank_slot() -> RankSlot {
         RankSlot {
@@ -4321,6 +4453,7 @@ mod tests {
             fail_lane: AtomicBool::new(false),
             reject_posts: AtomicBool::new(false),
             landing_delay_ms: AtomicU64::new(0),
+            times_delay_ms: AtomicU64::new(0),
             slow_plans: Default::default(),
             buffered: Default::default(),
         }

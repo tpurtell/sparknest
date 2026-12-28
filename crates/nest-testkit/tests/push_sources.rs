@@ -833,6 +833,131 @@ async fn a_cancelled_push_frees_the_sources_buffers() {
     assert!(out[0] == a);
 }
 
+/// A rank that never releases a slot: the source waits for a credit that
+/// does not come. The load's record shows that wait while it lasts, not
+/// only once it is over (it never is: the engine then leaves).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_wait_for_a_credit_that_never_comes_shows_in_the_record() {
+    let (c, h) = ready().await;
+    let a = pattern(64 << 20, 47);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    let (hub, at) = (c.push_socket(h.hub), c.push_socket(h.source));
+    let (host, arena) = (format!("n{}", h.source), a.len() as u64);
+    let (stuck, is_stuck) = std::sync::mpsc::channel::<()>();
+    let (go, leave) = std::sync::mpsc::channel::<()>();
+    let engine = tokio::task::spawn_blocking(move || {
+        let wait = Some(Duration::from_secs(20));
+        let spec = RankSpec {
+            rank: 0,
+            host,
+            arena_bytes: arena,
+        };
+        let g = Coordinator::create(&hub, vec![spec], vec!["/a.bin".into()], wait).unwrap();
+        g.patterns(vec![Pattern {
+            run: RUN as u32,
+            dims: vec![Dim {
+                steps: Steps::Count((arena as usize / RUN) as u32),
+                src_stride: RUN as u64,
+                dst_stride: RUN as u64,
+            }],
+        }])
+        .unwrap();
+        g.entries(vec![Entry {
+            file: 0,
+            pattern: 0,
+            src_base: 0,
+            dst_base: 0,
+            rank: 0,
+        }])
+        .unwrap();
+        let (group, token) = (g.group, g.token);
+        let rank = std::thread::spawn(move || {
+            let ring = memfd((SLOTS * SLOT_BYTES) as usize);
+            let args = JoinArgs {
+                group,
+                token,
+                rank: 0,
+                ring_fd: ring.as_raw_fd(),
+                slots: SLOTS,
+                slot_bytes: SLOT_BYTES,
+            };
+            let k = Rank::join(&at, args, wait).unwrap();
+            let mut filled = 0;
+            while filled < SLOTS {
+                if let Some(Event::Filled { .. }) = k.next().unwrap() {
+                    filled += 1;
+                }
+            }
+            (k, ring)
+        });
+        g.start().unwrap();
+        let stopped = rank.join().unwrap();
+        stuck.send(()).unwrap();
+        let _ = leave.recv_timeout(Duration::from_secs(20));
+        drop(g);
+        drop(stopped);
+    });
+    tokio::task::spawn_blocking(move || is_stuck.recv_timeout(Duration::from_secs(20)).unwrap())
+        .await
+        .unwrap();
+    // Every ring slot is full and none comes back. The source sets its 32
+    // slots aside and then only waits; its reports go on every 250 ms.
+    c.eventually(
+        "the wait in progress is reported",
+        Duration::from_secs(10),
+        |c| {
+            let recs = c.node(h.hub).push.history(None);
+            let t = recs.last().expect("a record").source_times[0];
+            t.credit_wait_us >= 1_000_000
+        },
+    )
+    .await;
+    let recs = c.node(h.hub).push.history(None);
+    let rec = recs.last().unwrap();
+    assert_eq!(rec.outcome, nest_data::push_record::Outcome::Running);
+    go.send(()).unwrap();
+    engine.await.unwrap();
+    c.eventually("the buffers are free", Duration::from_secs(10), |c| {
+        c.node(h.source).push.buffer_bytes() == 0
+    })
+    .await;
+    // The record keeps the wait as last reported while the load ran.
+    let recs = c.node(h.hub).push.history(None);
+    assert!(recs.last().unwrap().source_times[0].credit_wait_us >= 1_000_000);
+}
+
+/// A hub slow to take a source's times (they are for the record only)
+/// holds up neither the load nor its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hub_slow_to_take_the_times_does_not_hold_up_the_load() {
+    let (c, h) = ready().await;
+    let a = pattern(48 << 20, 53);
+    sealed(&c, h.source, &[], "a.bin", &a).await;
+    // Longer than the 30 s after which a silent group fails.
+    c.node(h.hub).push.delay_times(Duration::from_secs(40));
+    let t0 = std::time::Instant::now();
+    let (_, out) = push(
+        &c,
+        h.hub,
+        &[h.source],
+        &[("a.bin", a.len())],
+        Duration::ZERO,
+        &Default::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out[0] == a);
+    let took = t0.elapsed();
+    assert!(took < Duration::from_secs(10), "the load took {took:?}");
+    let recs = c.node(h.hub).push.history(None);
+    let rec = recs.last().unwrap();
+    assert_eq!(rec.outcome, nest_data::push_record::Outcome::Done);
+    // Its times never arrived; what it sent did.
+    assert_eq!(rec.source_times[0], Default::default());
+    assert!(rec.rdma_slots[0] + rec.rpc_slots[0] + rec.local_slots[0] > 0);
+}
+
 /// The source's only copy breaks off inside a read while the load runs,
 /// after reads that filled the buffers: the load fails, the rank gets no
 /// old bytes in their place, and the buffers are given back.

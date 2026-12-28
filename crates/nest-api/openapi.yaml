@@ -2927,14 +2927,14 @@ components:
           description: Milliseconds the hub took to reorder the sources' files; null when it kept plan order.
         source_times:
           type: array
-          description: Per source, where its one task has spent its time (microseconds, cumulative); the largest names what limits it. Empty from a hub older than the field, zeros from an older source.
+          description: Per source, where its one task has spent its time (microseconds, cumulative, a wait in progress counted up to the source's last report). A pointer to what holds a source up, not a proof. As of the source's last report while the load ran. Empty from a hub older than the field, zeros from an older source.
           items:
             type: object
             properties:
-              read_wait_us: { type: integer, description: Waiting for its next read (the disk). }
-              copy_us: { type: integer, description: Copying what it read into slots. }
+              read_wait_us: { type: integer, description: Waiting for its next read (the disk), or for the same bytes from another holder. }
+              pack_us: { type: integer, description: "Packing what it read into slots, less the waits: its copies, and also any lock it waited for and any time it had no processor." }
               credit_wait_us: { type: integer, description: Waiting for a rank host's credit. }
-              send_wait_us: { type: integer, description: Waiting for a send in flight to finish. }
+              send_wait_us: { type: integer, description: "Waiting for a send in flight: its place, its staging slot, or at the end its completion." }
     Error:
       type: object
       required: [error]

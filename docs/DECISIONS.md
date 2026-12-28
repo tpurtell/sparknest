@@ -4595,13 +4595,30 @@ source is as fast as its disk; holding two grants of a rank, a Spark
 source with a 12.3 GB/s disk sends 6.1 GB/s through its own NIC; beside
 other memory traffic, raptor's source copies at a third of its speed.
 
-**Decision.** Each source's one task times its waits for reads, its
-copying (packing a read, less the waits within it), its waits for a
-credit, and its waits for a send in flight (its place, or its staging
-slot). It reports them to the hub with every `Sent`, in a new message,
-`PushMsg::Times`; the record keeps them per source as `source_times`
-(microseconds, cumulative). The largest of them names the limit: the
-disk, the copying, or the rank hosts' grants.
+**Decision.** Each source's one task times its waits for reads (and for
+the same bytes from another holder, when its own read failed), its packing
+(a read's packing less the waits within it), its waits for a credit, and
+its waits for a send in flight (its place, its staging slot, and at the
+end its completion). It reports them to the hub with every `Sent`, in a
+new message, `PushMsg::Times`; the record keeps them per source as
+`source_times` (microseconds, cumulative).
+
+- **A wait in progress counts up to the report**, and is added to its
+  total only when it ends: a load that hangs for a credit shows that wait
+  while it hangs, and nothing is counted twice.
+- **Packing is not copying alone.** It holds whatever kept the task
+  between its waits: the copies, a lock it waited for (a same-host slot is
+  copied into the ring under the push state's lock; 14 to 23 % of the task
+  in M18's run beside traffic), a processor it did not get. The times
+  point to what holds a source up: a large read wait to the disk, a large
+  credit wait to the rank hosts' grants, a large packing time to this
+  host's memory, locks or load. They do not prove it.
+- **The times never hold a load up.** The source waits at most 200 ms for
+  the hub to take them, every tick and before `SourceDone`; a `Times` the
+  hub is slow to answer is given up.
+- **After the hub ended a load** (failed, or its last source done) it
+  drops later reports: the record has each source's last report before,
+  at most a tick (250 ms) old.
 
 **Compatibility.** `Times` is appended to `PushMsg`. An older hub refuses
 it and the source goes on; an older source sends none and its times read

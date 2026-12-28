@@ -366,8 +366,8 @@ async fn strided_shares(lanes: bool) {
     // copies together took no longer than the load.
     for i in [i2, i3] {
         let t = full.source_times[i];
-        assert!(t.copy_us > 0, "{t:?}");
-        let all = t.read_wait_us + t.copy_us + t.credit_wait_us + t.send_wait_us;
+        assert!(t.pack_us > 0, "{t:?}");
+        let all = t.read_wait_us + t.pack_us + t.credit_wait_us + t.send_wait_us;
         assert!(
             all / 1000 <= full.elapsed_ms + 1,
             "{t:?} in {}",
@@ -381,8 +381,8 @@ async fn strided_shares(lanes: bool) {
     assert_eq!(listed.source_times, full.source_times);
     let json = listed.json();
     assert_eq!(
-        json["source_times"][i2]["copy_us"],
-        full.source_times[i2].copy_us
+        json["source_times"][i2]["pack_us"],
+        full.source_times[i2].pack_us
     );
     assert_eq!(json["rdma_slots"].as_array().unwrap().len(), 2);
 }

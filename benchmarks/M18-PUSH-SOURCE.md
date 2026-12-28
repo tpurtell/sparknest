@@ -4,8 +4,15 @@
 4.5 GB/s per source, on disks that read 5.5 to 12.8 GB/s. The runs below
 are a private cluster in one process (own folder and sockets, sparknestd's
 allocator), with ranks that check each 1 MiB slot and release it at once.
-The times are those of the source's one task; since this change a load's
-record carries them (`source_times`). GB = 10^9 bytes.
+The times are those of the source's one task, taken with a measuring
+patch that timed the copy itself and the lock apart. A load's record now
+carries coarser ones (`source_times`): its `pack_us` is copying, lock and
+any time without a processor together. GB = 10^9 bytes.
+
+What the record's timers cost was not compared on its own. They are a
+clock read and an uncontended lock per wait and per 16 MiB read; the
+disk-bound run gave 7.0 to 7.1 GB/s before them (M17), with the heavier
+measuring patch, and with them (7.06).
 
 ## One source alone: its disk, or its grants
 
