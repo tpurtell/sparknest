@@ -83,7 +83,14 @@ pub struct Record {
     pub reorder_ms: Option<u64>,
     /// Per source: where its task spent its time, as it last reported
     /// (all zero from a source older than this field).
-    #[serde(default)]
+    ///
+    /// Not part of the serialized record. A record is also the answer to
+    /// `AdminReq::PushLoads` between hosts, which is postcard: fields by
+    /// position, so one field more makes every host of another version
+    /// misread the answer (`#[serde(default)]` supplies a missing field
+    /// only where fields have names). The times travel beside the record
+    /// (`AdminReq::PushTimes`), and the API adds them to a load's JSON.
+    #[serde(skip)]
     pub source_times: Vec<SourceTimes>,
 }
 
@@ -161,6 +168,19 @@ impl Record {
         t
     }
 
+    /// The record as JSON, with its sources' times (the serialized record
+    /// leaves them out: see `source_times`).
+    pub fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "source_times".into(),
+                serde_json::to_value(&self.source_times).unwrap_or_default(),
+            );
+        }
+        v
+    }
+
     /// The record without its bins (for listing).
     pub fn summary(&self) -> Record {
         Record {
@@ -233,11 +253,12 @@ mod tests {
         // A source the load does not have is ignored.
         r.times(2, t(1, 1, 1, 1));
         assert_eq!(r.source_times, vec![t(0, 0, 0, 0), t(10, 25, 30, 41)]);
-        // A record written before the field reads as one without times.
-        let mut old = serde_json::to_value(&r).unwrap();
-        old.as_object_mut().unwrap().remove("source_times");
-        let old: Record = serde_json::from_value(old).unwrap();
-        assert!(old.source_times.is_empty());
+        // The times are no part of the serialized record: they travel
+        // beside it (`AdminReq::PushTimes`), and the API adds them.
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("source_times").is_none());
+        let back: Record = serde_json::from_value(json).unwrap();
+        assert!(back.source_times.is_empty());
     }
 
     #[test]

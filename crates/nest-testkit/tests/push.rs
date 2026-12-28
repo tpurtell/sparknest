@@ -374,6 +374,17 @@ async fn strided_shares(lanes: bool) {
             full.elapsed_ms
         );
     }
+    // Another host lists the hub's loads: the times reach it beside the
+    // records, and its API shows them in the load.
+    let listed = c.node(2).placer.push_loads(None).await.unwrap();
+    let listed = listed.iter().find(|r| r.group == rec.group).unwrap();
+    assert_eq!(listed.source_times, full.source_times);
+    let json = listed.json();
+    assert_eq!(
+        json["source_times"][i2]["copy_us"],
+        full.source_times[i2].copy_us
+    );
+    assert_eq!(json["rdma_slots"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

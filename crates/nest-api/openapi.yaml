@@ -2925,6 +2925,16 @@ components:
         reorder_ms:
           type: [integer, "null"]
           description: Milliseconds the hub took to reorder the sources' files; null when it kept plan order.
+        source_times:
+          type: array
+          description: Per source, where its one task has spent its time (microseconds, cumulative); the largest names what limits it. Empty from a hub older than the field, zeros from an older source.
+          items:
+            type: object
+            properties:
+              read_wait_us: { type: integer, description: Waiting for its next read (the disk). }
+              copy_us: { type: integer, description: Copying what it read into slots. }
+              credit_wait_us: { type: integer, description: Waiting for a rank host's credit. }
+              send_wait_us: { type: integer, description: Waiting for a send in flight to finish. }
     Error:
       type: object
       required: [error]

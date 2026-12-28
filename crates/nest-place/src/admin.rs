@@ -307,6 +307,10 @@ pub(crate) enum AdminReq {
     SyncVoters {
         voters: Vec<VoterEntry>,
     },
+    /// Where each source of this hub's push loads spent its time, per
+    /// load (ADR-122): beside `PushLoads`, whose records keep the layout
+    /// older hosts read. Answers `PushTimes`; older hosts with an error.
+    PushTimes,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -356,6 +360,8 @@ pub(crate) enum AdminResp {
     /// why (`CheckArchive`).
     Checked(Vec<(FileId, String)>),
     Released(nest_data::ReleaseReport),
+    /// Per load (its group): each source's times (`PushTimes`).
+    PushTimes(Vec<(u64, Vec<nest_data::push_record::SourceTimes>)>),
 }
 
 /// Installed by `sparknest-drop-page-cache --install` (root, setuid, mode
@@ -1273,6 +1279,12 @@ impl Handler for AdminService {
                 }
                 AdminReq::Net => AdminResp::Net(Box::new(a.net())),
                 AdminReq::PushLoads { group } => AdminResp::PushLoads(a.push_loads(group)),
+                AdminReq::PushTimes => AdminResp::PushTimes(
+                    a.push_loads(None)
+                        .into_iter()
+                        .map(|r| (r.group, r.source_times))
+                        .collect(),
+                ),
                 AdminReq::StoreReads => AdminResp::StoreReads(a.vfs.store_reads()),
                 AdminReq::Disks => {
                     let a = a.clone();
@@ -1568,6 +1580,122 @@ pub(crate) async fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Record` as 0.11.2 sends it in a `PushLoads` answer (its fields in
+    /// their order). The answer is postcard: fields by position, no names,
+    /// so `#[serde(default)]` supplies nothing and a field more or less
+    /// shifts everything after it.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Record0112 {
+        group: u64,
+        hub: String,
+        started_ms: u64,
+        elapsed_ms: u64,
+        outcome: nest_data::push_record::Outcome,
+        reason: Option<String>,
+        sources: Vec<String>,
+        ranks: Vec<String>,
+        total_bytes: u64,
+        bin_ms: u64,
+        bins: Vec<Vec<Vec<u64>>>,
+        rdma_slots: Vec<u64>,
+        rpc_slots: Vec<u64>,
+        local_slots: Vec<u64>,
+        source_done_ms: Vec<Option<u64>>,
+        rank_done_ms: Vec<Option<u64>>,
+        rings: Vec<Option<nest_data::push::RingState>>,
+        reorder_lookahead: u64,
+        reorder_ms: Option<u64>,
+    }
+
+    fn record_0112(group: u64) -> Record0112 {
+        Record0112 {
+            group,
+            hub: format!("hub{group}"),
+            started_ms: 1000 + group,
+            elapsed_ms: 77,
+            outcome: nest_data::push_record::Outcome::Done,
+            reason: Some("why".into()),
+            sources: vec!["a".into(), "b".into()],
+            ranks: vec!["x".into()],
+            total_bytes: 5 << 30,
+            bin_ms: 250,
+            bins: vec![vec![vec![1], vec![2]]],
+            rdma_slots: vec![3, 4],
+            rpc_slots: vec![0, 1],
+            local_slots: vec![5, 0],
+            source_done_ms: vec![Some(70), None],
+            rank_done_ms: vec![Some(76)],
+            rings: vec![None],
+            reorder_lookahead: 1024,
+            reorder_ms: Some(2),
+        }
+    }
+
+    fn same(new: &nest_data::push_record::Record, old: &Record0112) {
+        assert_eq!(
+            (new.group, &new.hub, new.started_ms, new.elapsed_ms),
+            (old.group, &old.hub, old.started_ms, old.elapsed_ms)
+        );
+        assert_eq!((&new.outcome, &new.reason), (&old.outcome, &old.reason));
+        assert_eq!((&new.sources, &new.ranks), (&old.sources, &old.ranks));
+        assert_eq!(
+            (new.total_bytes, new.bin_ms, &new.bins),
+            (old.total_bytes, old.bin_ms, &old.bins)
+        );
+        assert_eq!(
+            (&new.rdma_slots, &new.rpc_slots, &new.local_slots),
+            (&old.rdma_slots, &old.rpc_slots, &old.local_slots)
+        );
+        assert_eq!(
+            (&new.source_done_ms, &new.rank_done_ms),
+            (&old.source_done_ms, &old.rank_done_ms)
+        );
+        assert_eq!(
+            (new.reorder_lookahead, new.reorder_ms, new.rings.len()),
+            (old.reorder_lookahead, old.reorder_ms, old.rings.len())
+        );
+    }
+
+    /// A host of this version and one of 0.11.2 read each other's
+    /// `PushLoads` answers, two records in each: the record's layout on the
+    /// wire is 0.11.2's, and what is newer travels beside it (`PushTimes`).
+    #[test]
+    fn push_loads_answers_read_the_same_across_versions() {
+        #[derive(Serialize, Deserialize)]
+        enum Answer<R> {
+            PushLoads(Vec<R>),
+        }
+        // 0.11.2's bytes into this version's type.
+        let old = vec![record_0112(1), record_0112(2)];
+        let bytes = nest_rpc::encode(&Answer::PushLoads(old.clone())).unwrap();
+        let Answer::PushLoads(new) =
+            nest_rpc::decode::<Answer<nest_data::push_record::Record>>(&bytes).unwrap();
+        assert_eq!(new.len(), 2);
+        for (n, o) in new.iter().zip(&old) {
+            same(n, o);
+            assert!(n.source_times.is_empty());
+        }
+        // This version's bytes, with times, into 0.11.2's type.
+        let mut with_times = new;
+        for r in &mut with_times {
+            r.source_times = vec![
+                nest_data::push_record::SourceTimes {
+                    read_wait_us: 11,
+                    copy_us: 22,
+                    credit_wait_us: 33,
+                    send_wait_us: 44,
+                };
+                2
+            ];
+        }
+        let bytes = nest_rpc::encode(&Answer::PushLoads(with_times)).unwrap();
+        let Answer::PushLoads(back) = nest_rpc::decode::<Answer<Record0112>>(&bytes).unwrap();
+        assert_eq!(
+            nest_rpc::encode(&back).unwrap(),
+            nest_rpc::encode(&old).unwrap()
+        );
+    }
 
     #[test]
     fn groups_stay_within_their_count_and_bytes() {

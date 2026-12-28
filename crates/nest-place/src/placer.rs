@@ -574,7 +574,27 @@ impl Placer {
             )
             .await
             {
-                Ok(AdminResp::PushLoads(v)) => v,
+                Ok(AdminResp::PushLoads(mut v)) => {
+                    // Its sources' times are not in the records (their
+                    // layout stays what older hosts read); a host that
+                    // has none to give answers with an error.
+                    let asked = if v.is_empty() {
+                        None
+                    } else {
+                        let wait = Duration::from_secs(3);
+                        admin::call(self.rpc(), h.node, &AdminReq::PushTimes, wait)
+                            .await
+                            .ok()
+                    };
+                    if let Some(AdminResp::PushTimes(times)) = asked {
+                        for (group, t) in times {
+                            if let Some(r) = v.iter_mut().find(|r| r.group == group) {
+                                r.source_times = t;
+                            }
+                        }
+                    }
+                    v
+                }
                 _ => Vec::new(),
             }
         }))

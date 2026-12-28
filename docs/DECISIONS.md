@@ -4605,7 +4605,12 @@ disk, the copying, or the rank hosts' grants.
 
 **Compatibility.** `Times` is appended to `PushMsg`. An older hub refuses
 it and the source goes on; an older source sends none and its times read
-zero. A record written before the field reads as one without times.
+zero. The record itself is not changed on the wire: it is also the answer
+to `AdminReq::PushLoads` between hosts, encoded by position (postcard), so
+a field more would make hosts of two versions misread each other's lists
+or drop them (a test holds 0.11.2's layout against it). The times travel
+in an appended request and answer, `AdminReq::PushTimes`, which an older
+host refuses; the API adds them to a load's JSON as `source_times`.
 
 **Not done.** Copying on several tasks was built and measured: no gain
 where copying was the limit, and more processor time (M18). The grants a

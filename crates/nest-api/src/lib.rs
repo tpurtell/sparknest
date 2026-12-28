@@ -325,7 +325,8 @@ async fn push_status(State(api): State<Api>) -> R<serde_json::Value> {
 /// time bins.
 async fn push_loads(State(api): State<Api>) -> R<serde_json::Value> {
     let v = api.placer.push_loads(None).await?;
-    Ok(Json(json!({ "loads": v })))
+    let loads: Vec<_> = v.iter().map(|r| r.json()).collect();
+    Ok(Json(json!({ "loads": loads })))
 }
 
 /// One push load with its time bins: bytes from each source to each rank.
@@ -335,9 +336,7 @@ async fn push_load(
 ) -> R<serde_json::Value> {
     let v = api.placer.push_loads(Some(group)).await?;
     match v.into_iter().find(|r| r.group == group) {
-        Some(r) => Ok(Json(
-            serde_json::to_value(r).map_err(|e| bad(e.to_string()))?,
-        )),
+        Some(r) => Ok(Json(r.json())),
         None => Err(ApiError(StatusCode::NOT_FOUND, "no such load".into())),
     }
 }

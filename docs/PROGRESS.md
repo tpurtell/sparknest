@@ -3,6 +3,16 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-28 — A push load's record says where each source spent its time (after 0.11.2; #1526, ADR-122)
+
+Each source's task times its waits for reads, its copying, its waits for
+credits and its waits for a send in flight; `/v1/push/loads` shows them
+per source as `source_times`. Measured with a private cluster
+(benchmarks/M18-PUSH-SOURCE.md): alone a source is as fast as its disk;
+holding two grants of a rank a Spark source sends 6.1 GB/s from a disk
+that reads 12.3; copying on several tasks gained nothing and is not taken.
+Next: read the times of a real load from seven sources.
+
 ## 2026-12-28 — Version 0.11.2: release notes
 
 - **Larger push manifests:** `sparknestd` now accepts `Files` manifest
