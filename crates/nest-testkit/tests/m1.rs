@@ -666,12 +666,9 @@ async fn crashed_node_reports_lost_replicas_after_a_later_snapshot() {
         let r = c.node(1).meta.propose(mkdir(&format!("d{i}"))).await;
         r.unwrap();
     }
-    let leader = c.node(1).meta.leader().unwrap().0;
-    c.node(leader).meta.compact_now().await.unwrap();
     assert!(c.node(3).meta.metrics().snapshot.is_none());
-    c.heal();
+    heal_by_snapshot(&c).await;
     real_copy_survives(&c, &a, "big.bin").await;
-    assert!(c.node(3).meta.metrics().snapshot.is_some(), "by a snapshot");
 }
 
 /// Node 3 misses some entries and gets a snapshot instead, installed when
@@ -687,7 +684,12 @@ async fn snapshot_to_3(c: &TestCluster, name: &str) {
         let r = c.node(1).meta.propose(mkdir(&format!("{name}{i}"))).await;
         r.unwrap();
     }
-    // Both, as either may lead by the time node 3 is back.
+    heal_by_snapshot(c).await;
+}
+
+/// Healing from a new leader that still has the log would skip the
+/// snapshot and the replica check that the test is exercising.
+async fn heal_by_snapshot(c: &TestCluster) {
     let mut at = u64::MAX;
     for n in [1, 2] {
         c.node(n).meta.compact_now().await.unwrap();

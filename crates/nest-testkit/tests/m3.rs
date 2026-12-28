@@ -355,6 +355,27 @@ enum Lag {
     Persistent,
 }
 
+/// Release even the requests already in flight. Removing a slow filter
+/// only affects new requests, leaving the grant asleep past the lease.
+fn pause_raft(c: &TestCluster, leader: u64, owner: u64) -> tokio::sync::watch::Sender<()> {
+    let (resume, paused) = tokio::sync::watch::channel(());
+    let prior = Arc::new(std::sync::Mutex::new(None::<Arc<dyn nest_rpc::Handler>>));
+    let mut slot = prior.lock().unwrap();
+    let inner = prior.clone();
+    let wrapped = Arc::new(move |peer, body| {
+        let next = inner.lock().unwrap().as_ref().unwrap().clone();
+        let mut paused = paused.clone();
+        Box::pin(async move {
+            if peer == NodeId(leader) {
+                let _ = paused.changed().await;
+            }
+            next.call(peer, body).await
+        }) as futures::future::BoxFuture<'static, Result<bytes::Bytes, String>>
+    });
+    *slot = c.node(owner).rpc.register(nest_rpc::service::RAFT, wrapped);
+    resume
+}
+
 async fn append_during_lag(lag: Lag) {
     let persistent = matches!(lag, Lag::Persistent);
     let mut tuning = nest_testkit::fast_tuning();
@@ -366,12 +387,7 @@ async fn append_during_lag(lag: Lag) {
     let f = file(&c, owner, "log", b"start").await;
     let v = &c.node(leader).vfs;
     let (fh, _) = v.open(f, oflags::WRONLY | oflags::APPEND).await.unwrap();
-    let filter = c.node(owner).rpc.filter();
-    filter.slow(
-        NodeId(leader),
-        nest_rpc::service::RAFT,
-        Duration::from_secs(4),
-    );
+    let resume = pause_raft(&c, leader, owner);
     let lease = c.tuning.lease;
     let started = std::time::Instant::now();
     let write = v.write(fh, 0, b"!".to_vec());
@@ -390,14 +406,14 @@ async fn append_during_lag(lag: Lag) {
         assert!(matches!(result, Err(NestError::Busy(_))), "{result:?}");
         assert!(started.elapsed() >= lease);
         assert_eq!(c.attr(owner, f).unwrap().gen_state, GenState::Stable);
-        filter.unblock_all();
+        drop(resume);
     } else {
         // Leave Raft behind long enough to exhaust eight immediate attempts.
         tokio::select! {
             result = &mut write => panic!("write finished during lag: {result:?}"),
             () = tokio::time::sleep(Duration::from_millis(300)) => {}
         }
-        filter.unblock_all();
+        drop(resume);
         if matches!(lag, Lag::CallerPaused) {
             // Do not poll the append while the owner catches up. Resume
             // after a full lease, as if a slow refresh spent the budget.
