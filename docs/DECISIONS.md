@@ -4780,62 +4780,96 @@ durability, and `choose_seed` compares `meta.sqlite`'s `last_applied`).
   older voter handles `MetaReq::Sync` by fsyncing `raft.sqlite` only, leaving
   `meta.sqlite` un-fsynced until its next checkpoint).
 
-## ADR-124 — Returning intact voters rejoin a leaderless running group (2026-12-28, amends ADR-027 and ADR-111)
+## ADR-124 — Returning intact voters rejoin a leaderless running group (2026-12-28, amends ADR-026, ADR-027, and ADR-111)
 
 **Context.** When some voters are cleanly stopped and the leader plus one or
 more other voters lose power (for example, 7 voters, 2 off, leader + 1 other
 down for 60 s), the surviving running voters lose leadership and report
 `Phase::Running { leader: None }`, unable to reach a majority of 4 on their
 own. When the power-cut voters return with intact Raft state, `recovery::decide`
-only allowed `Outcome::Normal` if a running peer still named itself leader, and
+only allowed `Outcome::Normal` if a confirmed `live` leader answered, and
 counted only `Phase::Recovering` peers toward re-founding (`ready=2 need=4`).
 Neither side counted the other, leaving five up voters permanently stuck
 (#1433).
 
 **Decision.**
-1. **Intact voter rejoin without a leader.** A returning configured voter with
-   gapless current-format `raft.sqlite` containing non-empty Raft state
-   (`LogStore::last_log_term_index.is_some()`), applied metadata
-   (`applied.is_some()`), and no pending re-found `plan` may return
-   `Outcome::Normal` when it sees at least one initialized running voter of the
-   same incarnation and the combined count of same-incarnation initialized
-   running voters plus uncommitted intact recovering voters reaches a majority
-   (`need`). Dirty returnees still set `trust_local = false` and complete
-   catch-up and full recovery `fsck` before serving.
-2. **Atomic mutual exclusion against split-brain.** Leaving `Recovering` for
-   `Outcome::Normal` checks `!committed && accepted.is_none()` (expiring
-   uncommitted acceptances past `ACCEPT_TTL`) and closes `open = false` under
-   the `Hello` lock (`try_leave_for_normal`), so no voter can simultaneously
-   accept a re-found plan for a new incarnation and rejoin the old one. Active
-   committed plans (`mine` / `under_way`) are checked first; only a confirmed
-   `live` leader (majority without this host) overrides an uncommitted
-   acceptance and clears plan state via `close_for_live`.
-3. **Wire-compatible `RejoinState`, fail-closed mixed-version handling, and
-   relaxed-durability `vote_floor`.** `HELLO Info` appends a trailing
-   `rejoin_state: RejoinState`:
-   - `Unknown`: pre-#1433 builds (0.10.3, 0.11.0, 0.11.3/0.11.4), whose answers
-     end before this field. **Strictly fail-closed** for leaderless rejoin:
-     `Unknown` peers are never counted as running or recovering rejoin voters.
-   - `Ineligible`: running or recovering hosts ineligible for leaderless voter
-     rejoin (wiped/uninitialized nodes, learners, founding 1-voter seeds,
-     participants waiting on a dead seed, non-intact disks, or hosts busy with
-     a re-found plan).
-   - `RunningVoter(term, index)`: initialized running Raft voter reporting
-     `max(last_applied, local_committed, log_tail)`, preserving entries
-     quorum-committed by a lost leader before its commit index reached this
-     follower.
-   - `RecoveringVoter(term, index)`: uncommitted intact recovering voter
-     reporting its local effective log `max(raft_log, applied)`.
-   If a returning dirty voter's local effective log rolled back behind the
-   maximum frontier reported by `RunningVoter` and `RecoveringVoter` peers, it
-   starts Raft with `vote_floor` set and `enable_elect = false`, rejecting
-   `Vote` and `PreVote` from candidates below `vote_floor` until its own Raft
-   state reaches `vote_floor` (or `wait_caught_up` completes), guaranteeing an
-   up-to-date survivor wins leadership and no committed entry is overwritten.
+1. **Adaptive durable Raft log for degraded clusters (preserving ADR-026 in
+   healthy clusters).** Under ADR-026 relaxed appends (`synchronous=NORMAL`),
+   a dirty voter could lose an acknowledged Raft append on power cut, leaving
+   a committed suffix solely on an unseen, partitioned, delayed-`HELLO`, or
+   pre-#1433 voter while a lagging survivor plus rolled-back returnees reach
+   a quorum. Healthy clusters keep ADR-026 `synchronous=NORMAL` (zero extra
+   commit fsyncs) and non-voting learners remain off disk (`MemLog`, #1460).
+   Whenever any committed voter misses heartbeats past `election_max_ms`, the
+   leader switches itself and online committed voters (`RaftReq::DurableLog`)
+   into durable Raft log mode: `sync_wal()` + persisted `state['durable_log']
+   = true` under `PRAGMA synchronous = FULL`, keeping `synchronous=FULL` on
+   all voter appends until all committed voters stay healthy continuously for
+   `10 * election_max_ms` (when `durable_log = false` is fsynced under `FULL`
+   *before* lowering back to `NORMAL`). Orderly voter shutdown also fsyncs
+   `raft.sqlite`. Thus any voter with `!dirty || durable_log` has durable
+   proof of zero Raft log rollback.
+2. **Intact committed-voter rejoin without a leader.** A returning configured
+   voter may rejoin via `Outcome::Normal` without a confirmed `live` leader
+   only when ALL of the following hold:
+   - gapless current-format `raft.sqlite` with non-empty Raft log
+     (`LogStore::last_log_id.is_some()`),
+   - applied metadata (`applied_log_id.is_some()`),
+   - **committed** voter membership in `meta.sqlite` (`seed::is_committed_voter`,
+     excluding uncommitted learner→voter promotions and stale voter configs),
+   - `!local.set_aside` (excluding `Exit::LeftBehind` hosts with intact disk
+     files), `plan.is_none()`, and `!local.rejoin_fenced`,
+   - durable Raft log proof (`!local.dirty || local.durable_log`), failing
+     closed on dirty relaxed-mode voters when no leader is running; or, if a
+     running `RunningVoter` currently leads in the exact committed
+     `(term, node_id)` already fsynced to `raft.sqlite` (`save_vote`, always
+     `synchronous=FULL`), rejoining that exact leader with `vote_floor` set
+     (by quorum exclusion, any higher leader that committed an entry fsynced
+     a higher vote on a quorum `Q`, leaving at most `N - Q < Q` voters
+     matching the stale leader's vote),
+   - at least one same-incarnation `RunningVoter` and combined count of
+     same-incarnation `RunningVoter` + eligible uncommitted `RecoveringVoter`
+     reaching `need`.
+   Dirty returnees still set `trust_local = false` and complete catch-up and
+   full recovery `fsck` before serving.
+3. **Durable mutual exclusion against split-brain and stale `under_way`
+   resumption.** Before replying `Ok` to `HelloReq::Propose(plan)` (and on the
+   coordinator before setting `committed = true` and sending `Commit`), a voter
+   fsyncs `RejoinFence { incarnation }` to `run.json` (`RunState::fence_rejoin`).
+   This fence survives both `ACCEPT_TTL` expiry and process restarts until a
+   confirmed `live` majority (which cannot coexist with a committed re-found)
+   or completed recovery clears it. `Hello::info()` expires stale uncommitted
+   acceptances under `st.lock()` before serializing both `accepted` and
+   `rejoin_state` so returning peers never deadlock on stale metadata.
+   `Hello::try_leave_for_normal()` atomically checks `!proposing && !committed
+   && accepted.is_none() && fenced_incarnation != Some(incarnation)` and closes
+   `open = false`. As a second layer, seeds persist and advertise their
+   parent-incarnation applied `LogPos` (`RejoinState::Refounding(Some(pos))`),
+   and `under_way()` refuses any committed plan whose seed lags local applied
+   metadata on the parent incarnation.
+4. **Full OpenRaft `LogId` `(term, node_id, index)` and fail-closed
+   `RejoinState`.** OpenRaft `0.10.0-alpha.35` (`leader_id_adv`) totally orders
+   `LogId` by `(term, node_id, index)`, not `(term, index)`. `HELLO Info`
+   appends trailing `rejoin_state: RejoinState`:
+   - `Unknown`: pre-#1433 builds (0.10.3–0.11.4), strictly **fail-closed**
+     (never counted for leaderless rejoin).
+   - `Ineligible`: non-voters, pending uncommitted learner→voter promotions,
+     founding seeds, set-aside/fenced/relaxed-dirty hosts, or hosts busy with
+     a re-found proposal.
+   - `RunningVoter(LogPos)`: initialized committed+effective running voter
+     reporting full `LogId` `max(last_applied, local_committed, log_tail)`.
+   - `RecoveringVoter(LogPos)`: uncommitted, unfenced, durable-log intact
+     recovering voter reporting full `LogId` `max(raft_log, applied_log_id)`.
+   - `Refounding(Option<LogPos>)`: host carrying out a committed re-found plan,
+     exposing its seed's parent-incarnation applied `LogPos`.
+   `vote_floor` propagates the full OpenRaft `LogId` `(term, node_id, index)`
+   through `MetaNodeConfig` and `RaftService` `Vote`/`PreVote` guards as
+   defense-in-depth alongside durable-log quorum intersection.
 
 **Consequence.** Five of seven voters (and four of seven when three hosts lose
 power) recover in ~1 s without re-founding, keeping the existing incarnation
-and allowing offline hosts to catch up later via log or snapshot. Minorities
-(`< need`), pre-#1433 running peers (`Unknown`), wiped/set-aside nodes, format
-upgrades, and cross-incarnation hosts remain barred from rejoining or
-re-founding unsafely.
+and allowing offline hosts to catch up later via log or snapshot, while
+preserving ADR-026 zero-fsync latency on healthy clusters and #1460 zero-fsync
+`MemLog` on non-voting learners. Relaxed-mode WAL rollbacks, minorities
+(`< need`), pre-#1433 `Unknown` peers, lost-`Commit` fenced voters,
+uncommitted learner promotions, and `set_aside` hosts all fail closed.

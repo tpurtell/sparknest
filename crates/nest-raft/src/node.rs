@@ -56,10 +56,10 @@ pub struct MetaNodeConfig {
     pub handoff: HandoffConfig,
     /// Interval between background WAL checkpoints.
     pub checkpoint_interval: Duration,
-    /// Minimum candidate `(term, index)` a returning dirty voter will vote for
-    /// (and below which it will not campaign) until its own Raft state catches
-    /// up to that frontier (#1433).
-    pub vote_floor: Option<(u64, u64)>,
+    /// Minimum candidate [`crate::LogId`] (`(term, node_id, index)`) a
+    /// returning dirty voter will vote for (and below which it will not
+    /// campaign) until its own Raft state catches up to that frontier (#1433).
+    pub vote_floor: Option<crate::LogId>,
 }
 
 impl MetaNodeConfig {
@@ -114,6 +114,7 @@ enum MetaResp {
 pub struct MetaNode {
     cfg: MetaNodeConfig,
     raft: Raft,
+    log: LogStore,
     rpc: Rpc,
     meta_path: PathBuf,
     /// Identifies this process for request deduplication.
@@ -125,7 +126,7 @@ pub struct MetaNode {
     seq: AtomicU64,
     founding: Arc<AtomicBool>,
     log_tail: Arc<Mutex<Option<crate::LogId>>>,
-    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
+    vote_floor: Arc<Mutex<Option<crate::LogId>>>,
     lead: Arc<leadership::State>,
     role: Arc<RoleState>,
     /// Shared by membership changes (Raft orders them, and one may wait for
@@ -403,6 +404,7 @@ impl MetaNode {
         network::register(
             &rpc,
             raft.clone(),
+            log_handle.clone(),
             snap_dir,
             incarnation.clone(),
             lead.legacy.clone(),
@@ -414,11 +416,9 @@ impl MetaNode {
             let lt = log_tail.clone();
             let r = raft.clone();
             let reached = move |m: &Metrics| {
-                let pair = |l: crate::LogId| (l.committed_leader_id().term, l.index());
                 m.last_applied
-                    .map(pair)
-                    .max(m.local_committed.map(pair))
-                    .max(lt.lock().map(pair))
+                    .max(m.local_committed)
+                    .max(*lt.lock())
                     .is_some_and(|cur| cur >= floor)
             };
             if reached(&m.borrow_and_update()) {
@@ -432,7 +432,7 @@ impl MetaNode {
                             r.runtime_config().elect(true);
                             if cleared {
                                 tracing::info!(
-                                    ?floor,
+                                    %floor,
                                     "recovery: caught up to running cluster log floor; elections re-enabled"
                                 );
                             }
@@ -446,7 +446,7 @@ impl MetaNode {
             service::META,
             Arc::new(MetaService {
                 raft: raft.clone(),
-                log: log_handle,
+                log: log_handle.clone(),
                 role: role.clone(),
                 sync_wait: cfg.propose_deadline,
                 lease_ms: cfg.election_max_ms,
@@ -486,6 +486,7 @@ impl MetaNode {
         let node = Arc::new(MetaNode {
             cfg,
             raft,
+            log: log_handle,
             rpc,
             meta_path,
             client: rand::random(),
@@ -501,6 +502,7 @@ impl MetaNode {
         });
         leadership::watch_leader(&node);
         leadership::watch_preferred(&node);
+        leadership::watch_durable_log(&node);
         Ok(node)
     }
 
@@ -700,16 +702,30 @@ impl MetaNode {
         self.incarnation.clone()
     }
 
-    /// Whether this node is an initialized voter in its Raft membership (and
-    /// not a one-voter founding seed), and if so its `(term, index)` log
-    /// frontier `max(last_applied, local_committed, log_tail)`. Returns `None`
-    /// while uninitialized (wiped, waiting for a seed's snapshot, or founding)
-    /// or when not a voter.
+    /// Whether voter Raft log appends on this node are currently fsynced
+    /// (`synchronous=FULL`) with durable on-disk proof (`durable_log = true`,
+    /// #1433).
+    pub fn is_durable_log(&self) -> bool {
+        self.log.is_durable_log()
+    }
+
+    /// Toggle voter durable Raft log appends (`synchronous=FULL` + on-disk
+    /// proof) on this node (#1433).
+    pub async fn set_durable_log(&self, enabled: bool) -> std::io::Result<()> {
+        self.log.set_durable_log(enabled).await
+    }
+
+    /// Whether this node is an initialized committed voter in its Raft
+    /// membership (and not a one-voter founding seed), and if so its full
+    /// OpenRaft [`crate::LogId`] (`(term, node_id, index)`) frontier
+    /// `max(last_applied, local_committed, log_tail)`. Returns `None` while
+    /// uninitialized, founding, pending uncommitted learner promotion, or
+    /// demoted/removed.
     ///
     /// Including `log_tail` preserves entries that were quorum-committed by a
     /// leader that lost power before broadcasting the commit index to this
     /// running follower (#1433).
-    pub fn voter_frontier(&self) -> Option<(u64, u64)> {
+    pub fn voter_frontier(&self) -> Option<crate::LogId> {
         let m = self.metrics();
         voter_frontier_from_metrics(
             self.cfg.node.0,
@@ -1511,30 +1527,36 @@ pub type Metrics = openraft::RaftMetrics<TypeConfig>;
 pub type TC = TypeConfig;
 
 /// Pure frontier calculation for [`MetaNode::voter_frontier`]: returns
-/// `Some(max(last_applied, local_committed, log_tail))` only when this node is
-/// not a 1-voter founding seed, is a voter in its membership, and holds
-/// committed/applied Raft state (#1433).
+/// `Some(max(last_applied, local_committed, log_tail))` (full OpenRaft
+/// [`crate::LogId`] `(term, node_id, index)`) only when this node is not a
+/// 1-voter founding seed, holds committed AND effective voter membership
+/// (excluding uncommitted learner->voter promotions and removed voters), and
+/// has committed/applied Raft state (#1433).
 fn voter_frontier_from_metrics(
     me: u64,
     founding: bool,
     m: &Metrics,
     log_tail: Option<crate::LogId>,
-) -> Option<(u64, u64)> {
+) -> Option<crate::LogId> {
     if founding {
         return None;
     }
+    m.committed_membership_config.log_id().as_ref()?;
     if !m
-        .membership_config
+        .committed_membership_config
         .membership()
         .voter_ids()
         .any(|v| v == me)
+        || !m
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|v| v == me)
     {
         return None;
     }
-    let pair = |l: crate::LogId| (l.committed_leader_id().term, l.index());
-    let committed = m.last_applied.map(pair).max(m.local_committed.map(pair))?;
-    let tail = log_tail.map(pair);
-    Some(committed.max(tail.unwrap_or(committed)))
+    let committed = m.last_applied.max(m.local_committed)?;
+    Some(committed.max(log_tail.unwrap_or(committed)))
 }
 
 #[cfg(test)]
@@ -1746,7 +1768,7 @@ mod committed_voters_tests {
     }
 
     #[test]
-    fn voter_frontier_guards_founding_learners_uninit_and_tracks_log_tail() {
+    fn voter_frontier_guards_founding_learners_uninit_uncommitted_and_full_log_id() {
         let mem = stored(
             Some(log_id(1, 1, 5)),
             vec![BTreeSet::from([1, 2, 3])],
@@ -1754,7 +1776,7 @@ mod committed_voters_tests {
         );
         let mut m = Metrics::new_initial(1);
         m.membership_config = mem.clone();
-        m.committed_membership_config = mem;
+        m.committed_membership_config = mem.clone();
 
         // Uninitialized (neither last_applied nor local_committed): None.
         assert_eq!(
@@ -1777,22 +1799,53 @@ mod committed_voters_tests {
             None
         );
 
-        // Initialized voter with log_tail ahead of local_committed/last_applied
-        // (entry quorum-committed by a lost leader before leader_commit arrived):
-        // reports log_tail so returning rolled-back voters protect it.
+        // Uncommitted pending learner -> voter promotion (node 4 is in
+        // effective membership_config but NOT yet in committed_membership_config):
+        // MUST return None (#1433 / Review #5388).
+        let mut pending = m.clone();
+        pending.membership_config = stored(
+            Some(log_id(5, 1, 101)),
+            vec![BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2, 3, 4])],
+            &[1, 2, 3, 4],
+        );
         assert_eq!(
-            voter_frontier_from_metrics(1, false, &m, Some(log_id(5, 1, 101))),
-            Some((5, 101))
+            voter_frontier_from_metrics(4, false, &pending, Some(log_id(5, 1, 101))),
+            None,
+            "uncommitted pending learner promotion must not count as a committed voter"
+        );
+        // Existing committed voter 1 still qualifies during the joint transition.
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &pending, Some(log_id(5, 1, 101))),
+            Some(log_id(5, 1, 101))
+        );
+
+        // Missing committed membership log_id: None.
+        let mut no_log_id = m.clone();
+        no_log_id.committed_membership_config =
+            stored(None, vec![BTreeSet::from([1, 2, 3])], &[1, 2, 3]);
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &no_log_id, Some(log_id(5, 1, 100))),
+            None
+        );
+
+        // Initialized committed voter with log_tail ahead of local_committed/last_applied
+        // preserves full OpenRaft LogId `(term, node_id, index)` ordering:
+        // `(5, 7, 101) > (5, 1, 102)` even though 101 < 102 (#1433 / Review #5388).
+        m.last_applied = Some(log_id(5, 1, 102));
+        m.local_committed = Some(log_id(5, 1, 102));
+        assert_eq!(
+            voter_frontier_from_metrics(1, false, &m, Some(log_id(5, 7, 101))),
+            Some(log_id(5, 7, 101))
         );
 
         // Initialized voter where applied/committed leads log_tail (e.g. snapshot).
         assert_eq!(
             voter_frontier_from_metrics(1, false, &m, Some(log_id(5, 1, 90))),
-            Some((5, 100))
+            Some(log_id(5, 1, 102))
         );
         assert_eq!(
             voter_frontier_from_metrics(1, false, &m, None),
-            Some((5, 100))
+            Some(log_id(5, 1, 102))
         );
     }
 }

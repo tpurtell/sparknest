@@ -103,7 +103,7 @@ pub struct Node {
     pub push: Arc<nest_data::push::Push>,
     api_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     mounted: parking_lot::Mutex<Option<nest_fuse::Mounted>>,
-    runstate: parking_lot::Mutex<crate::runstate::RunState>,
+    runstate: Arc<parking_lot::Mutex<crate::runstate::RunState>>,
     /// The mount was refused (e.g. a non-empty mountpoint): keep trying.
     pub retry_mount: std::sync::atomic::AtomicBool,
     /// How the previous run ended.
@@ -147,6 +147,15 @@ impl Node {
         )
         .await
         .with_context(|| format!("binding {}", cfg.node.listen))?;
+        struct RpcShutdownGuard(Option<Rpc>);
+        impl Drop for RpcShutdownGuard {
+            fn drop(&mut self) {
+                if let Some(rpc) = self.0.take() {
+                    rpc.shutdown();
+                }
+            }
+        }
+        let mut rpc_guard = RpcShutdownGuard(Some(rpc.clone()));
         let offgrid = cfg.node.role == crate::config::Role::Offgrid;
         for m in &cfg.cluster.members {
             if m.id != id {
@@ -173,9 +182,10 @@ impl Node {
             .boot_id
             .clone()
             .unwrap_or_else(crate::runstate::boot_id);
-        let (mut runstate, prior) = crate::runstate::RunState::begin(&cfg.node.state_dir, &boot)
+        let (runstate, prior) = crate::runstate::RunState::begin(&cfg.node.state_dir, &boot)
             .context("recording the run state")?;
-        if prior == crate::runstate::Prior::Unchecked || runstate.was_set_aside() {
+        let runstate = Arc::new(parking_lot::Mutex::new(runstate));
+        if prior == crate::runstate::Prior::Unchecked || runstate.lock().was_set_aside() {
             tracing::warn!("this host has yet to finish recovering or joining: carrying on");
         } else if prior.dirty() {
             tracing::warn!(
@@ -186,15 +196,19 @@ impl Node {
         step::at("marked");
         // An install that was interrupted comes first: nothing here is
         // judged while the metadata is half gone.
-        if let Some(plan) = runstate.plan().cloned()
+        let pending_plan = runstate.lock().plan().cloned();
+        if let Some(plan) = pending_plan
             && crate::recovery::finish_install(&cfg.node.state_dir, &plan)?
         {
-            runstate.installed(plan.seed == id.0)?;
+            runstate.lock().installed(plan.seed == id.0)?;
         }
         // Before Raft: how to start (normal, join afresh, or re-found).
-        let local = crate::recovery::Local::read(&cfg.node.state_dir, &runstate, prior.dirty(), id)
-            .inspect_err(|_| rpc.shutdown())?;
-        let plan = runstate.plan().cloned();
+        let (local, plan) = {
+            let rs = runstate.lock();
+            let local = crate::recovery::Local::read(&cfg.node.state_dir, &rs, prior.dirty(), id)?;
+            let plan = rs.plan().cloned();
+            (local, plan)
+        };
         let mine = plan.as_ref().filter(|p| p.seed == id.0);
         let hello = crate::recovery::Hello::register(
             &rpc,
@@ -202,6 +216,8 @@ impl Node {
             local.incarnation.clone(),
             local.refounds,
             mine,
+            local.seed_applied,
+            Some(runstate.clone()),
         );
         let outcome = crate::recovery::decide(
             &cfg,
@@ -217,21 +233,29 @@ impl Node {
         // is, written before each change it stands for (ADR-111).
         match &outcome {
             crate::recovery::Outcome::Normal { .. } => {
-                if runstate.plan().is_some() {
-                    runstate.plan_done()?;
+                let mut rs = runstate.lock();
+                if rs.plan().is_some() {
+                    rs.plan_done()?;
                 }
+                rs.clear_rejoin_fence()?;
             }
             crate::recovery::Outcome::Join(_) => {
-                runstate.set_aside(None)?;
+                runstate.lock().set_aside(None)?;
                 let aside = nest_raft::seed::discard(&cfg.node.state_dir, "join")?;
                 tracing::warn!(aside = %aside.display(), "joining the running cluster afresh");
-                runstate.raft_sound()?;
+                runstate.lock().raft_sound()?;
             }
             crate::recovery::Outcome::Refound(plan) => {
-                runstate.set_aside(Some(plan.clone()))?;
+                {
+                    let mut rs = runstate.lock();
+                    if plan.seed == id.0 {
+                        rs.set_seed_applied(local.seed_applied.map(|p| p.to_tuple()))?;
+                    }
+                    rs.set_aside(Some(plan.clone()))?;
+                }
                 step::at("written down");
                 crate::recovery::execute(&cfg, &rpc, &hello, plan).await?;
-                runstate.installed(plan.seed == id.0)?;
+                runstate.lock().installed(plan.seed == id.0)?;
             }
         }
         let trust_local =
@@ -352,7 +376,7 @@ impl Node {
             let found = meta.found(me_only, &voters, &learners);
             crate::recovery::unless_superseded(&cfg, &rpc, Some(&plan.id), refound, found).await?;
             step::at("expanded");
-            runstate.plan_done()?;
+            runstate.lock().plan_done()?;
             tracing::warn!(
                 plan = %plan.id,
                 learners = ?learners.keys().collect::<Vec<_>>(),
@@ -389,16 +413,17 @@ impl Node {
         let recovery = if !trust_local {
             // Unknown objects may be data the metadata forgot unless this
             // host is catching up with the very incarnation it reconciled.
-            let orphans = if runstate.was_set_aside()
-                || runstate.refound() != meta.incarnation().as_deref()
-            {
-                nest_data::fsck::Orphans::Quarantine
-            } else {
-                nest_data::fsck::Orphans::Delete
+            let orphans = {
+                let rs = runstate.lock();
+                if rs.was_set_aside() || rs.refound() != meta.incarnation().as_deref() {
+                    nest_data::fsck::Orphans::Quarantine
+                } else {
+                    nest_data::fsck::Orphans::Delete
+                }
             };
-            let r = Self::recover(&cfg, &data, &vfs, orphans, refound, &mut runstate).await?;
+            let r = Self::recover(&cfg, &data, &vfs, orphans, refound, &runstate).await?;
             step::at("checked");
-            runstate.recovered(meta.incarnation())?;
+            runstate.lock().recovered(meta.incarnation())?;
             // The copies of seeds: no plan is left that could use them.
             let _ = std::fs::remove_dir_all(cfg.node.state_dir.join("refound"));
             Some(r)
@@ -681,6 +706,7 @@ impl Node {
             // Engines fall back to reading through the mount.
             tracing::warn!(error = %e, socket = %cfg.push.socket, "push socket unavailable");
         }
+        rpc_guard.0 = None;
         let node = Node {
             cfg,
             rpc,
@@ -692,7 +718,7 @@ impl Node {
             push,
             api_task: parking_lot::Mutex::new(Some(api_task)),
             mounted: parking_lot::Mutex::new(None),
-            runstate: parking_lot::Mutex::new(runstate),
+            runstate,
             retry_mount: std::sync::atomic::AtomicBool::new(false),
             prior,
             recovery,
@@ -810,7 +836,7 @@ impl Node {
         vfs: &Arc<Vfs>,
         orphans: nest_data::fsck::Orphans,
         plan: Option<&crate::recovery::Plan>,
-        runstate: &mut crate::runstate::RunState,
+        runstate: &Arc<parking_lot::Mutex<crate::runstate::RunState>>,
     ) -> anyhow::Result<nest_data::fsck::FsckReport> {
         crate::sdnotify::status("recovering: catching up with the cluster");
         let catch_up = async {
@@ -829,7 +855,7 @@ impl Node {
         crate::recovery::unless_superseded(cfg, meta.rpc(), ours.as_deref(), plan, catch_up)
             .await?;
         meta.clear_vote_floor();
-        runstate.raft_sound()?;
+        runstate.lock().raft_sound()?;
         step::at("caught up");
         // Ensure caught-up metadata is durable on a majority of voters before
         // recovery fsck removes superseded or unlisted objects (#1603).

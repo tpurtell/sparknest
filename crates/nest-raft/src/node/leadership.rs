@@ -440,3 +440,125 @@ impl MetaNode {
         }
     }
 }
+
+/// On the leader: automatically switch active voters into durable Raft log
+/// mode (`synchronous=FULL` + on-disk `durable_log = true`) whenever any
+/// committed voter is offline/unreachable past `election_max_ms`, and relax
+/// back to ADR-026 `synchronous=NORMAL` once all committed voters stay
+/// reachable continuously for `10 * election_max_ms` (#1433).
+///
+/// This preserves ADR-026 zero-fsync latency when all voters are up while
+/// giving degraded clusters (e.g. 5 of 7 up with 2 voters off) durable proof
+/// that a power-cut voter never silently rolled back an acknowledged Raft log
+/// entry.
+pub(super) fn watch_durable_log(node: &Arc<MetaNode>) {
+    let weak: Weak<MetaNode> = Arc::downgrade(node);
+    let tick = Duration::from_millis(node.cfg.heartbeat_ms.max(50));
+    let absent_after = Duration::from_millis(node.cfg.election_max_ms.max(200));
+    let relax_after = absent_after.saturating_mul(10);
+    tokio::spawn(async move {
+        let mut leader_term: Option<u64> = None;
+        let mut leader_since: Option<Instant> = None;
+        let mut all_healthy_since: Option<Instant> = None;
+        let mut synced_peers: HashMap<u64, bool> = HashMap::new();
+        loop {
+            tokio::time::sleep(tick).await;
+            let Some(n) = weak.upgrade() else { return };
+            if n.lead.stopping.load(Ordering::Relaxed) || n.founding.load(Ordering::SeqCst) {
+                continue;
+            }
+            let m = n.metrics();
+            if m.state != ServerState::Leader || m.committed_membership_config.log_id().is_none() {
+                leader_term = None;
+                leader_since = None;
+                all_healthy_since = None;
+                synced_peers.clear();
+                continue;
+            }
+            if leader_term != Some(m.current_term) {
+                leader_term = Some(m.current_term);
+                leader_since = Some(Instant::now());
+                all_healthy_since = None;
+                synced_peers.clear();
+            }
+            let me = n.cfg.node.0;
+            let peers: Vec<u64> = m
+                .committed_membership_config
+                .membership()
+                .voter_ids()
+                .filter(|&v| v != me)
+                .collect();
+            if peers.is_empty() {
+                continue;
+            }
+            if leader_since.is_none_or(|t| t.elapsed() < absent_after) {
+                continue;
+            }
+            let mut online_peers = Vec::new();
+            let mut any_offline = false;
+            for &p in &peers {
+                let acked = m
+                    .heartbeat
+                    .as_ref()
+                    .and_then(|h| h.get(&p))
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t.into_inner().elapsed() <= absent_after);
+                if acked {
+                    online_peers.push(p);
+                } else {
+                    any_offline = true;
+                    // Re-confirm mode when this voter comes back online.
+                    synced_peers.remove(&p);
+                }
+            }
+            let target = if any_offline {
+                all_healthy_since = None;
+                Some(true)
+            } else {
+                let since = *all_healthy_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= relax_after {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+            let Some(want) = target else { continue };
+            if n.log.is_durable_log() != want {
+                if let Err(e) = n.log.set_durable_log(want).await {
+                    tracing::warn!(error = %e, want, "updating local durable Raft log mode failed");
+                } else {
+                    tracing::info!(
+                        durable_log = want,
+                        online_peers = online_peers.len(),
+                        total_peers = peers.len(),
+                        "switched voter Raft log durability mode"
+                    );
+                }
+            }
+            let pending: Vec<u64> = online_peers
+                .into_iter()
+                .filter(|p| synced_peers.get(p) != Some(&want))
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let rpc = n.rpc.clone();
+            let inc = n.incarnation.clone();
+            let calls = pending.into_iter().map(|p| {
+                let rpc = rpc.clone();
+                let inc = inc.clone();
+                async move {
+                    let ok =
+                        network::set_peer_durable_log(&rpc, inc, p, want, Duration::from_secs(1))
+                            .await;
+                    (p, ok)
+                }
+            });
+            for (p, ok) in futures::future::join_all(calls).await {
+                if ok {
+                    synced_peers.insert(p, want);
+                }
+            }
+        }
+    });
+}

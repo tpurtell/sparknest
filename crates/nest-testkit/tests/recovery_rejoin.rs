@@ -1,9 +1,19 @@
 //! Partial power-loss recovery when intact voters return to a leaderless
-//! running minority of their own incarnation (#1433, ADR-123).
+//! running minority of their own incarnation (#1433, ADR-123, Review #5388).
 
+use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use nest_data::vfs::oflags;
+use nest_rpc::{Handler, Rpc, RpcConfig, service};
 use nest_testkit::TestCluster;
 use nest_types::*;
+use serde::Serialize;
+use sparknestd::recovery::{self, Hello, Info, Local, LogPos, Outcome, Phase, Plan, RejoinState};
+use sparknestd::runstate::RunState;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 async fn stop_running(c: &mut TestCluster) {
@@ -80,16 +90,142 @@ async fn wait_leaderless(c: &TestCluster, running: &[u64]) {
     .await;
 }
 
+/// Wait until every voter in `nodes` reports the expected adaptive durable
+/// Raft log mode (`synchronous=FULL` + persisted `durable_log` flag).
+async fn wait_durable_log(c: &TestCluster, nodes: &[u64], want: bool) {
+    c.eventually(
+        if want {
+            "active voters entered durable Raft log mode"
+        } else {
+            "healthy voters relaxed back to ADR-026 synchronous=NORMAL"
+        },
+        Duration::from_secs(12),
+        |c| {
+            nodes
+                .iter()
+                .all(|&i| c.node(i).meta.is_durable_log() == want)
+        },
+    )
+    .await;
+}
+
+/// Wire layout of pre-#1433 (`0.11.4`) `HELLO Info`, ending right before the
+/// trailing `rejoin_state` field so #1433 peers decode `RejoinState::Unknown`.
+#[derive(Clone, Serialize)]
+struct LegacyInfo0114 {
+    version: String,
+    raft_format: u32,
+    phase: Phase,
+    incarnation: Option<String>,
+    accepted: Option<Plan>,
+    committed: bool,
+    seed: Option<recovery::SeedInfo>,
+    refounds: Option<u64>,
+    carries_learners: bool,
+}
+
+#[derive(Serialize)]
+enum LegacyHelloResp {
+    Info(Box<LegacyInfo0114>),
+    #[allow(dead_code)]
+    Ok,
+    Refused(String),
+}
+
+struct LegacyHelloHandler {
+    info: LegacyInfo0114,
+    delay: Duration,
+}
+
+impl Handler for LegacyHelloHandler {
+    fn call(&self, _peer: NodeId, body: Bytes) -> BoxFuture<'static, Result<Bytes, String>> {
+        let info = self.info.clone();
+        let delay = self.delay;
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // Variant 0 = HelloReq::Info; refuse all others (e.g. Leads).
+            let resp = if body.first() == Some(&0) {
+                LegacyHelloResp::Info(Box::new(info))
+            } else {
+                LegacyHelloResp::Refused("legacy test handler".into())
+            };
+            nest_rpc::encode(&resp)
+                .map(Bytes::from)
+                .map_err(|e| e.to_string())
+        }
+        .boxed()
+    }
+}
+
+/// Wrapper over a real `Hello` handler that forwards `Info` (0) and `Propose`
+/// (1) untouched so the peer persists its durable `RejoinFence` and replies
+/// `Ok`, while dropping `Commit` (2) on the wire (#1433 / Review #5388).
+struct DropCommitHandler {
+    inner: Arc<dyn Handler>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Handler for DropCommitHandler {
+    fn call(&self, peer: NodeId, body: Bytes) -> BoxFuture<'static, Result<Bytes, String>> {
+        if body.first() == Some(&2) {
+            self.dropped.store(true, Ordering::Release);
+            return async { Err("simulated lost Commit(P)".to_string()) }.boxed();
+        }
+        self.inner.call(peer, body)
+    }
+}
+
+/// Static `HELLO Info` handler used to advertise an isolated seed carrying a
+/// committed re-found plan on its real address.
+struct StaticHelloInfoHandler {
+    info: Info,
+}
+
+#[derive(Serialize)]
+enum RawHelloResp {
+    Info(Box<Info>),
+    #[allow(dead_code)]
+    Ok,
+    Refused(String),
+}
+
+impl Handler for StaticHelloInfoHandler {
+    fn call(&self, _peer: NodeId, body: Bytes) -> BoxFuture<'static, Result<Bytes, String>> {
+        let info = self.info.clone();
+        async move {
+            let resp = if body.first() == Some(&0) {
+                RawHelloResp::Info(Box::new(info))
+            } else {
+                RawHelloResp::Refused("isolated founding seed".into())
+            };
+            nest_rpc::encode(&resp)
+                .map(Bytes::from)
+                .map_err(|e| e.to_string())
+        }
+        .boxed()
+    }
+}
+
 /// Exact #1433 repro: 7 voters, 2 off, leader + 1 other lose power long enough
 /// that the 3 running survivors lose leadership and read leases (`leader: None`).
-/// Covers both an immediate and a delayed outage, verifies recovery fsck still
-/// runs on dirty returnees, and verifies both off voters rejoin cleanly later.
+/// Covers adaptive `durable_log` activation on degraded clusters and automatic
+/// relaxation back to ADR-026 `synchronous=NORMAL` once all 7 stay healthy,
+/// both immediate and delayed outages, recovery fsck on dirty returnees, and
+/// clean rejoin of both off voters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn seven_voters_leader_and_one_other_power_loss_rejoins_without_refound() {
     let mut c = ready(7).await;
     let initial_inc = c.node(1).meta.incarnation();
     let f_before = write_file(&c, 1, "before-cut").await;
     c.converge().await;
+
+    // Healthy 7/7 cluster keeps ADR-026 relaxed durability (`synchronous=NORMAL`).
+    assert!(
+        (1..=7).all(|i| !c.node(i).meta.is_durable_log()),
+        "healthy 7-voter cluster must stay in ADR-026 synchronous=NORMAL mode"
+    );
 
     for (round, delay) in [Duration::ZERO, Duration::from_secs(1)]
         .into_iter()
@@ -100,11 +236,15 @@ async fn seven_voters_leader_and_one_other_power_loss_rejoins_without_refound() 
         let off = [non_leaders[0], non_leaders[1]];
         let cut = [leader, non_leaders[2]];
         let running: Vec<u64> = non_leaders[3..].to_vec();
+        let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
         assert_eq!(running.len(), 3);
 
         for i in off {
             c.stop(i).await;
         }
+        // Leader automatically activates durable Raft log mode on the 5 up voters.
+        wait_durable_log(&c, &five, true).await;
+
         let tag_five = format!("while-five-{round}");
         let f_five = write_file(&c, leader, &tag_five).await;
         c.converge().await;
@@ -128,7 +268,6 @@ async fn seven_voters_leader_and_one_other_power_loss_rejoins_without_refound() 
                 "5 of 7 voters must recover promptly without getting stuck waiting to re-found",
             );
 
-        let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
         c.eventually("five voters serve", Duration::from_secs(15), |c| {
             five.iter().all(|&i| {
                 c.node(i).data.caught_up()
@@ -142,6 +281,10 @@ async fn seven_voters_leader_and_one_other_power_loss_rejoins_without_refound() 
                 c.node(i).meta.incarnation(),
                 initial_inc,
                 "round {round}: n{i} must stay in original incarnation (no re-found)"
+            );
+            assert!(
+                c.node(i).meta.is_durable_log(),
+                "round {round}: n{i} must stay in durable_log mode while 2 voters remain off"
             );
         }
         for &i in &cut {
@@ -181,6 +324,11 @@ async fn seven_voters_leader_and_one_other_power_loss_rejoins_without_refound() 
             assert_eq!(read_all(&c, i, f_five).await, tag_five.as_bytes(), "n{i}");
             assert_eq!(read_all(&c, i, f_after).await, tag_after.as_bytes(), "n{i}");
         }
+        if round == 1 {
+            // Once all 7 voters stay healthy continuously, adaptive durable_log
+            // automatically relaxes back to ADR-026 synchronous=NORMAL.
+            wait_durable_log(&c, &[1, 2, 3, 4, 5, 6, 7], false).await;
+        }
     }
     stop_running(&mut c).await;
 }
@@ -199,10 +347,12 @@ async fn seven_voters_two_non_leaders_power_loss_with_leader_alive() {
     let off = [non_leaders[0], non_leaders[1]];
     let cut = [non_leaders[2], non_leaders[3]];
     let running = [leader, non_leaders[4], non_leaders[5]];
+    let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
 
     for i in off {
         c.stop(i).await;
     }
+    wait_durable_log(&c, &five, true).await;
     let f1 = write_file(&c, leader, "five-up").await;
     c.converge().await;
 
@@ -217,7 +367,6 @@ async fn seven_voters_two_non_leaders_power_loss_with_leader_alive() {
         .await
         .expect("2 non-leaders must rejoin live leader promptly");
 
-    let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
     c.eventually("five serve", Duration::from_secs(15), |c| {
         five.iter().all(|&i| {
             c.node(i).data.caught_up()
@@ -266,10 +415,12 @@ async fn seven_voters_leader_and_two_others_power_loss_recovers_once_four_are_up
         let off = [non_leaders[0], non_leaders[1]];
         let cut = [leader, non_leaders[2], non_leaders[3]];
         let running = [non_leaders[4], non_leaders[5]];
+        let five = [running[0], running[1], cut[0], cut[1], cut[2]];
 
         for i in off {
             c.stop(i).await;
         }
+        wait_durable_log(&c, &five, true).await;
         let f1 = write_file(&c, leader, "while-five-staggered").await;
         c.converge().await;
 
@@ -330,10 +481,12 @@ async fn seven_voters_leader_and_two_others_power_loss_recovers_once_four_are_up
         let off = [non_leaders[0], non_leaders[1]];
         let cut = [leader, non_leaders[2], non_leaders[3]];
         let running = [non_leaders[4], non_leaders[5]];
+        let five = [running[0], running[1], cut[0], cut[1], cut[2]];
 
         for i in off {
             c.stop(i).await;
         }
+        wait_durable_log(&c, &five, true).await;
         let f3 = write_file(&c, leader, "while-five-simultaneous").await;
         c.converge().await;
 
@@ -344,7 +497,6 @@ async fn seven_voters_leader_and_two_others_power_loss_recovers_once_four_are_up
             .await
             .expect("5 of 7 voters (2 running + 3 returning) must recover promptly");
 
-        let five = [running[0], running[1], cut[0], cut[1], cut[2]];
         c.eventually("five voters serve", Duration::from_secs(15), |c| {
             five.iter().all(|&i| {
                 c.node(i).data.caught_up()
@@ -384,38 +536,39 @@ async fn seven_voters_leader_and_two_others_power_loss_recovers_once_four_are_up
     stop_running(&mut c).await;
 }
 
-/// Worst-case relaxed-durability rollback (ADR-026 + #1433): 7 voters, 2 off.
-/// A committed entry lands on 4 voters (`ahead` + 3 hosts that lose power)
-/// while the other running voter (`lagging`) has not yet received it. All 3
-/// power-cut hosts roll back their WAL to before that commit, leaving 4 of 5
-/// up voters behind `ahead`. `vote_floor` guarantees `ahead` wins the election
-/// so the committed entry is never overwritten or diverged.
+/// Review #5388 [BLOCKER] #1 negative safety regression:
+/// When 3 power-cut voters roll back their WAL under relaxed ADR-026
+/// durability (`durable_log == false`), `lagging` + the 3 rolled-back voters
+/// (4/7) MUST FAIL CLOSED when `ahead` (the sole holder of a committed suffix)
+/// is partitioned through election, delayed on `HELLO`, or running a pre-#1433
+/// build answering `RejoinState::Unknown`. `committed-before-cut` is never
+/// overwritten and survives intact once the offline voters return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn seven_voters_three_lost_hosts_with_wal_rollback_preserves_committed_entries() {
+async fn relaxed_wal_rollback_with_partitioned_delayed_or_unknown_ahead_fails_closed() {
     let mut c = ready(7).await;
     let initial_inc = c.node(1).meta.incarnation();
     let f0 = write_file(&c, 1, "base").await;
     c.converge().await;
+    assert!(
+        (1..=7).all(|i| !c.node(i).meta.is_durable_log()),
+        "all 7 healthy voters start in relaxed ADR-026 mode"
+    );
 
-    let initial_leader = c.wait_leader().await;
-    let non_leaders: Vec<u64> = (1..=7).filter(|&i| i != initial_leader).collect();
-    let off = [non_leaders[0], non_leaders[1]];
-    let five: Vec<u64> = (1..=7).filter(|i| !off.contains(i)).collect();
-    assert_eq!(five.len(), 5);
-
-    for i in off {
+    // Save relaxed (`durable_log == false`) disk snapshots for all 7 hosts.
+    let mut saved = BTreeMap::new();
+    for i in 1..=7 {
         c.stop(i).await;
+        let snap = c.save_disk(i);
+        assert!(
+            !nest_raft::log_store::LogStore::is_durable_log_on_disk(&snap.join("raft.sqlite"))
+                .unwrap(),
+            "saved disk for n{i} must be in relaxed mode (durable_log == false)"
+        );
+        saved.insert(i, snap);
     }
-    c.converge().await;
 
-    // Save durable disk snapshots for all five up hosts cleanly, then restart
-    // them and pick `cut` around the *actual* current leader so the leader is
-    // guaranteed to be among the 3 power-cut hosts.
-    let mut saved = std::collections::BTreeMap::new();
-    for &i in &five {
-        c.stop(i).await;
-        saved.insert(i, c.save_disk(i));
-    }
+    let off = [6, 7];
+    let five = [1, 2, 3, 4, 5];
     c.restart_many(&five).await;
     c.eventually("five serving", Duration::from_secs(15), |c| {
         five.iter()
@@ -424,15 +577,13 @@ async fn seven_voters_three_lost_hosts_with_wal_rollback_preserves_committed_ent
     .await;
 
     let leader = c.wait_leader().await;
-    assert!(five.contains(&leader));
     let five_non_leaders: Vec<u64> = five.iter().copied().filter(|&i| i != leader).collect();
     let cut = [leader, five_non_leaders[0], five_non_leaders[1]];
     let ahead = five_non_leaders[2];
     let lagging = five_non_leaders[3];
     let running = [ahead, lagging];
 
-    // Hold `lagging` back while committing a new file on the other 4 voters
-    // (`ahead` + the 3 doomed hosts).
+    // Commit `committed-before-cut` on `{ahead, cut[0..3]}` while `lagging` is isolated.
     c.partition(&[lagging], &[ahead, cut[0], cut[1], cut[2]]);
     let f_committed = write_file(&c, ahead, "committed-before-cut").await;
     assert!(
@@ -441,51 +592,101 @@ async fn seven_voters_three_lost_hosts_with_wal_rollback_preserves_committed_ent
     );
     assert!(
         c.lookup(lagging, FileId::ROOT, "committed-before-cut")
-            .is_none(),
-        "lagging must not have the entry before the power cut"
+            .is_none()
     );
 
-    // Cut power to all 3 doomed hosts and roll ALL 3 disks back to before
-    // `committed-before-cut`!
+    // Cut power to `cut[0..3]` restoring their relaxed pre-commit `saved` disks
+    // (`durable_log == false` AND WAL rolled back past `committed-before-cut`).
     let durable: Vec<Option<&std::path::Path>> =
         cut.iter().map(|i| Some(saved[i].as_path())).collect();
     cut_power(&mut c, &cut, &running, &durable).await;
     wait_leaderless(&c, &running).await;
+
+    // (a) Isolate `ahead` AFTER heal in `cut_power` and BEFORE restarting `cut`:
+    //     `lagging` + 3 rolled-back voters = 4/7 MUST FAIL CLOSED!
+    c.partition(&[ahead], &[lagging, cut[0], cut[1], cut[2]]);
+    let res_part = tokio::time::timeout(Duration::from_secs(3), c.restart_many(&cut)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        c.lookup(lagging, FileId::ROOT, "committed-before-cut")
-            .is_none()
+        res_part.is_err(),
+        "relaxed rolled-back voters + lagging MUST fail closed when ahead is partitioned"
+    );
+    assert!(
+        c.node(lagging).meta.leader().is_none() && !c.node(lagging).data.lease_valid(),
+        "lagging must not form a leader or lease without ahead"
+    );
+    assert!(
+        c.lookup(ahead, FileId::ROOT, "committed-before-cut")
+            .is_some(),
+        "committed entry on ahead must remain untouched"
     );
 
-    // Restart all 3 rolled-back hosts. 4 of 5 voters (`lagging` + 3 rolled
-    // back) lack `committed-before-cut`; only `ahead` has it.
-    tokio::time::timeout(Duration::from_secs(15), c.restart_many(&cut))
-        .await
-        .expect("five voters must recover with vote_floor protecting `ahead`");
-
-    c.eventually("all five serve", Duration::from_secs(15), |c| {
-        five.iter().all(|&i| {
-            c.node(i).data.caught_up()
-                && c.node(i).data.lease_valid()
-                && c.node(i).data.session().is_some()
-        })
-    })
-    .await;
-    c.converge().await;
-
-    for &i in &five {
-        assert_eq!(c.node(i).meta.incarnation(), initial_inc, "n{i}");
-        assert_eq!(read_all(&c, i, f0).await, b"base", "n{i}");
-        assert_eq!(
-            read_all(&c, i, f_committed).await,
-            b"committed-before-cut",
-            "n{i} must preserve entry committed on `ahead` before WAL rollback"
-        );
+    // (b) Delayed `HELLO` from `ahead`: STILL fails closed on relaxed dirty voters.
+    c.heal();
+    for &peer in &cut {
+        c.node(ahead)
+            .rpc
+            .filter()
+            .slow(NodeId(peer), service::HELLO, Duration::from_secs(2));
     }
+    let res_slow = tokio::time::timeout(Duration::from_secs(3), c.restart_many(&cut)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        res_slow.is_err(),
+        "relaxed rolled-back voters MUST fail closed even when ahead's HELLO is delayed"
+    );
+    assert!(c.node(lagging).meta.leader().is_none());
 
-    // Subsequent writes succeed across the whole cluster, including returning
-    // off hosts.
-    let f_after = write_file(&c, cut[0], "after-rollback-recovery").await;
+    // (c) `Unknown` (pre-#1433) `ahead`: STILL fails closed on relaxed dirty voters.
+    c.heal();
+    let orig_hello = c
+        .node(ahead)
+        .rpc
+        .register(
+            service::HELLO,
+            Arc::new(LegacyHelloHandler {
+                info: LegacyInfo0114 {
+                    version: "0.11.4".into(),
+                    raft_format: nest_raft::RAFT_FORMAT,
+                    phase: Phase::Running { leader: None },
+                    incarnation: initial_inc.clone(),
+                    accepted: None,
+                    committed: false,
+                    seed: None,
+                    refounds: None,
+                    carries_learners: true,
+                },
+                delay: Duration::ZERO,
+            }),
+        )
+        .unwrap();
+    let res_unknown = tokio::time::timeout(Duration::from_secs(3), c.restart_many(&cut)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        res_unknown.is_err(),
+        "relaxed rolled-back voters MUST fail closed when ahead answers RejoinState::Unknown"
+    );
+    assert!(c.node(lagging).meta.leader().is_none());
+    c.node(ahead).rpc.register(service::HELLO, orig_hello);
+
+    // Clean recovery: bring the 2 cleanly stopped `off` hosts back -> `{ahead,
+    // lagging, off[0], off[1]}` = 4 clean/running voters elect `ahead` (preserving
+    // `committed-before-cut`!) and then the 3 dirty hosts rejoin the live leader.
     c.restart_many(&off).await;
+    let four_clean = [ahead, lagging, off[0], off[1]];
+    c.eventually(
+        "four clean/running voters serve",
+        Duration::from_secs(15),
+        |c| {
+            four_clean.iter().all(|&i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        },
+    )
+    .await;
+    c.restart_many(&cut).await;
     c.eventually("all seven serve", Duration::from_secs(15), |c| {
         (1..=7).all(|i| {
             c.node(i).data.caught_up()
@@ -497,14 +698,186 @@ async fn seven_voters_three_lost_hosts_with_wal_rollback_preserves_committed_ent
     c.converge().await;
     for i in 1..=7 {
         assert_eq!(c.node(i).meta.incarnation(), initial_inc, "n{i}");
+        assert_eq!(read_all(&c, i, f0).await, b"base", "n{i}");
         assert_eq!(
             read_all(&c, i, f_committed).await,
             b"committed-before-cut",
+            "n{i} must preserve committed entry after relaxed fail-closed recovery"
+        );
+    }
+    stop_running(&mut c).await;
+}
+
+/// Review #5388 [BLOCKER] #1 positive safety & liveness regression:
+/// Once adaptive `durable_log` (`synchronous=FULL` + on-disk proof) is active
+/// on the 5 degraded voters, Raft log appends cannot roll back on power loss:
+/// - `{lagging, cut[0..3]}` (4/7) recover cleanly AND preserve
+///   `committed-before-cut` EVEN when `ahead` is partitioned through the
+///   entire election, delayed on `HELLO`, or answering `RejoinState::Unknown`.
+/// - Meanwhile, an `Unknown` running `ahead` is NEVER counted toward quorum
+///   (1 `RunningVoter` + 1 `Unknown` + 2 recovering = 3 counted < 4 fails closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn durable_log_recovers_with_ahead_partitioned_delayed_hello_or_unknown_ahead() {
+    let mut c = ready(7).await;
+    let initial_inc = c.node(1).meta.incarnation();
+    let f0 = write_file(&c, 1, "base").await;
+    c.converge().await;
+
+    let initial_leader = c.wait_leader().await;
+    let non_leaders: Vec<u64> = (1..=7).filter(|&i| i != initial_leader).collect();
+    let off = [non_leaders[0], non_leaders[1]];
+    let five: Vec<u64> = (1..=7).filter(|i| !off.contains(i)).collect();
+    for i in off {
+        c.stop(i).await;
+    }
+    wait_durable_log(&c, &five, true).await;
+
+    // (a) Partition `ahead` through the ENTIRE election after leader + 2 cut.
+    let leader = c.wait_leader().await;
+    let five_non_leaders: Vec<u64> = five.iter().copied().filter(|&i| i != leader).collect();
+    let cut = [leader, five_non_leaders[0], five_non_leaders[1]];
+    let ahead = five_non_leaders[2];
+    let lagging = five_non_leaders[3];
+    let running = [ahead, lagging];
+
+    c.partition(&[lagging], &[ahead, cut[0], cut[1], cut[2]]);
+    let f_committed = write_file(&c, cut[0], "committed-durable-1").await;
+    c.eventually(
+        "ahead applied committed-durable-1",
+        Duration::from_secs(10),
+        |c| {
+            c.lookup(ahead, FileId::ROOT, "committed-durable-1")
+                .is_some()
+        },
+    )
+    .await;
+    assert!(
+        c.lookup(lagging, FileId::ROOT, "committed-durable-1")
+            .is_none()
+    );
+
+    cut_power(&mut c, &cut, &running, &[None, None, None]).await;
+    wait_leaderless(&c, &running).await;
+
+    // Partition `ahead` BEFORE restarting `cut`: `{lagging, cut[0..3]}` = 4/7
+    // must recover AND preserve `committed-durable-1` without ever hearing `ahead`.
+    c.partition(&[ahead], &[lagging, cut[0], cut[1], cut[2]]);
+    tokio::time::timeout(Duration::from_secs(15), c.restart_many(&cut))
+        .await
+        .expect("durable-log 4/7 must recover even with ahead partitioned through election");
+    let four = [lagging, cut[0], cut[1], cut[2]];
+    c.eventually(
+        "four voters serve without ahead",
+        Duration::from_secs(15),
+        |c| {
+            four.iter().all(|&i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        },
+    )
+    .await;
+    for &i in &four {
+        assert_eq!(c.node(i).meta.incarnation(), initial_inc, "n{i}");
+        assert_eq!(
+            read_all(&c, i, f_committed).await,
+            b"committed-durable-1",
+            "n{i} must preserve committed entry with ahead partitioned"
+        );
+    }
+
+    // Heal `ahead`: joins the existing incarnation cleanly with zero split-brain.
+    c.heal();
+    c.eventually(
+        "five serve after ahead heals",
+        Duration::from_secs(15),
+        |c| {
+            five.iter().all(|&i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        },
+    )
+    .await;
+    assert_eq!(c.node(ahead).meta.incarnation(), initial_inc);
+
+    // (b) Delayed + `Unknown` (pre-#1433) `ahead`:
+    //     First verify `Unknown` `ahead` is NEVER counted toward quorum (1
+    //     RunningVoter `lagging` + 1 `Unknown` `ahead` + 2 returning `cut[..2]`
+    //     = 3 counted < 4 fails closed), then bringing the 3rd durable returnee
+    //     (`cut[2]`) reaches 4 counted and recovers with zero data loss!
+    let leader2 = c.wait_leader().await;
+    let rest2: Vec<u64> = five.iter().copied().filter(|&i| i != leader2).collect();
+    let cut2 = [leader2, rest2[0], rest2[1]];
+    let ahead2 = rest2[2];
+    let lagging2 = rest2[3];
+    let running2 = [ahead2, lagging2];
+    wait_durable_log(&c, &five, true).await;
+
+    c.partition(&[lagging2], &[ahead2, cut2[0], cut2[1], cut2[2]]);
+    let f_committed2 = write_file(&c, ahead2, "committed-durable-2").await;
+    cut_power(&mut c, &cut2, &running2, &[None, None, None]).await;
+    wait_leaderless(&c, &running2).await;
+
+    let orig_hello = c
+        .node(ahead2)
+        .rpc
+        .register(
+            service::HELLO,
+            Arc::new(LegacyHelloHandler {
+                info: LegacyInfo0114 {
+                    version: "0.11.4".into(),
+                    raft_format: nest_raft::RAFT_FORMAT,
+                    phase: Phase::Running { leader: None },
+                    incarnation: initial_inc.clone(),
+                    accepted: None,
+                    committed: false,
+                    seed: None,
+                    refounds: None,
+                    carries_learners: true,
+                },
+                delay: Duration::from_millis(1500),
+            }),
+        )
+        .unwrap();
+
+    // Only 2 of 3 returnees: 1 RunningVoter + 1 Unknown(delayed) + 2 recovering
+    // = 3 counted < 4 -> MUST fail closed (Unknown peer is never counted).
+    let short = tokio::time::timeout(Duration::from_secs(3), c.restart_many(&cut2[..2])).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        short.is_err(),
+        "Unknown/delayed ahead must not be counted to reach quorum 4"
+    );
+
+    // All 3 durable returnees: 1 RunningVoter (`lagging2`) + 3 RecoveringVoter
+    // (`cut2`) = 4 >= 4 -> recovers cleanly AND preserves `committed-durable-2`.
+    tokio::time::timeout(Duration::from_secs(15), c.restart_many(&cut2))
+        .await
+        .expect("4 durable voters must recover despite slow Unknown ahead");
+    c.node(ahead2).rpc.register(service::HELLO, orig_hello);
+    c.eventually("all five serve", Duration::from_secs(15), |c| {
+        five.iter().all(|&i| {
+            c.node(i).data.caught_up()
+                && c.node(i).data.lease_valid()
+                && c.node(i).data.session().is_some()
+        })
+    })
+    .await;
+    c.converge().await;
+    for &i in &five {
+        assert_eq!(c.node(i).meta.incarnation(), initial_inc, "n{i}");
+        assert_eq!(read_all(&c, i, f0).await, b"base", "n{i}");
+        assert_eq!(
+            read_all(&c, i, f_committed).await,
+            b"committed-durable-1",
             "n{i}"
         );
         assert_eq!(
-            read_all(&c, i, f_after).await,
-            b"after-rollback-recovery",
+            read_all(&c, i, f_committed2).await,
+            b"committed-durable-2",
             "n{i}"
         );
     }
@@ -526,11 +899,13 @@ async fn seven_voters_offline_voters_rejoin_after_log_purge_via_snapshot() {
     let off = [non_leaders[0], non_leaders[1]];
     let cut = [leader, non_leaders[2]];
     let running: Vec<u64> = non_leaders[3..].to_vec();
+    let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
 
     let off_applied_before = c.node(off[0]).meta.applied_index();
     for i in off {
         c.stop(i).await;
     }
+    wait_durable_log(&c, &five, true).await;
 
     cut_power(&mut c, &cut, &running, &[None, None]).await;
     wait_leaderless(&c, &running).await;
@@ -538,7 +913,6 @@ async fn seven_voters_offline_voters_rejoin_after_log_purge_via_snapshot() {
     tokio::time::timeout(Duration::from_secs(12), c.restart_many(&cut))
         .await
         .expect("five voters recover without re-found");
-    let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
     c.eventually("five serve", Duration::from_secs(15), |c| {
         five.iter().all(|&i| {
             c.node(i).data.caught_up()
@@ -589,6 +963,468 @@ async fn seven_voters_offline_voters_rejoin_after_log_purge_via_snapshot() {
         }
     }
     stop_running(&mut c).await;
+}
+
+/// Review #5388 [BLOCKER] #2 regression:
+/// - Layer 1 (Durable `RejoinFence`): in 3 voters `{A=1, B=2, C=3}`, `A+B`
+///   accept re-found plan `P`; `A` commits `P` and is isolated while founding,
+///   while `Commit(P)` to `B` is lost on the wire. Even after TTL expiry and
+///   full restart of `B` with ONLY `C` reachable, `B` MUST NOT rejoin `C` in
+///   the old incarnation (preventing split-brain and lost writes on a second
+///   cut). When `A` becomes reachable again, `B` completes `P` cleanly.
+/// - Layer 2 (`under_way` seed freshness): even on a second cut where `B` has
+///   applied newer writes in incarnation `I` and restarts with ONLY isolated
+///   `A` (advertising a stale committed plan `P`) reachable, `under_way`
+///   rejects stale `P` and never wipes `B`'s newer committed writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn lost_commit_ttl_restart_and_second_cut_cannot_split_or_lose_writes() {
+    // --- Layer 1: Lost Commit(P) + TTL/restart cannot rejoin C ---
+    {
+        let mut c = ready(3).await;
+        let f_before = write_file(&c, 1, "before-split").await;
+        c.converge().await;
+
+        // Briefly stop C so A and B enter `durable_log == true`, then restart C
+        // so both A and B would otherwise be eligible for leaderless rejoin!
+        c.stop(3).await;
+        wait_durable_log(&c, &[1, 2], true).await;
+        c.restart(3).await;
+        c.eventually("all three serving", Duration::from_secs(10), |c| {
+            (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+        })
+        .await;
+        assert!(c.node(1).meta.is_durable_log() && c.node(2).meta.is_durable_log());
+
+        cut_power(&mut c, &[1, 2], &[3], &[None, None]).await;
+        wait_leaderless(&c, &[3]).await;
+
+        // Isolate C from A and B while A proposes P to B and B misses Commit(P).
+        c.partition(&[3], &[1, 2]);
+        let cfg_a = c.node_config(1);
+        let cfg_b = c.node_config(2);
+        let rpc_a = Rpc::bind(RpcConfig {
+            node: NodeId(1),
+            cluster: cfg_a.cluster.name.clone(),
+            secret: b"testkit-secret".to_vec(),
+            listen: cfg_a.node.listen,
+            connect_timeout: Duration::from_millis(300),
+        })
+        .await
+        .unwrap();
+        let rpc_b = Rpc::bind(RpcConfig {
+            node: NodeId(2),
+            cluster: cfg_b.cluster.name.clone(),
+            secret: b"testkit-secret".to_vec(),
+            listen: cfg_b.node.listen,
+            connect_timeout: Duration::from_millis(300),
+        })
+        .await
+        .unwrap();
+        for m in &cfg_a.cluster.members {
+            if m.id != NodeId(1) {
+                rpc_a.set_peer(m.id, m.addr);
+            }
+        }
+        for m in &cfg_b.cluster.members {
+            if m.id != NodeId(2) {
+                rpc_b.set_peer(m.id, m.addr);
+            }
+        }
+        rpc_a.filter().block(NodeId(3));
+        rpc_b.filter().block(NodeId(3));
+
+        let (rs_a, prior_a) = RunState::begin(&cfg_a.node.state_dir, &c.boot_id(1)).unwrap();
+        let (rs_b, prior_b) = RunState::begin(&cfg_b.node.state_dir, &c.boot_id(2)).unwrap();
+        let rs_a = rs_a.shared();
+        let rs_b = rs_b.shared();
+        let local_a = Local::read(
+            &cfg_a.node.state_dir,
+            &rs_a.lock(),
+            prior_a.dirty(),
+            NodeId(1),
+        )
+        .unwrap();
+        let local_b = Local::read(
+            &cfg_b.node.state_dir,
+            &rs_b.lock(),
+            prior_b.dirty(),
+            NodeId(2),
+        )
+        .unwrap();
+
+        let hello_a = Hello::register(
+            &rpc_a,
+            local_a.phase(),
+            local_a.incarnation.clone(),
+            local_a.refounds,
+            None,
+            local_a.seed_applied,
+            Some(rs_a.clone()),
+        );
+        let hello_b = Hello::register(
+            &rpc_b,
+            local_b.phase(),
+            local_b.incarnation.clone(),
+            local_b.refounds,
+            None,
+            local_b.seed_applied,
+            Some(rs_b.clone()),
+        );
+        // Intercept `HelloReq::Commit` on B so B accepts Propose (persisting
+        // its durable RejoinFence!) but NEVER receives Commit(P).
+        let dropped = Arc::new(AtomicBool::new(false));
+        let orig_b = rpc_b
+            .register(
+                service::HELLO,
+                Arc::new(DropCommitHandler {
+                    inner: Arc::new(hello_b.clone()),
+                    dropped: dropped.clone(),
+                }),
+            )
+            .unwrap();
+        let _ = orig_b;
+
+        let dec_b = tokio::spawn({
+            let cfg_b = cfg_b.clone();
+            let rpc_b = rpc_b.clone();
+            let hello_b = hello_b.clone();
+            let local_b = local_b.clone();
+            async move {
+                recovery::decide(
+                    &cfg_b,
+                    &rpc_b,
+                    &hello_b,
+                    &local_b,
+                    None,
+                    Duration::from_millis(100),
+                )
+                .await
+            }
+        });
+        let outcome_a = tokio::time::timeout(
+            Duration::from_secs(10),
+            recovery::decide(
+                &cfg_a,
+                &rpc_a,
+                &hello_a,
+                &local_a,
+                None,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("A commits plan P")
+        .unwrap();
+        let plan_p = match outcome_a {
+            Outcome::Refound(p) => p,
+            other => panic!("expected A to commit Refound, got {other:?}"),
+        };
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "Commit(P) to B must have been dropped"
+        );
+        dec_b.abort();
+        let _ = dec_b.await;
+
+        // Persist A's committed plan just as Node::start does before founding,
+        // then shut down both temporary RPCs (simulating A isolated + B restart/TTL).
+        {
+            let mut rs = rs_a.lock();
+            if plan_p.seed == 1 {
+                rs.set_seed_applied(local_a.seed_applied.map(|p| p.to_tuple()))
+                    .unwrap();
+            }
+            rs.set_aside(Some(plan_p.clone())).unwrap();
+        }
+        assert!(
+            rs_b.lock().is_rejoin_fenced(local_b.incarnation.as_deref()),
+            "B must durably persist RejoinFence before acknowledging Propose(P)"
+        );
+        rpc_a.shutdown();
+        rpc_b.shutdown();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(rs_a);
+        drop(rs_b);
+
+        // Heal C while A stays isolated/down: B restarts with ONLY C reachable.
+        // Because of the durable RejoinFence, B MUST NOT rejoin C!
+        c.heal();
+        let rejoin_c = tokio::time::timeout(Duration::from_secs(3), c.restart(2)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            rejoin_c.is_err(),
+            "fenced B (after lost Commit + restart) MUST NOT rejoin leaderless C"
+        );
+        assert!(
+            c.node(3).meta.leader().is_none() && !c.node(3).data.lease_valid(),
+            "C must remain leaderless while B is fenced"
+        );
+
+        // Now isolate C and bring A + B up together: B completes A's committed
+        // plan P cleanly, and C later notices left_behind and joins P.
+        c.partition(&[3], &[1, 2]);
+        tokio::time::timeout(Duration::from_secs(15), c.restart_many(&[1, 2]))
+            .await
+            .expect("A and B must finish committed plan P");
+        assert_eq!(
+            c.node(1).meta.incarnation().as_deref(),
+            Some(plan_p.id.as_str())
+        );
+        assert_eq!(
+            c.node(2).meta.incarnation().as_deref(),
+            Some(plan_p.id.as_str())
+        );
+        c.eventually("A and B serve", Duration::from_secs(15), |c| {
+            [1, 2]
+                .iter()
+                .all(|&i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+        })
+        .await;
+        let f_new = write_file(&c, 1, "on-refounded-p").await;
+
+        c.heal();
+        let err = tokio::time::timeout(
+            Duration::from_secs(15),
+            c.node(3).run(std::future::pending()),
+        )
+        .await
+        .expect("C notices re-founded plan P")
+        .unwrap_err();
+        assert!(err.to_string().contains("re-founded"), "{err:#}");
+        c.stop(3).await;
+        c.restart(3).await;
+        c.eventually("all three serve on P", Duration::from_secs(15), |c| {
+            (1..=3).all(|i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        })
+        .await;
+        c.converge().await;
+        for i in 1..=3 {
+            assert_eq!(
+                c.node(i).meta.incarnation().as_deref(),
+                Some(plan_p.id.as_str()),
+                "n{i}"
+            );
+            assert_eq!(read_all(&c, i, f_before).await, b"before-split", "n{i}");
+            assert_eq!(read_all(&c, i, f_new).await, b"on-refounded-p", "n{i}");
+        }
+        stop_running(&mut c).await;
+    }
+
+    // --- Layer 2: Stale committed `under_way` plan behind B's newer writes ---
+    {
+        let mut c = ready(3).await;
+        let initial_inc = c.node(1).meta.incarnation();
+        let _f0 = write_file(&c, 1, "base").await;
+        c.converge().await;
+
+        // Capture A's applied LogPos BEFORE B + C commit newer writes.
+        let stale_seed_pos = LogPos::from_log_id(
+            nest_raft::seed::applied_log_id_of(&c.state_dir(1).join("meta.sqlite"))
+                .unwrap()
+                .unwrap(),
+        );
+
+        // Isolate A while B + C commit newer writes in the same incarnation.
+        c.partition(&[1], &[2, 3]);
+        let _f_newer = write_file(&c, 2, "newer-on-bc").await;
+        c.eventually("C applied newer-on-bc", Duration::from_secs(10), |c| {
+            c.lookup(3, FileId::ROOT, "newer-on-bc").is_some()
+        })
+        .await;
+
+        // Stop A and C, power-cut B so B restarts with ONLY isolated A reachable.
+        c.stop(1).await;
+        c.stop(3).await;
+        c.power_loss(2, None).await;
+
+        let cfg_a = c.node_config(1);
+        let rpc_a = Rpc::bind(RpcConfig {
+            node: NodeId(1),
+            cluster: cfg_a.cluster.name.clone(),
+            secret: b"testkit-secret".to_vec(),
+            listen: cfg_a.node.listen,
+            connect_timeout: Duration::from_millis(300),
+        })
+        .await
+        .unwrap();
+        let parent_own = initial_inc
+            .as_deref()
+            .unwrap_or_default()
+            .split_once('-')
+            .map_or(initial_inc.as_deref().unwrap_or_default(), |(o, _)| o);
+        let stale_plan = Plan {
+            id: format!("000000000000stale-{parent_own}"),
+            coordinator: 1,
+            seed: 1,
+            participants: vec![1, 2],
+        };
+        rpc_a.register(
+            service::HELLO,
+            Arc::new(StaticHelloInfoHandler {
+                info: Info {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    raft_format: nest_raft::RAFT_FORMAT,
+                    phase: Phase::Recovering {
+                        dirty: true,
+                        disk_format: Some(nest_raft::RAFT_FORMAT),
+                        applied: Some((stale_seed_pos.term, stale_seed_pos.index)),
+                    },
+                    incarnation: initial_inc.clone(),
+                    accepted: Some(stale_plan),
+                    committed: true,
+                    seed: None,
+                    refounds: Some(0),
+                    carries_learners: true,
+                    rejoin_state: RejoinState::Refounding(Some(stale_seed_pos)),
+                },
+            }),
+        );
+
+        // B MUST refuse A's stale committed plan via `under_way` because
+        // B's applied metadata is strictly newer than `stale_seed_pos`.
+        let adopt_stale = tokio::time::timeout(Duration::from_secs(3), c.restart(2)).await;
+        assert!(
+            adopt_stale.is_err(),
+            "B with newer applied writes MUST refuse stale committed under_way plan from isolated A"
+        );
+        rpc_a.shutdown();
+
+        // Confirm B's metadata was NOT wiped by A's stale seed.
+        let meta_b = nest_meta::open_read(&c.state_dir(2).join("meta.sqlite")).unwrap();
+        assert!(
+            nest_meta::query::lookup(&meta_b, FileId::ROOT, b"newer-on-bc")
+                .unwrap()
+                .is_some(),
+            "B's newer committed write must remain intact on disk"
+        );
+        stop_running(&mut c).await;
+    }
+}
+
+/// Review #5388 [IMPORTANT] #2 regression:
+/// - (a) A `set_aside` host whose `raft.sqlite` and `meta.sqlite` are STILL
+///   intact on disk (the exact `Exit::LeftBehind` state from `node.rs:894-899`)
+///   MUST NOT take the intact-voter leaderless rejoin path.
+/// - (b) A host whose stale `node.toml` config lists it as a voter, while its
+///   persisted `meta.sqlite` membership records it as a non-voting learner
+///   (not a committed voter), MUST NOT rejoin a leaderless minority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn set_aside_and_uncommitted_learner_cannot_rejoin_leaderless_minority() {
+    // (a) `set_aside` host with intact `raft.sqlite` + `meta.sqlite` fails closed.
+    {
+        let mut c = ready(7).await;
+        write_file(&c, 1, "before-set-aside").await;
+        c.converge().await;
+
+        let leader = c.wait_leader().await;
+        let non_leaders: Vec<u64> = (1..=7).filter(|&i| i != leader).collect();
+        let off = [non_leaders[0], non_leaders[1]];
+        let cut = [leader, non_leaders[2]];
+        let running: Vec<u64> = non_leaders[3..].to_vec();
+        let five: Vec<u64> = running.iter().chain(cut.iter()).copied().collect();
+
+        for i in off {
+            c.stop(i).await;
+        }
+        wait_durable_log(&c, &five, true).await;
+        cut_power(&mut c, &cut, &running, &[None, None]).await;
+        wait_leaderless(&c, &running).await;
+
+        // Mark `cut[0]` as `set_aside: true` WITHOUT wiping `raft.sqlite` or
+        // `meta.sqlite` (matching `Exit::LeftBehind` in `sparknestd/src/node.rs`).
+        let dir0 = c.state_dir(cut[0]);
+        let (mut rs, _) = RunState::begin(&dir0, &c.boot_id(cut[0])).unwrap();
+        rs.set_aside(None).unwrap();
+        drop(rs);
+        assert!(dir0.join("raft.sqlite").exists() && dir0.join("meta.sqlite").exists());
+
+        // 3 running + 1 `set_aside` (with intact disk!) MUST fail closed.
+        let res = tokio::time::timeout(Duration::from_secs(3), c.restart(cut[0])).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            res.is_err(),
+            "set_aside host with intact raft.sqlite must not rejoin leaderless minority"
+        );
+        assert!(
+            running
+                .iter()
+                .all(|&i| c.node(i).meta.leader().is_none() && !c.node(i).data.lease_valid()),
+            "running minority must remain leaderless"
+        );
+
+        // Bringing the non-set-aside durable voter `cut[1]` up reaches 4/7 and recovers!
+        tokio::time::timeout(Duration::from_secs(12), c.restart(cut[1]))
+            .await
+            .expect("3 running + 1 eligible durable voter = 4/7 must recover");
+        let four = [running[0], running[1], running[2], cut[1]];
+        c.eventually("four eligible voters serve", Duration::from_secs(15), |c| {
+            four.iter().all(|&i| {
+                c.node(i).data.caught_up()
+                    && c.node(i).data.lease_valid()
+                    && c.node(i).data.session().is_some()
+            })
+        })
+        .await;
+        stop_running(&mut c).await;
+    }
+
+    // (b) Stale config claiming `voter = true` on a committed non-voting learner
+    //     MUST NOT advertise or count as a rejoin voter.
+    {
+        let mut c = ready(4).await;
+        c.add_offgrid_at(5).await;
+        c.eventually("learner 5 caught up", Duration::from_secs(10), |c| {
+            c.node(5).data.caught_up() && c.node(5).data.session().is_some()
+        })
+        .await;
+        write_file(&c, 1, "with-learner").await;
+        c.converge().await;
+
+        // Cleanly stop learner 5 (flushing its raft.sqlite), then flip its
+        // local config to stale `Fabric` (`voter = true` across 5 members ->
+        // need = 3), while `meta.sqlite` still records node 5 as a non-voting learner.
+        c.stop(5).await;
+        let meta5 = nest_meta::schema::open_existing(&c.state_dir(5).join("meta.sqlite"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !nest_raft::seed::is_committed_voter(&meta5, NodeId(5)).unwrap(),
+            "node 5 must NOT be a committed voter in meta.sqlite"
+        );
+        drop(meta5);
+
+        // Stop leader + one other voter so the remaining 2 voters run
+        // leaderless (2/4 < 3).
+        let leader = c.wait_leader().await;
+        let other_voters: Vec<u64> = (1..=4).filter(|&i| i != leader).collect();
+        let stop_two = [leader, other_voters[0]];
+        let running_two = [other_voters[1], other_voters[2]];
+        cut_power(&mut c, &stop_two, &running_two, &[None, None]).await;
+        wait_leaderless(&c, &running_two).await;
+
+        // Mark node 5 dirty with stale voter=true config: even with 2 running
+        // voters + 1 self = 3 >= 3, node 5 MUST fail closed because it is not
+        // a committed voter in persisted Raft membership!
+        c.set_offgrid(5, false);
+        c.power_loss(5, None).await;
+        let res = tokio::time::timeout(Duration::from_secs(3), c.restart(5)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            res.is_err(),
+            "stale-config non-voting learner must not rejoin leaderless minority"
+        );
+        assert!(
+            running_two
+                .iter()
+                .all(|&i| c.node(i).meta.leader().is_none() && !c.node(i).data.lease_valid()),
+            "2/4 running voters must stay leaderless without a 3rd committed voter"
+        );
+        stop_running(&mut c).await;
+    }
 }
 
 /// Negative safety tests: minorities (even with full mutual HELLO connectivity

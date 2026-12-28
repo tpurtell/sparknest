@@ -48,6 +48,15 @@ impl Prior {
 /// `boot_id` of the marker while a recovery is pending: no kernel's.
 const PENDING: &str = "recovery pending";
 
+/// Durable record that this host accepted a re-found proposal out of
+/// `incarnation`. Wrapped in a struct so `serde_json` preserves `Some(None)`
+/// (the original incarnation before any re-found) distinctly from `None`
+/// (not fenced).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejoinFence {
+    pub incarnation: Option<String>,
+}
+
 /// How far a recovery has come.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Recovery {
@@ -59,6 +68,14 @@ struct Recovery {
     plan: Option<Plan>,
     /// The boot in which the Raft state was last known to be sound.
     raft_sound: Option<String>,
+    /// Durable fence preventing rejoin back into `incarnation` without a
+    /// confirmed live majority after accepting a re-found proposal (#1433).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fenced: Option<RejoinFence>,
+    /// Parent-incarnation applied `(term, node_id, index)` of `plan`'s seed
+    /// when known, used to reject stale `under_way` resumption (#1433).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_applied: Option<(u64, u64, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,6 +194,53 @@ impl RunState {
         self.write(false)
     }
 
+    /// Durably record that this host accepted a re-found proposal out of
+    /// `incarnation` BEFORE acknowledging `Propose`. Survives `ACCEPT_TTL`
+    /// expiry and restarts until a confirmed live cluster or completed
+    /// recovery clears it (#1433).
+    pub fn fence_rejoin(&mut self, incarnation: Option<String>) -> std::io::Result<()> {
+        self.recovery().fenced = Some(RejoinFence { incarnation });
+        self.write(false)
+    }
+
+    /// The incarnation fenced against rejoin, if any.
+    pub fn fenced_incarnation(&self) -> Option<&RejoinFence> {
+        self.recovery.as_ref()?.fenced.as_ref()
+    }
+
+    /// Whether this host is durably fenced against rejoining `incarnation`
+    /// without a confirmed live majority (#1433).
+    pub fn is_rejoin_fenced(&self, incarnation: Option<&str>) -> bool {
+        self.recovery
+            .as_ref()
+            .and_then(|r| r.fenced.as_ref())
+            .is_some_and(|f| f.incarnation.as_deref() == incarnation)
+    }
+
+    /// Clear the durable rejoin fence once a confirmed live cluster (with a
+    /// majority without this host) supersedes any aborted proposal.
+    pub fn clear_rejoin_fence(&mut self) -> std::io::Result<()> {
+        if let Some(r) = self.recovery.as_mut()
+            && r.fenced.take().is_some()
+        {
+            self.write(false)?;
+        }
+        Ok(())
+    }
+
+    /// Record the parent-incarnation applied `(term, node_id, index)` of the
+    /// active re-found plan's seed (#1433).
+    pub fn set_seed_applied(&mut self, applied: Option<(u64, u64, u64)>) -> std::io::Result<()> {
+        self.recovery().seed_applied = applied;
+        self.write(false)
+    }
+
+    /// Parent-incarnation applied `(term, node_id, index)` of the active
+    /// re-found plan's seed, if recorded.
+    pub fn seed_applied(&self) -> Option<(u64, u64, u64)> {
+        self.recovery.as_ref()?.seed_applied
+    }
+
     pub fn was_set_aside(&self) -> bool {
         self.recovery.as_ref().is_some_and(|r| r.set_aside)
     }
@@ -222,6 +286,11 @@ impl RunState {
     /// still pending.
     pub fn end_clean(&self) -> std::io::Result<()> {
         self.write(true)
+    }
+
+    /// Wrap this `RunState` in a shared handle suitable for [`crate::recovery::Hello::register`].
+    pub fn shared(self) -> std::sync::Arc<parking_lot::Mutex<Self>> {
+        std::sync::Arc::new(parking_lot::Mutex::new(self))
     }
 }
 
@@ -298,5 +367,32 @@ mod tests {
         assert_eq!(begin("boot-c").1, Prior::DaemonCrashed);
         begin("boot-c").0.end_clean().unwrap();
         assert_eq!(begin("boot-d").1, Prior::Clean);
+    }
+
+    #[test]
+    fn rejoin_fence_persists_across_restarts_for_both_none_and_some_incarnation() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut rs, _) = RunState::begin(d.path(), "boot-a").unwrap();
+        assert!(!rs.is_rejoin_fenced(None));
+        rs.fence_rejoin(None).unwrap();
+        assert!(rs.is_rejoin_fenced(None));
+        assert!(!rs.is_rejoin_fenced(Some("inc-1")));
+        assert_eq!(as_0_10_3(d.path(), "boot-a"), Prior::HostCrashed);
+
+        // Survives restart on same or new boot.
+        let (mut rs, p) = RunState::begin(d.path(), "boot-b").unwrap();
+        assert_eq!(p, Prior::HostCrashed);
+        assert!(rs.is_rejoin_fenced(None));
+        assert!(!rs.is_rejoin_fenced(Some("inc-1")));
+
+        // Named incarnation also round-trips cleanly.
+        rs.fence_rejoin(Some("inc-1".into())).unwrap();
+        let (mut rs, _) = RunState::begin(d.path(), "boot-b").unwrap();
+        assert!(rs.is_rejoin_fenced(Some("inc-1")));
+        assert!(!rs.is_rejoin_fenced(None));
+
+        rs.clear_rejoin_fence().unwrap();
+        let (rs, _) = RunState::begin(d.path(), "boot-b").unwrap();
+        assert!(!rs.is_rejoin_fenced(Some("inc-1")));
     }
 }

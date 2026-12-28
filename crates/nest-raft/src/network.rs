@@ -4,9 +4,10 @@
 //! are reassembled into a file under the receiver's snapshot directory
 //! before `install_full_snapshot`.
 
+use crate::log_store::LogStore;
 use crate::state_machine::SnapshotFile;
 use crate::stats::{Kind, Outcome, RaftStats};
-use crate::{Raft, TypeConfig, Vote};
+use crate::{LogId, Raft, TypeConfig, Vote};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, stream::BoxStream};
@@ -48,6 +49,9 @@ enum RaftReq {
     /// What this host's Raft service understands; a host on 0.4.4 cannot
     /// decode it, which is the answer too.
     Features,
+    /// Toggle voter durable Raft log appends (`synchronous=FULL` + on-disk
+    /// proof) while the cluster runs with absent voters (#1433).
+    DurableLog(bool),
 }
 
 /// One piece of a snapshot file in transit.
@@ -79,6 +83,7 @@ enum RaftResp {
     /// `Err` when this host's Raft has stopped.
     TransferLeader(Result<TransferLeaderResponse<TypeConfig>, String>),
     Features(Features),
+    DurableLog(Result<(), String>),
 }
 
 /// The Raft requests a host's service understands beyond 0.4.4's.
@@ -96,30 +101,33 @@ impl Features {
 /// Serves incoming Raft RPCs into the local Raft instance.
 pub struct RaftService {
     raft: Raft,
+    log: LogStore,
     incarnation: Option<String>,
     snap_dir: PathBuf,
     incoming: Mutex<HashMap<(NodeId, u64), PathBuf>>,
     legacy: Arc<AtomicBool>,
-    /// Minimum candidate `(term, index)` a returning dirty voter will grant
-    /// `Vote`/`PreVote` to until its own Raft state catches up (#1433).
-    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
+    /// Minimum candidate [`LogId`] (`(term, node_id, index)`) a returning
+    /// dirty voter will grant `Vote`/`PreVote` to until its own Raft state
+    /// catches up (#1433).
+    vote_floor: Arc<Mutex<Option<LogId>>>,
+}
+
+fn vote_below_floor(cand: Option<LogId>, floor: Option<LogId>) -> bool {
+    floor.is_some_and(|f| cand < Some(f))
 }
 
 impl RaftService {
     fn below_vote_floor(&self, req: &VoteRequest<TypeConfig>) -> Option<VoteResponse<TypeConfig>> {
         let floor = (*self.vote_floor.lock())?;
-        let cand = req
-            .last_log_id
-            .map(|l| (l.committed_leader_id().term, l.index()));
-        if cand >= Some(floor) {
+        if !vote_below_floor(req.last_log_id, Some(floor)) {
             return None;
         }
         let m = self.raft.metrics();
         let m = m.borrow_watched();
         tracing::info!(
             candidate = %req.vote,
-            cand_log = ?cand,
-            ?floor,
+            cand_log = ?req.last_log_id,
+            %floor,
             "rejecting vote from candidate behind running cluster log floor"
         );
         let last_log = m.last_applied.max(m.local_committed);
@@ -192,7 +200,10 @@ impl Handler for RaftHandler {
         async move {
             let env: Envelope = nest_rpc::decode(&body).map_err(|e| e.to_string())?;
             if me.legacy.load(Ordering::Relaxed)
-                && matches!(env.req, RaftReq::TransferLeader(_) | RaftReq::Features)
+                && matches!(
+                    env.req,
+                    RaftReq::TransferLeader(_) | RaftReq::Features | RaftReq::DurableLog(_)
+                )
             {
                 // What a 0.4.4 host answers to a variant it does not know.
                 return Err("Found an enum discriminant that was not expected".into());
@@ -228,6 +239,12 @@ impl Handler for RaftHandler {
                         .map_err(|e| e.to_string()),
                 ),
                 RaftReq::Features => RaftResp::Features(Features::HERE),
+                RaftReq::DurableLog(enabled) => RaftResp::DurableLog(
+                    me.log
+                        .set_durable_log(enabled)
+                        .await
+                        .map_err(|e| e.to_string()),
+                ),
             };
             nest_rpc::encode(&resp)
                 .map(Bytes::from)
@@ -242,15 +259,17 @@ impl Handler for RaftHandler {
 pub fn register(
     rpc: &Rpc,
     raft: Raft,
+    log: LogStore,
     snap_dir: PathBuf,
     incarnation: Option<String>,
     legacy: Arc<AtomicBool>,
-    vote_floor: Arc<Mutex<Option<(u64, u64)>>>,
+    vote_floor: Arc<Mutex<Option<LogId>>>,
 ) {
     rpc.register(
         service::RAFT,
         Arc::new(RaftHandler(Arc::new(RaftService {
             raft,
+            log,
             incarnation,
             snap_dir,
             incoming: Mutex::new(HashMap::new()),
@@ -258,6 +277,31 @@ pub fn register(
             vote_floor,
         }))),
     );
+}
+
+/// Ask voter `target` to toggle durable Raft log appends (`synchronous=FULL`
+/// + on-disk proof, #1433). Older releases reject the unknown variant cleanly.
+pub(crate) async fn set_peer_durable_log(
+    rpc: &Rpc,
+    incarnation: Option<String>,
+    target: u64,
+    enabled: bool,
+    timeout: Duration,
+) -> bool {
+    let env = Envelope {
+        incarnation,
+        req: RaftReq::DurableLog(enabled),
+    };
+    let Ok(body) = nest_rpc::encode(&env) else {
+        return false;
+    };
+    match rpc
+        .call(NodeId(target), service::RAFT, body.into(), timeout)
+        .await
+    {
+        Ok(b) => matches!(nest_rpc::decode(&b), Ok(RaftResp::DurableLog(Ok(())))),
+        Err(_) => false,
+    }
 }
 
 pub struct NetworkFactory {
@@ -611,15 +655,130 @@ mod wire {
         for b in [
             enc(RaftReq::TransferLeader(tl.clone())),
             enc(RaftReq::Features),
+            enc(RaftReq::DurableLog(true)),
         ] {
             assert!(nest_rpc::decode::<Envelope044>(&b).is_err());
         }
         let env: Envelope = nest_rpc::decode(&enc(RaftReq::TransferLeader(tl.clone()))).unwrap();
         assert!(matches!(env.req, RaftReq::TransferLeader(r) if r == tl));
+        let env: Envelope = nest_rpc::decode(&enc(RaftReq::DurableLog(true))).unwrap();
+        assert!(matches!(env.req, RaftReq::DurableLog(true)));
         let resp = nest_rpc::encode(&RaftResp::Features(Features::HERE)).unwrap();
         assert!(matches!(
             nest_rpc::decode::<RaftResp>(&resp).unwrap(),
             RaftResp::Features(f) if f.transfer_leader
         ));
+    }
+
+    /// OpenRaft `leader_id_adv` orders LogIds by `(term, node_id, index)`, not
+    /// `(term, index)`: a stale `(T, 1, 102)` candidate MUST be rejected when
+    /// the floor is `(T, 7, 101)` (#1433 / Review #5388).
+    #[test]
+    fn vote_floor_preserves_full_openraft_log_id_order() {
+        let log_id =
+            |term, node, idx| LogId::new(*Vote::new_committed(term, node).leader_id(), idx);
+        let floor = Some(log_id(5, 7, 101));
+        assert!(
+            vote_below_floor(Some(log_id(5, 1, 102)), floor),
+            "(5, 1, 102) must rank strictly below (5, 7, 101)"
+        );
+        assert!(
+            !vote_below_floor(Some(log_id(5, 7, 101)), floor),
+            "equal LogId meets floor"
+        );
+        assert!(
+            !vote_below_floor(Some(log_id(5, 7, 102)), floor),
+            "higher index with same leader meets floor"
+        );
+        assert!(
+            !vote_below_floor(Some(log_id(6, 1, 1)), floor),
+            "higher term meets floor"
+        );
+        assert!(vote_below_floor(None, floor));
+    }
+
+    /// End-to-end live `RaftService` RPC regression for Review #5388 [BLOCKER] #3:
+    /// a `MetaNode` configured with `vote_floor = (T, 7, 101)` must reject both
+    /// `PreVote` and `Vote` from a candidate presenting `(T, 1, 102)` (same term,
+    /// lower leader_id, higher index) over `nest-rpc`, while granting `(T, 7, 101)`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raft_service_vote_floor_rejects_same_term_lower_leader_longer_log_over_rpc() {
+        let log_id =
+            |term, node, idx| LogId::new(*Vote::new_committed(term, node).leader_id(), idx);
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_srv = Rpc::bind(nest_rpc::RpcConfig {
+            node: NodeId(2),
+            cluster: "vote-floor-test".into(),
+            secret: b"secret".to_vec(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        let rpc_cli = Rpc::bind(nest_rpc::RpcConfig {
+            node: NodeId(1),
+            cluster: "vote-floor-test".into(),
+            secret: b"secret".to_vec(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        rpc_cli.set_peer(NodeId(2), rpc_srv.local_addr());
+
+        let floor = log_id(5, 7, 101);
+        let mut cfg =
+            crate::MetaNodeConfig::new(NodeId(2), dir.path().join("n2"), "vote-floor-test");
+        cfg.vote_floor = Some(floor);
+        let meta = crate::MetaNode::start(cfg, rpc_srv.clone(), Arc::new(|_: &crate::SmEvent| {}))
+            .await
+            .unwrap();
+
+        let send = |req: RaftReq| {
+            let rpc = rpc_cli.clone();
+            async move {
+                let body = nest_rpc::encode(&Envelope {
+                    incarnation: None,
+                    req,
+                })
+                .unwrap();
+                let resp = rpc
+                    .call(
+                        NodeId(2),
+                        service::RAFT,
+                        body.into(),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                match nest_rpc::decode::<RaftResp>(&resp).unwrap() {
+                    RaftResp::Vote(Ok(v)) => v,
+                    RaftResp::Vote(Err(e)) => panic!("unexpected vote error: {e:?}"),
+                    _ => panic!("unexpected non-Vote RaftResp"),
+                }
+            }
+        };
+
+        // Stale candidate (5, 1, 102) MUST be rejected on both PreVote and Vote.
+        let stale_req = VoteRequest::<TypeConfig>::new(Vote::new(6, 1), Some(log_id(5, 1, 102)));
+        assert!(
+            !send(RaftReq::PreVote(stale_req.clone())).await.vote_granted,
+            "PreVote from (5, 1, 102) must be rejected below floor (5, 7, 101)"
+        );
+        assert!(
+            !send(RaftReq::Vote(stale_req)).await.vote_granted,
+            "Vote from (5, 1, 102) must be rejected below floor (5, 7, 101)"
+        );
+
+        // Candidate meeting full LogId floor (5, 7, 101) passes the guard.
+        let fresh_req = VoteRequest::<TypeConfig>::new(Vote::new(6, 7), Some(floor));
+        assert!(
+            send(RaftReq::Vote(fresh_req)).await.vote_granted,
+            "Vote meeting floor (5, 7, 101) must be granted"
+        );
+
+        meta.shutdown().await;
+        rpc_srv.shutdown();
+        rpc_cli.shutdown();
     }
 }

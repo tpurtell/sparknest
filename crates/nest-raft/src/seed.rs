@@ -16,6 +16,12 @@ use std::path::{Path, PathBuf};
 /// (leader term, leader node, index). None if there is no metadata; metadata
 /// that cannot be read is an error, never taken for none.
 pub fn applied_of(meta: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+    Ok(applied_log_id_of(meta)?.map(|l| (l.committed_leader_id().term, l.index())))
+}
+
+/// The full applied OpenRaft [`crate::LogId`] `(term, node_id, index)` recorded
+/// in `meta.sqlite`, preserving OpenRaft's `leader_id_adv` total order (#1433).
+pub fn applied_log_id_of(meta: &Path) -> anyhow::Result<Option<crate::LogId>> {
     let Some(c) = nest_meta::schema::open_existing(meta)? else {
         return Ok(None);
     };
@@ -23,7 +29,53 @@ pub fn applied_of(meta: &Path) -> anyhow::Result<Option<(u64, u64)>> {
         return Ok(None);
     };
     let v: Option<(u64, u64, u64)> = postcard::from_bytes(&b)?;
-    Ok(v.map(|(term, _node, index)| (term, index)))
+    Ok(v.map(|(term, node_id, index)| {
+        crate::LogId::new(
+            *crate::Vote::new_committed(term, node_id).leader_id(),
+            index,
+        )
+    }))
+}
+
+/// Whether `node` is a committed voter in `meta.sqlite`'s persisted Raft
+/// `membership` row of [`crate::RAFT_FORMAT`]. Returns `false` when no
+/// committed membership is stored, when the format differs, or when `node` is
+/// absent or a non-voting learner (#1433).
+pub fn is_committed_voter(c: &Connection, node: nest_types::NodeId) -> anyhow::Result<bool> {
+    let Some(raw) = state(c, "membership")? else {
+        return Ok(false);
+    };
+    if crate::state_machine::sm_format(c)? != Some(crate::RAFT_FORMAT) {
+        return Ok(false);
+    }
+    type Stored = openraft::alias::StoredMembershipOf<crate::TypeConfig>;
+    let Ok(sm) = postcard::from_bytes::<Stored>(&raw) else {
+        return Ok(false);
+    };
+    Ok(sm.log_id().is_some() && sm.membership().voter_ids().any(|v| v == node.0))
+}
+
+/// The parent-incarnation applied [`crate::LogId`] from which this re-found
+/// seed was built, when recorded for this metadata's current re-found (#1433).
+pub fn seed_applied_of(c: &Connection) -> anyhow::Result<Option<crate::LogId>> {
+    let Some(id) = refound_of(c)? else {
+        return Ok(None);
+    };
+    let Some(row) = state(c, "refound_seed_applied")? else {
+        return Ok(None);
+    };
+    let Ok((of, applied)) = postcard::from_bytes::<(String, Option<(u64, u64, u64)>)>(&row) else {
+        return Ok(None);
+    };
+    if of != id {
+        return Ok(None);
+    }
+    Ok(applied.map(|(term, node_id, index)| {
+        crate::LogId::new(
+            *crate::Vote::new_committed(term, node_id).leader_id(),
+            index,
+        )
+    }))
 }
 
 /// The re-found this metadata descends from, if any.
@@ -131,9 +183,22 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         let again = refound_of(&c)?.as_deref() == Some(refound);
         let refounds = refounds_of(&c)? + if again { 0 } else { 1 };
         let learners = known_learners(&c)?;
+        let seed_applied: Option<(u64, u64, u64)> = if again {
+            seed_applied_of(&c)?.map(|l| {
+                (
+                    l.committed_leader_id().term,
+                    l.committed_leader_id().node_id,
+                    l.index(),
+                )
+            })
+        } else {
+            state(&c, "last_applied")?
+                .and_then(|b| postcard::from_bytes::<Option<(u64, u64, u64)>>(&b).ok())
+                .flatten()
+        };
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS sm_state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
-             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id', 'refound_learners');
+             DELETE FROM sm_state WHERE k IN ('last_applied', 'membership', 'snapshot_id', 'snapshot_id_v4', 'raft_format', 'refound_id', 'refound_learners', 'refound_seed_applied');
              DROP TABLE IF EXISTS sm_dedup;",
         )?;
         c.execute(
@@ -147,6 +212,10 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
         c.execute(
             "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refounds', ?1)",
             params![postcard::to_stdvec(&(refounds, refound))?],
+        )?;
+        c.execute(
+            "INSERT OR REPLACE INTO sm_state (k, v) VALUES ('refound_seed_applied', ?1)",
+            params![postcard::to_stdvec(&(refound, seed_applied))?],
         )?;
         if !learners.is_empty() {
             c.execute(

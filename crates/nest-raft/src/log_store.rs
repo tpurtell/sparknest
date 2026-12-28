@@ -25,20 +25,18 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
-use std::path::Path;
-#[cfg(any(test, feature = "test-hooks"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct LogStore {
     node: nest_types::NodeId,
     pub purged_next: Arc<AtomicU64>,
     pub(crate) log_tail: Arc<Mutex<Option<LogId>>>,
+    durable_log: Arc<AtomicBool>,
     db: Arc<Mutex<Connection>>,
     _sync_fd: Arc<std::fs::File>,
-    #[cfg(any(test, feature = "test-hooks"))]
     path: PathBuf,
     #[allow(dead_code)]
     ckpt: crate::checkpoint::Checkpointer,
@@ -134,11 +132,12 @@ impl LogStore {
         }
     }
 
-    /// The `(term, index)` of the last log entry (or `last_purged` if the log
-    /// is empty) in an existing `raft.sqlite` of [`RAFT_FORMAT`]. Returns
-    /// `None` if no Raft log entry or purge record has been stored yet (e.g.
-    /// a wiped or freshly opened database before any cluster state arrived).
-    pub fn last_log_term_index(path: &Path) -> rusqlite::Result<Option<(u64, u64)>> {
+    /// The full OpenRaft [`LogId`] (`(term, node_id, index)`) of the last log
+    /// entry (or `last_purged` if the log is empty) in an existing
+    /// `raft.sqlite` of [`RAFT_FORMAT`]. Returns `None` if no Raft log entry
+    /// or purge record has been stored yet (e.g. a wiped or freshly opened
+    /// database before any cluster state arrived).
+    pub fn last_log_id(path: &Path) -> rusqlite::Result<Option<LogId>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -151,7 +150,44 @@ impl LogStore {
         if !has_tables {
             return Ok(None);
         }
-        Ok(Self::last_log_id_conn(&c)?.map(|l| (l.committed_leader_id().term, l.index())))
+        Self::last_log_id_conn(&c)
+    }
+
+    /// Whether `raft.sqlite` on disk records that every acknowledged Raft log
+    /// append before shutdown/power loss was fsynced (`synchronous=FULL`),
+    /// proving no un-fsynced WAL rollback occurred (#1433).
+    pub fn is_durable_log_on_disk(path: &Path) -> rusqlite::Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let c = Connection::open(path)?;
+        let has_state: bool = c.query_row(
+            "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_state {
+            return Ok(false);
+        }
+        Ok(Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false))
+    }
+
+    /// The fsynced Raft [`Vote`] (`save_vote`, always written under
+    /// `PRAGMA synchronous = FULL`, ADR-026) persisted in `raft.sqlite`, if any.
+    pub fn saved_vote(path: &Path) -> rusqlite::Result<Option<Vote>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let c = Connection::open(path)?;
+        let has_state: bool = c.query_row(
+            "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_state {
+            return Ok(None);
+        }
+        Self::get_state::<Vote>(&c, "vote")
     }
 
     pub fn open(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Self> {
@@ -202,31 +238,92 @@ impl LogStore {
         if Self::get_state::<u32>(&c, "raft_format")?.is_none() {
             Self::put_state(&c, "raft_format", &RAFT_FORMAT)?;
         }
+        let initial_durable = Self::get_state::<bool>(&c, "durable_log")?.unwrap_or(false);
+        if initial_durable {
+            c.pragma_update(None, "synchronous", "FULL")?;
+        }
         let next =
             Self::get_state::<LogId>(&c, "last_purged")?.map_or(0, |id| id.index.saturating_add(1));
         let initial_tail = Self::last_log_id_conn(&c)?;
         let ckpt = crate::checkpoint::start_with_fatal(path, interval, Some(role.fatal_callback()));
         let db = Arc::new(Mutex::new(c));
         let mem = Arc::new(Mutex::new(MemLog::default()));
+        let durable_log = Arc::new(AtomicBool::new(initial_durable));
         role.attach_log(LogDb {
             db: db.clone(),
             sync_fd: sync_fd.clone(),
             path: path.to_path_buf(),
             ckpt: ckpt.clone(),
             mem: mem.clone(),
+            durable_log: durable_log.clone(),
         });
         Ok(LogStore {
             node,
             purged_next: Arc::new(AtomicU64::new(next)),
             log_tail: Arc::new(Mutex::new(initial_tail)),
+            durable_log,
             db,
             _sync_fd: sync_fd,
-            #[cfg(any(test, feature = "test-hooks"))]
             path: path.to_path_buf(),
             ckpt,
             mem,
             role,
         })
+    }
+
+    /// Whether voter Raft log appends on this store are currently fsynced
+    /// (`synchronous=FULL`) with durable on-disk proof (`durable_log = true`).
+    pub fn is_durable_log(&self) -> bool {
+        self.durable_log.load(Ordering::Acquire)
+    }
+
+    /// Switch voter `raft.sqlite` between relaxed ADR-026 durability
+    /// (`synchronous=NORMAL`, `durable_log = false`) and crash-safe durable
+    /// Raft log appends (`synchronous=FULL`, `durable_log = true`, #1433).
+    ///
+    /// Ordering invariants (all under `db.lock()`):
+    /// - Entering `enabled == true`: fsync the existing WAL (`sync_wal`) and
+    ///   persist `durable_log = true` under `synchronous=FULL`, then keep
+    ///   `synchronous=FULL` for all subsequent voter appends. Thus a disk with
+    ///   `durable_log == true` after power loss has suffered zero Raft log
+    ///   rollback (both before and after the transition).
+    /// - Leaving `enabled == false`: persist `durable_log = false` under
+    ///   `synchronous=FULL` BEFORE lowering SQLite back to `synchronous=NORMAL`
+    ///   so any subsequent relaxed append can never appear beside
+    ///   `durable_log == true`.
+    /// - Non-voting learners (`Mode::Learner`, #1460) never touch disk here.
+    pub async fn set_durable_log(&self, enabled: bool) -> io::Result<()> {
+        let _guard = self.role.transition.read().await;
+        if self.role.is_learner() {
+            return Ok(());
+        }
+        if self.durable_log.load(Ordering::Acquire) == enabled {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let durable_log = self.durable_log.clone();
+        self.blocking(move |c| {
+            if durable_log.load(Ordering::Acquire) == enabled {
+                return Ok(());
+            }
+            c.pragma_update(None, "synchronous", "FULL")?;
+            if enabled {
+                crate::checkpoint::sync_wal(&path).map_err(|e| {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                        Some(e.to_string()),
+                    )
+                })?;
+                Self::put_state(c, "durable_log", &true)?;
+                durable_log.store(true, Ordering::Release);
+            } else {
+                Self::put_state(c, "durable_log", &false)?;
+                durable_log.store(false, Ordering::Release);
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Scan `raft.sqlite` entries strictly after `after_idx` for any
@@ -401,6 +498,7 @@ impl LogStore {
     }
 
     async fn strict_save_vote(&self, v: Vote) -> io::Result<()> {
+        let durable = self.durable_log.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -416,7 +514,9 @@ impl LogStore {
             }
             c.pragma_update(None, "synchronous", "FULL")?;
             let r = Self::put_state(c, "vote", &v);
-            c.pragma_update(None, "synchronous", "NORMAL")?;
+            if !durable.load(Ordering::Acquire) {
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
             r
         })
         .await
@@ -915,44 +1015,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_log_term_index_and_log_tail_track_state() {
+    async fn last_log_id_durable_log_and_log_tail_track_state() {
         let dir = tempfile::tempdir().unwrap();
         let raft_path = dir.path().join("raft.sqlite");
-        assert_eq!(LogStore::last_log_term_index(&raft_path).unwrap(), None);
+        assert_eq!(LogStore::last_log_id(&raft_path).unwrap(), None);
+        assert!(!LogStore::is_durable_log_on_disk(&raft_path).unwrap());
 
         let mut store = LogStore::open(&raft_path, nest_types::NodeId(1)).unwrap();
         assert_eq!(*store.log_tail.lock(), None);
+        assert!(!store.is_durable_log());
         assert_eq!(
-            LogStore::last_log_term_index(&raft_path).unwrap(),
+            LogStore::last_log_id(&raft_path).unwrap(),
             None,
             "freshly opened raft.sqlite with only raft_format has no Raft log"
         );
 
         let e0 = blank_entry(1, 0);
         let e1 = blank_entry(2, 1);
-        let e2 = blank_entry(2, 2);
+        let e2 = Entry {
+            log_id: LogId::new(*Vote::new_committed(2, 7).leader_id(), 2),
+            payload: EntryPayload::Blank,
+        };
         store
             .append([e0.clone(), e1.clone(), e2.clone()], IOFlushed::noop())
             .await
             .unwrap();
         assert_eq!(*store.log_tail.lock(), Some(e2.log_id));
+        assert_eq!(LogStore::last_log_id(&raft_path).unwrap(), Some(e2.log_id));
+
+        // Enabling durable_log persists on disk, sets synchronous=FULL, and
+        // stays FULL even across save_vote.
+        store.set_durable_log(true).await.unwrap();
+        assert!(store.is_durable_log());
+        assert!(LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        store.save_vote(&Vote::new(3, 1)).await.unwrap();
+        let sync_level: i64 = store
+            .db
+            .lock()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
         assert_eq!(
-            LogStore::last_log_term_index(&raft_path).unwrap(),
-            Some((2, 2))
+            sync_level, 2,
+            "durable_log must keep synchronous=FULL across save_vote"
         );
+
+        // Reopening preserves durable_log = true and synchronous=FULL.
+        drop(store);
+        let mut store = LogStore::open(&raft_path, nest_types::NodeId(1)).unwrap();
+        assert!(store.is_durable_log());
+        let sync_level: i64 = store
+            .db
+            .lock()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_level, 2);
+
+        // Disabling durable_log persists false and returns to synchronous=NORMAL.
+        store.set_durable_log(false).await.unwrap();
+        assert!(!store.is_durable_log());
+        assert!(!LogStore::is_durable_log_on_disk(&raft_path).unwrap());
+        let sync_level: i64 = store
+            .db
+            .lock()
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_level, 1);
 
         store.truncate_after(Some(e1.log_id)).await.unwrap();
         assert_eq!(*store.log_tail.lock(), Some(e1.log_id));
-        assert_eq!(
-            LogStore::last_log_term_index(&raft_path).unwrap(),
-            Some((2, 1))
-        );
+        assert_eq!(LogStore::last_log_id(&raft_path).unwrap(), Some(e1.log_id));
 
         store.purge(e1.log_id).await.unwrap();
         assert_eq!(*store.log_tail.lock(), Some(e1.log_id));
         assert_eq!(
-            LogStore::last_log_term_index(&raft_path).unwrap(),
-            Some((2, 1)),
+            LogStore::last_log_id(&raft_path).unwrap(),
+            Some(e1.log_id),
             "purged log falls back to last_purged"
         );
     }

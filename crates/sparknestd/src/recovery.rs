@@ -113,6 +113,45 @@ pub struct SeedInfo {
     pub len: u64,
 }
 
+/// Full OpenRaft log position `(term, node_id, index)`, matching OpenRaft's
+/// `leader_id_adv` total order where `(T, 7, 101) > (T, 1, 102)` (#1433).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LogPos {
+    pub term: u64,
+    pub node_id: u64,
+    pub index: u64,
+}
+
+impl LogPos {
+    pub fn from_log_id(l: nest_raft::LogId) -> Self {
+        let lid = l.committed_leader_id();
+        LogPos {
+            term: lid.term,
+            node_id: lid.node_id,
+            index: l.index(),
+        }
+    }
+
+    pub fn to_log_id(self) -> nest_raft::LogId {
+        nest_raft::LogId::new(
+            *nest_raft::Vote::new_committed(self.term, self.node_id).leader_id(),
+            self.index,
+        )
+    }
+
+    pub fn from_tuple((term, node_id, index): (u64, u64, u64)) -> Self {
+        LogPos {
+            term,
+            node_id,
+            index,
+        }
+    }
+
+    pub fn to_tuple(self) -> (u64, u64, u64) {
+        (self.term, self.node_id, self.index)
+    }
+}
+
 /// Rejoin capability and Raft frontier reported in `HELLO Info` (#1433).
 /// Appended last so 0.10.3, 0.11.0, and pre-#1433 0.11.x builds skip it;
 /// absence decodes to [`RejoinState::Unknown`].
@@ -123,16 +162,22 @@ pub enum RejoinState {
     /// rejoin quorum).
     Unknown,
     /// Running or recovering node that is not eligible for leaderless voter
-    /// rejoin (e.g. wiped/uninitialized running node, learner, founding
-    /// 1-voter seed, participant waiting on a dead seed, non-intact disk, or
-    /// committed/accepted re-found plan).
+    /// rejoin (e.g. wiped/uninitialized running node, learner, uncommitted
+    /// pending learner promotion, founding 1-voter seed, participant waiting
+    /// on a dead seed, non-intact/set-aside/relaxed-dirty disk, or fenced/busy
+    /// recovering node).
     Ineligible,
-    /// Initialized running Raft voter with log frontier `(term, index)` =
-    /// `max(last_applied, local_committed, last_log_id)`.
-    RunningVoter(u64, u64),
-    /// Uncommitted intact recovering voter ready to rejoin its incarnation,
-    /// with local effective log `(term, index)` = `max(raft_log, applied)`.
-    RecoveringVoter(u64, u64),
+    /// Initialized committed running Raft voter with full OpenRaft log
+    /// frontier `max(last_applied, local_committed, last_log_id)`.
+    RunningVoter(LogPos),
+    /// Uncommitted, unfenced, intact, durable-log recovering voter ready to
+    /// rejoin its incarnation, with full OpenRaft effective log
+    /// `max(raft_log, applied_log_id)`.
+    RecoveringVoter(LogPos),
+    /// Recovering host carrying out a committed re-found plan, optionally
+    /// reporting the seed's parent-incarnation applied frontier for stale-plan
+    /// freshness validation on `under_way` resumption.
+    Refounding(Option<LogPos>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -201,9 +246,19 @@ struct State {
     seed: Option<(SeedInfo, Arc<std::fs::File>)>,
     /// Whether this host takes part in agreeing on a plan.
     open: bool,
-    /// Local effective `(term, index)` when this recovering host is an intact
-    /// configured voter eligible for leaderless rejoin (#1433).
-    intact_rejoin_log: Option<(u64, u64)>,
+    /// True while an incoming `HelloReq::Propose` is fsyncing the durable
+    /// rejoin fence to `run.json`, blocking concurrent `try_leave_for_normal`.
+    proposing: bool,
+    /// Durable rejoin fence loaded from / persisted to `run.json`: while equal
+    /// to `Some(st.incarnation)`, this host accepted a re-found proposal out of
+    /// that incarnation and MUST NOT rejoin it without a confirmed live
+    /// majority (#1433).
+    fenced_incarnation: Option<Option<String>>,
+    /// Parent-incarnation applied frontier of the committed plan's seed.
+    seed_applied: Option<LogPos>,
+    /// Local effective [`LogPos`] when this recovering host is an intact,
+    /// committed, unfenced, durable-log voter eligible for leaderless rejoin.
+    intact_rejoin_log: Option<LogPos>,
     meta: Option<Arc<MetaNode>>,
 }
 
@@ -211,6 +266,17 @@ struct State {
 #[derive(Clone)]
 pub struct Hello {
     st: Arc<Mutex<State>>,
+    runstate: Option<Arc<Mutex<RunState>>>,
+}
+
+fn expire_accepted(st: &mut State) {
+    if st
+        .accepted
+        .as_ref()
+        .is_some_and(|(_, at)| !st.committed && at.elapsed() > ACCEPT_TTL)
+    {
+        st.accepted = None;
+    }
 }
 
 impl Hello {
@@ -223,7 +289,14 @@ impl Hello {
         incarnation: Option<String>,
         refounds: u64,
         mine: Option<&Plan>,
+        seed_applied: Option<LogPos>,
+        runstate: Option<Arc<Mutex<RunState>>>,
     ) -> Hello {
+        let fenced_incarnation = runstate.as_ref().and_then(|rs| {
+            rs.lock()
+                .fenced_incarnation()
+                .map(|f| f.incarnation.clone())
+        });
         let h = Hello {
             st: Arc::new(Mutex::new(State {
                 phase,
@@ -233,12 +306,26 @@ impl Hello {
                 committed: mine.is_some(),
                 seed: None,
                 open: false,
+                proposing: false,
+                fenced_incarnation,
+                seed_applied,
                 intact_rejoin_log: None,
                 meta: None,
             })),
+            runstate,
         };
         rpc.register(service::HELLO, Arc::new(h.clone()));
         h
+    }
+
+    async fn persist_fence(&self, inc: Option<String>) -> Result<(), String> {
+        let Some(rs) = self.runstate.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || rs.lock().fence_rejoin(inc))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     }
 
     /// Give up the plan this host was carrying out: it is free for another.
@@ -246,39 +333,40 @@ impl Hello {
         let mut st = self.st.lock();
         st.accepted = None;
         st.committed = false;
+        st.seed_applied = None;
     }
 
     /// Take part again in `plan`, which the others have committed.
-    fn adopt(&self, plan: &Plan) {
+    fn adopt(&self, plan: &Plan, seed_applied: Option<LogPos>) {
         let mut st = self.st.lock();
         st.accepted = Some((plan.clone(), Instant::now()));
         st.committed = true;
+        st.seed_applied = seed_applied.or(st.seed_applied);
         st.intact_rejoin_log = None;
     }
 
     /// Enter the recovery loop: accept re-found proposals and, when this host
-    /// is an intact uncommitted voter, advertise `RejoinState::RecoveringVoter`.
-    fn open_recovery(&self, intact_rejoin_log: Option<(u64, u64)>) {
+    /// is an intact, unfenced, durable-log voter, advertise
+    /// `RejoinState::RecoveringVoter`.
+    fn open_recovery(&self, intact_rejoin_log: Option<LogPos>) {
         let mut st = self.st.lock();
         st.open = true;
         st.intact_rejoin_log = intact_rejoin_log;
     }
 
     /// Atomically leave re-found plan participation for normal Raft startup in
-    /// the existing incarnation, provided no plan has been committed or
-    /// accepted (within `ACCEPT_TTL`). Enforces single-lock mutual exclusion so
-    /// a voter can never double-vote in both a re-found plan and the old
-    /// incarnation (#1433).
+    /// the existing incarnation, provided no plan has been committed, accepted,
+    /// or durably fenced for this incarnation (nor is a `Propose` fsync in
+    /// flight). Enforces single-lock + durable mutual exclusion so a voter can
+    /// never double-vote in both a re-found plan and the old incarnation (#1433).
     fn try_leave_for_normal(&self) -> bool {
         let mut st = self.st.lock();
-        let stale = st
-            .accepted
-            .as_ref()
-            .is_some_and(|(_, at)| !st.committed && at.elapsed() > ACCEPT_TTL);
-        if stale {
-            st.accepted = None;
-        }
-        if st.committed || st.accepted.is_some() {
+        expire_accepted(&mut st);
+        if st.proposing
+            || st.committed
+            || st.accepted.is_some()
+            || st.fenced_incarnation.as_ref() == Some(&st.incarnation)
+        {
             return false;
         }
         st.open = false;
@@ -294,6 +382,8 @@ impl Hello {
         st.intact_rejoin_log = None;
         st.accepted = None;
         st.committed = false;
+        st.fenced_incarnation = None;
+        st.seed_applied = None;
     }
 
     /// Raft is up: report the leader from now on.
@@ -308,27 +398,33 @@ impl Hello {
     }
 
     fn info(&self) -> Info {
-        let st = self.st.lock();
+        let mut st = self.st.lock();
+        // Expire any stale uncommitted acceptance under lock BEFORE building
+        // `accepted` and `rejoin_state` so they are always mutually consistent
+        // (#1433 / Review #5388).
+        expire_accepted(&mut st);
         let (phase, rejoin_state) = match (&st.phase, &st.meta) {
             (Phase::Running { .. }, Some(m)) => (
                 Phase::Running {
                     leader: m.leader().map(|l| l.0),
                 },
                 match m.voter_frontier() {
-                    Some((term, index)) => RejoinState::RunningVoter(term, index),
+                    Some(log_id) => RejoinState::RunningVoter(LogPos::from_log_id(log_id)),
                     None => RejoinState::Ineligible,
                 },
             ),
             (p, _) => {
-                let free = st.open
-                    && !st.committed
-                    && st
-                        .accepted
-                        .as_ref()
-                        .is_none_or(|(_, at)| at.elapsed() > ACCEPT_TTL);
-                let rs = match (free, st.intact_rejoin_log) {
-                    (true, Some((term, index))) => RejoinState::RecoveringVoter(term, index),
-                    _ => RejoinState::Ineligible,
+                let rs = if st.committed {
+                    RejoinState::Refounding(st.seed_applied)
+                } else {
+                    let free = st.open
+                        && !st.proposing
+                        && st.accepted.is_none()
+                        && st.fenced_incarnation.as_ref() != Some(&st.incarnation);
+                    match (free, st.intact_rejoin_log) {
+                        (true, Some(pos)) => RejoinState::RecoveringVoter(pos),
+                        _ => RejoinState::Ineligible,
+                    }
                 };
                 (p.clone(), rs)
             }
@@ -367,25 +463,46 @@ impl Handler for Hello {
                     }
                 }
                 HelloReq::Propose(plan) => {
-                    let mut st = me.st.lock();
-                    let stale = st
-                        .accepted
-                        .as_ref()
-                        .is_some_and(|(_, at)| !st.committed && at.elapsed() > ACCEPT_TTL);
-                    if stale {
-                        st.accepted = None;
-                    }
-                    match &st.accepted {
-                        _ if !st.open || !matches!(st.phase, Phase::Recovering { .. }) => {
-                            HelloResp::Refused("already running".into())
+                    let fence_inc = {
+                        let mut st = me.st.lock();
+                        expire_accepted(&mut st);
+                        match &st.accepted {
+                            _ if !st.open
+                                || !matches!(st.phase, Phase::Recovering { .. })
+                                || st.proposing =>
+                            {
+                                Err(HelloResp::Refused("already running".into()))
+                            }
+                            Some((p, _)) if p.id != plan.id => {
+                                Err(HelloResp::Refused(format!("accepted plan {}", p.id)))
+                            }
+                            _ => {
+                                st.proposing = true;
+                                st.intact_rejoin_log = None;
+                                Ok(st.incarnation.clone())
+                            }
                         }
-                        Some((p, _)) if p.id != plan.id => {
-                            HelloResp::Refused(format!("accepted plan {}", p.id))
-                        }
-                        _ => {
-                            st.accepted = Some((plan, Instant::now()));
-                            HelloResp::Ok
-                        }
+                    };
+                    match fence_inc {
+                        Err(refused) => refused,
+                        Ok(inc) => match me.persist_fence(inc.clone()).await {
+                            Err(e) => {
+                                me.st.lock().proposing = false;
+                                HelloResp::Refused(format!("could not persist rejoin fence: {e}"))
+                            }
+                            Ok(()) => {
+                                let mut st = me.st.lock();
+                                st.proposing = false;
+                                st.fenced_incarnation = Some(inc);
+                                st.intact_rejoin_log = None;
+                                if !st.open || !matches!(st.phase, Phase::Recovering { .. }) {
+                                    HelloResp::Refused("already running".into())
+                                } else {
+                                    st.accepted = Some((plan, Instant::now()));
+                                    HelloResp::Ok
+                                }
+                            }
+                        },
                     }
                 }
                 HelloReq::Commit(id) => {
@@ -500,10 +617,27 @@ async fn infos(rpc: &Rpc, peers: &[u64]) -> BTreeMap<u64, Info> {
 pub struct Local {
     pub dirty: bool,
     pub disk: Found,
-    /// Last `(term, index)` in `raft.sqlite` (log or `last_purged`), when
-    /// `disk == Found::Current`. `None` for an empty/uninitialized database.
-    pub raft_log: Option<(u64, u64)>,
+    /// Last full OpenRaft [`nest_raft::LogId`] (`(term, node_id, index)`) in
+    /// `raft.sqlite` (log or `last_purged`), when `disk == Found::Current`.
+    /// `None` for an empty/uninitialized database.
+    pub raft_log: Option<nest_raft::LogId>,
+    /// Whether `raft.sqlite` on disk carries durable proof (`durable_log = true`)
+    /// that all acknowledged appends before shutdown/power loss were fsynced
+    /// (`synchronous=FULL`), guaranteeing zero WAL rollback (#1433).
+    pub durable_log: bool,
+    /// Fsynced Raft vote (`save_vote`, always `PRAGMA synchronous = FULL`) in
+    /// `raft.sqlite`, when `disk == Found::Current`.
+    pub saved_vote: Option<nest_raft::Vote>,
     pub applied: Option<(u64, u64)>,
+    /// Full applied OpenRaft [`nest_raft::LogId`] (`(term, node_id, index)`)
+    /// from `meta.sqlite`.
+    pub applied_log_id: Option<nest_raft::LogId>,
+    /// Whether this node is a committed voter in `meta.sqlite`'s persisted Raft
+    /// `membership` row of `RAFT_FORMAT` (#1433).
+    pub committed_voter: bool,
+    /// Parent-incarnation applied frontier recorded inside a re-found seed
+    /// `meta.sqlite` (or in `run.json`), if any (#1433).
+    pub seed_applied: Option<LogPos>,
     pub incarnation: Option<String>,
     /// See [`Info::refounds`].
     pub refounds: u64,
@@ -512,6 +646,9 @@ pub struct Local {
     pub learners: Vec<u64>,
     /// A recovery that was interrupted had set the state aside.
     pub set_aside: bool,
+    /// Whether `run.json` holds a durable rejoin fence for `incarnation`
+    /// (this host previously accepted a re-found proposal out of it, #1433).
+    pub rejoin_fenced: bool,
 }
 
 /// The re-found the metadata in `dir` descends from.
@@ -526,37 +663,57 @@ impl Local {
     pub fn read(dir: &Path, run: &RunState, dirty: bool, node: NodeId) -> anyhow::Result<Local> {
         let raft_path = dir.join("raft.sqlite");
         let disk = LogStore::probe(&raft_path, node).context("inspecting raft.sqlite")?;
-        let raft_log = if disk == Found::Current {
-            LogStore::last_log_term_index(&raft_path).context("reading raft.sqlite log position")?
+        let (raft_log, durable_log, saved_vote) = if disk == Found::Current {
+            (
+                LogStore::last_log_id(&raft_path).context("reading raft.sqlite log position")?,
+                LogStore::is_durable_log_on_disk(&raft_path)
+                    .context("reading raft.sqlite durable_log flag")?,
+                LogStore::saved_vote(&raft_path).context("reading raft.sqlite saved vote")?,
+            )
         } else {
-            None
+            (None, false, None)
         };
         let meta = dir.join("meta.sqlite");
-        let applied = nest_raft::seed::applied_of(&meta)?;
+        let applied_log_id = nest_raft::seed::applied_log_id_of(&meta)?;
+        let applied = applied_log_id.map(|l| (l.committed_leader_id().term, l.index()));
         let existing = nest_meta::schema::open_existing(&meta)?;
-        let (refounds, learners) = match existing {
+        let (refounds, learners, committed_voter, meta_seed_applied) = match existing {
             Some(c) => (
                 nest_raft::seed::refounds_of(&c)?,
                 nest_raft::seed::known_learners(&c)?.into_keys().collect(),
+                nest_raft::seed::is_committed_voter(&c, node)?,
+                nest_raft::seed::seed_applied_of(&c)?.map(LogPos::from_log_id),
             ),
-            None => (0, vec![]),
+            None => (0, vec![], false, None),
         };
+        let inc = incarnation(dir)?;
+        let seed_applied = meta_seed_applied
+            .or_else(|| run.seed_applied().map(LogPos::from_tuple))
+            .or_else(|| applied_log_id.map(LogPos::from_log_id));
+        let rejoin_fenced = run.is_rejoin_fenced(inc.as_deref());
         Ok(Local {
             dirty,
             disk,
             raft_log,
+            durable_log,
+            saved_vote,
             applied,
-            incarnation: incarnation(dir)?,
+            applied_log_id,
+            committed_voter,
+            seed_applied,
+            incarnation: inc,
             refounds,
             learners,
             set_aside: run.was_set_aside(),
+            rejoin_fenced,
         })
     }
 
-    /// Effective `(term, index)` this host starts Raft with on a normal rejoin
-    /// (matching openraft's `get_initial_state`, which advances past `applied`).
-    pub fn effective_log(&self) -> Option<(u64, u64)> {
-        self.raft_log.max(self.applied)
+    /// Effective full OpenRaft [`nest_raft::LogId`] (`(term, node_id, index)`)
+    /// this host starts Raft with on a normal rejoin (matching openraft's
+    /// `get_initial_state`, which advances past `applied_log_id`).
+    pub fn effective_log(&self) -> Option<nest_raft::LogId> {
+        self.raft_log.max(self.applied_log_id)
     }
 
     pub fn phase(&self) -> Phase {
@@ -576,18 +733,20 @@ impl Local {
 pub enum Outcome {
     /// Start Raft with the local state on disk. `vote_floor`, when set for a
     /// returning dirty voter, prevents electing a staler candidate over a
-    /// running or recovering voter whose log frontier is further ahead (#1433).
+    /// running or recovering voter whose full OpenRaft [`nest_raft::LogId`]
+    /// frontier is further ahead (#1433).
     Normal {
-        vote_floor: Option<(u64, u64)>,
+        vote_floor: Option<nest_raft::LogId>,
     },
     /// Join a running cluster afresh, adopting its incarnation.
     Join(Option<String>),
     Refound(Plan),
 }
 
-fn vote_floor_for(local: &Local, max_frontier: Option<(u64, u64)>) -> Option<(u64, u64)> {
-    if local.dirty && max_frontier > local.effective_log() {
-        max_frontier
+fn vote_floor_for(local: &Local, max_frontier: Option<LogPos>) -> Option<nest_raft::LogId> {
+    let max_id = max_frontier.map(LogPos::to_log_id);
+    if local.dirty && max_id > local.effective_log() {
+        max_id
     } else {
         None
     }
@@ -726,25 +885,59 @@ fn warn_older_seed(cfg: &Config, local: &Local, here: &BTreeMap<u64, Info>, plan
 }
 
 /// A plan the others are carrying out, which this host took part in before
-/// it was restarted. The seed host must still be at it, or be this one, and
-/// this host must not have gone on to a later incarnation.
-fn under_way<'a>(infos: &'a BTreeMap<u64, Info>, me: u64, local: &Local) -> Option<&'a Plan> {
+/// it was restarted. The seed host must still be at it, or be this one, this
+/// host must not have gone on to a later incarnation, and (when still on the
+/// parent incarnation) this host's applied metadata must not have advanced
+/// beyond the seed's recorded applied frontier (#1433 / Review #5388).
+fn under_way<'a>(
+    infos: &'a BTreeMap<u64, Info>,
+    me: u64,
+    local: &Local,
+) -> Option<(&'a Plan, Option<LogPos>)> {
     if local.incarnation.is_none() && local.applied.is_none() {
         // No metadata: what this host has gone on to is not known.
         return None;
     }
     let committed = |i: &Info| i.committed && matches!(i.phase, Phase::Recovering { .. });
+    let local_applied_pos = local.applied_log_id.map(LogPos::from_log_id);
     infos
         .values()
         .filter(|i| committed(i))
         .filter_map(|i| i.accepted.as_ref())
-        .find(|p| {
-            p.participants.contains(&me)
-                && p.fits(local.incarnation.as_deref())
-                && (p.seed == me
-                    || infos
-                        .get(&p.seed)
-                        .is_some_and(|s| committed(s) && s.accepted.as_ref() == Some(*p)))
+        .find_map(|p| {
+            if !p.participants.contains(&me) || !p.fits(local.incarnation.as_deref()) {
+                return None;
+            }
+            let seed_info = if p.seed == me {
+                None
+            } else {
+                let s = infos.get(&p.seed)?;
+                if !committed(s) || s.accepted.as_ref() != Some(p) {
+                    return None;
+                }
+                Some(s)
+            };
+            let seed_applied = seed_info.and_then(|s| match s.rejoin_state {
+                RejoinState::Refounding(pos) => pos,
+                _ => None,
+            });
+            // If we have not yet installed `p` (still on the parent
+            // incarnation) and our applied metadata has already moved strictly
+            // past `p`'s seed frontier, `p` is stale and must NOT overwrite
+            // our newer committed writes.
+            if local.incarnation.as_deref() != Some(p.id.as_str())
+                && let (Some(ours), Some(theirs)) = (local_applied_pos, seed_applied)
+                && ours > theirs
+            {
+                tracing::warn!(
+                    plan = %p.id,
+                    ?ours,
+                    ?theirs,
+                    "refusing to resume stale re-found plan whose seed is behind local applied metadata"
+                );
+                return None;
+            }
+            Some((p, seed_applied))
         })
 }
 
@@ -863,9 +1056,17 @@ pub async fn decide(
     let intact_disk = voters.contains(&me)
         && local.disk == Found::Current
         && local.raft_log.is_some()
-        && local.applied.is_some();
-    let intact_voter = intact_disk && plan.is_none();
-    let intact_rejoin_log = intact_voter.then(|| local.effective_log()).flatten();
+        && local.applied_log_id.is_some()
+        && local.committed_voter;
+    let intact_voter = intact_disk && !local.set_aside && plan.is_none() && !local.rejoin_fenced;
+    // Leaderless rejoin requires durable Raft log proof when dirty (`durable_log`),
+    // guaranteeing this voter never silently rolled back an acknowledged append
+    // even if another survivor holding a committed suffix is partitioned,
+    // delayed on HELLO, or running a pre-#1433 build (#1433 / Review #5388).
+    let can_leaderless_rejoin = intact_voter && (!local.dirty || local.durable_log);
+    let intact_rejoin_log = can_leaderless_rejoin
+        .then(|| local.effective_log().map(LogPos::from_log_id))
+        .flatten();
     hello.open_recovery(intact_rejoin_log);
     // The seed host carries on with its plan whoever else is here.
     let mut mine = plan.filter(|p| p.seed == me);
@@ -878,7 +1079,7 @@ pub async fn decide(
             hello.close_for_live();
             if intact_disk && i.incarnation == local.incarnation {
                 let live_frontier = match i.rejoin_state {
-                    RejoinState::RunningVoter(term, index) => Some((term, index)),
+                    RejoinState::RunningVoter(pos) => Some(pos),
                     _ => None,
                 };
                 return Ok(Outcome::Normal {
@@ -900,11 +1101,14 @@ pub async fn decide(
         here.insert(me, hello.info());
         here.retain(|_, i| matches!(i.phase, Phase::Recovering { .. }));
         share_counts(&mut here);
-        if let Some(p) = mine.or_else(|| under_way(&infos, me, local)) {
+        if let Some((p, seed_applied)) = mine
+            .map(|p| (p, local.seed_applied))
+            .or_else(|| under_way(&infos, me, local))
+        {
             tracing::warn!(plan = %p.id, seed = p.seed, "carrying on with an interrupted re-found");
             warn_in_doubt(cfg, &here, p);
             warn_older_seed(cfg, local, &infos, p);
-            hello.adopt(p);
+            hello.adopt(p, seed_applied);
             return Ok(Outcome::Refound(p.clone()));
         }
         // A plan committed by a coordinator, including us.
@@ -922,44 +1126,42 @@ pub async fn decide(
         // (either to confirm an existing leader or to elect one when the leader
         // was among the lost hosts, #1433 / ADR-123).
         //
-        // Safety (zero split-brain):
-        // - Only intact voters (gapless current-format raft.sqlite with
-        //   non-empty log, applied metadata, no pending re-found plan) enter.
-        // - Leaderless rejoin is strictly fail-closed on RejoinState::Unknown
-        //   (older builds) and RejoinState::Ineligible (wiped/uninitialized
-        //   nodes, learners, founding seeds, dead-seed participants, or peers
-        //   busy with a re-found plan): both running and recovering voters must
-        //   explicitly report RunningVoter/RecoveringVoter with their frontier.
-        // - `hello.try_leave_for_normal()` atomically requires `!committed &&
-        //   accepted.is_none()` and sets `open = false`, preventing any voter
-        //   from double-voting in both a re-found plan and the old incarnation.
-        // - Any dirty returnee whose WAL rolled back behind the highest known
-        //   frontier sets `vote_floor` and `enable_elect = false` until caught
-        //   up, ensuring an up-to-date survivor always wins leadership.
+        // Safety (zero split-brain, zero committed-entry overwrite):
+        // - `intact_voter` requires configured + committed Raft voter
+        //   membership, gapless current-format raft.sqlite with non-empty log,
+        //   applied metadata, `!set_aside`, `plan.is_none()`, and no durable
+        //   re-found proposal fence (`!rejoin_fenced`).
+        // - Leaderless rejoin additionally requires `!dirty || durable_log`
+        //   (on-disk proof that voter `raft.sqlite` appends were fsynced under
+        //   `synchronous=FULL`), so no voter in the rejoin quorum suffered
+        //   silent WAL rollback even if another voter is partitioned, delayed
+        //   on HELLO, or running a pre-#1433 build.
+        // - Strictly fail-closed on RejoinState::Unknown (older builds) and
+        //   RejoinState::Ineligible (wiped/uninitialized, learners, pending
+        //   uncommitted learner promotions, founding seeds, dead-seed
+        //   participants, set-aside, relaxed-dirty, or fenced/busy peers).
+        // - `hello.try_leave_for_normal()` atomically checks `!proposing &&
+        //   !committed && accepted.is_none() && !fenced` and sets `open=false`.
+        // - Full OpenRaft LogId `(term, node_id, index)` is preserved end-to-end
+        //   for `vote_floor` defense-in-depth.
         let mut running_voters_count = 0usize;
         if intact_voter {
-            let has_same_leader = infos.iter().any(|(id, i)| {
-                voters.contains(id)
-                    && i.phase == Phase::Running { leader: Some(*id) }
-                    && i.incarnation == local.incarnation
-                    && !matches!(i.rejoin_state, RejoinState::Ineligible)
-            });
-            let running_voters: BTreeMap<u64, (u64, u64)> = infos
+            let running_voters: BTreeMap<u64, LogPos> = infos
                 .iter()
                 .filter_map(|(id, i)| {
                     if voters.contains(id)
                         && matches!(i.phase, Phase::Running { .. })
                         && i.incarnation == local.incarnation
-                        && let RejoinState::RunningVoter(term, index) = i.rejoin_state
+                        && let RejoinState::RunningVoter(pos) = i.rejoin_state
                     {
-                        Some((*id, (term, index)))
+                        Some((*id, pos))
                     } else {
                         None
                     }
                 })
                 .collect();
             running_voters_count = running_voters.len();
-            let recovering_voters: BTreeMap<u64, (u64, u64)> = infos
+            let recovering_voters: BTreeMap<u64, LogPos> = infos
                 .iter()
                 .filter_map(|(id, i)| {
                     if voters.contains(id)
@@ -967,33 +1169,64 @@ pub async fn decide(
                         && i.incarnation == local.incarnation
                         && !i.committed
                         && i.accepted.is_none()
-                        && let RejoinState::RecoveringVoter(term, index) = i.rejoin_state
+                        && let RejoinState::RecoveringVoter(pos) = i.rejoin_state
                     {
-                        Some((*id, (term, index)))
+                        Some((*id, pos))
                     } else {
                         None
                     }
                 })
                 .collect();
             let recovering_same = 1 + recovering_voters.len();
-            let leaderless_quorum =
-                !running_voters.is_empty() && running_voters.len() + recovering_same >= need;
-            if (has_same_leader || leaderless_quorum) && hello.try_leave_for_normal() {
+            // Fsynced-Vote Exact-Leader Rejoin (ADR-026 + #1433): even in
+            // relaxed mode (`!durable_log`), `save_vote` is ALWAYS fsynced
+            // under `synchronous=FULL` and never rolls back. If a running voter
+            // `id` currently leads in the EXACT committed `(term, id)` already
+            // fsynced in `local.saved_vote` (and has appended in `(term, id)`),
+            // then:
+            //   1. This host never voted for or accepted entries from any
+            //      higher leader > (term, id).
+            //   2. Any higher leader > (term, id) that committed an entry
+            //      fsynced `vote > (term, id)` on a quorum Q, leaving <= N - Q
+            //      < Q voters matching `(term, id)` — so a stale leader plus
+            //      matching returnees can never form a quorum.
+            //   3. Running `id` suffered zero WAL rollback and holds every
+            //      entry committed in <= (term, id), and `vote_floor` (`>= pos`)
+            //      protects against electing a staler candidate if `id` later
+            //      crashes.
+            let same_committed_leader = local.saved_vote.is_some_and(|v| {
+                v.is_committed()
+                    && infos.iter().any(|(id, i)| {
+                        voters.contains(id)
+                            && i.phase == Phase::Running { leader: Some(*id) }
+                            && i.incarnation == local.incarnation
+                            && matches!(
+                                i.rejoin_state,
+                                RejoinState::RunningVoter(pos)
+                                    if pos.term == v.leader_id().term
+                                        && pos.node_id == *id
+                                        && *id == v.leader_id().node_id
+                            )
+                    })
+            });
+            let rejoin_quorum = (can_leaderless_rejoin || same_committed_leader)
+                && !running_voters.is_empty()
+                && running_voters.len() + recovering_same >= need;
+            if rejoin_quorum && hello.try_leave_for_normal() {
                 let max_frontier = running_voters
                     .values()
                     .copied()
                     .chain(recovering_voters.values().copied())
                     .max();
                 let vote_floor = vote_floor_for(local, max_frontier);
-                if !has_same_leader {
-                    tracing::info!(
-                        running = running_voters.len(),
-                        recovering = recovering_same,
-                        need,
-                        ?vote_floor,
-                        "recovery: rejoining running voters of the same incarnation"
-                    );
-                }
+                tracing::info!(
+                    running = running_voters.len(),
+                    recovering = recovering_same,
+                    need,
+                    same_committed_leader,
+                    ?vote_floor,
+                    "recovery: rejoining running voters of the same incarnation"
+                );
                 return Ok(Outcome::Normal { vote_floor });
             }
         }
@@ -1011,13 +1244,22 @@ pub async fn decide(
             if coordinator == Some(me) && (everyone || since.elapsed() >= grace) {
                 let seed = choose_seed(&here).unwrap_or(me);
                 let of_seed = here.get(&seed).and_then(|i| i.incarnation.as_deref());
+                let seed_applied = if seed == me {
+                    local.seed_applied
+                } else {
+                    here.get(&seed).and_then(|i| match i.rejoin_state {
+                        RejoinState::RecoveringVoter(pos) => Some(pos),
+                        RejoinState::Refounding(pos) => pos,
+                        _ => None,
+                    })
+                };
                 let plan = Plan {
                     id: Plan::new_id(of_seed),
                     coordinator: me,
                     seed,
                     participants: here.keys().copied().collect(),
                 };
-                if let Some(p) = propose(rpc, hello, &plan, need).await {
+                if let Some(p) = propose(rpc, hello, &plan, need, seed_applied).await {
                     warn_in_doubt(cfg, &here, &p);
                     warn_older_seed(cfg, local, &infos, &p);
                     return Ok(Outcome::Refound(p));
@@ -1069,14 +1311,28 @@ async fn wait_for_cluster(rpc: &Rpc, peers: &[u64], local: &Local) -> anyhow::Re
 }
 
 /// Two-step agreement: accepted by a majority, then committed.
-async fn propose(rpc: &Rpc, hello: &Hello, plan: &Plan, need: usize) -> Option<Plan> {
-    {
+async fn propose(
+    rpc: &Rpc,
+    hello: &Hello,
+    plan: &Plan,
+    need: usize,
+    seed_applied: Option<LogPos>,
+) -> Option<Plan> {
+    let (inc, prev_rejoin_log) = {
         let mut st = hello.st.lock();
+        expire_accepted(&mut st);
+        if !st.open || st.proposing || st.committed {
+            return None;
+        }
         match &st.accepted {
             Some((p, _)) if p.id != plan.id => return None,
-            _ => st.accepted = Some((plan.clone(), Instant::now())),
+            _ => {
+                st.accepted = Some((plan.clone(), Instant::now()));
+                let prev = st.intact_rejoin_log.take();
+                (st.incarnation.clone(), prev)
+            }
         }
-    }
+    };
     let others: Vec<u64> = plan
         .participants
         .iter()
@@ -1098,10 +1354,34 @@ async fn propose(rpc: &Rpc, hello: &Hello, plan: &Plan, need: usize) -> Option<P
     .await;
     let accepted = 1 + acks.iter().filter(|a| **a).count();
     if accepted < need {
-        hello.st.lock().accepted = None;
+        let mut st = hello.st.lock();
+        st.accepted = None;
+        if st.fenced_incarnation.as_ref() != Some(&st.incarnation) {
+            st.intact_rejoin_log = prev_rejoin_log;
+        }
         return None;
     }
-    hello.st.lock().committed = true;
+    // Durably fence rejoin on the coordinator BEFORE committing and sending
+    // `Commit(plan.id)` to peers (#1433 / Review #5388).
+    if let Err(e) = hello.persist_fence(inc.clone()).await {
+        tracing::warn!(plan = %plan.id, error = %e, "could not persist coordinator rejoin fence; aborting re-found commit");
+        let mut st = hello.st.lock();
+        st.accepted = None;
+        if st.fenced_incarnation.as_ref() != Some(&st.incarnation) {
+            st.intact_rejoin_log = prev_rejoin_log;
+        }
+        return None;
+    }
+    {
+        let mut st = hello.st.lock();
+        st.fenced_incarnation = Some(inc);
+        st.seed_applied = if plan.seed == plan.coordinator {
+            seed_applied.or(st.seed_applied)
+        } else {
+            seed_applied
+        };
+        st.committed = true;
+    }
     for &p in &others {
         let _ = ask(
             rpc,
@@ -1464,7 +1744,11 @@ mod tests {
         }
 
         let mut ours = info(Some("a"), Some(3), (1, 5));
-        ours.rejoin_state = RejoinState::RunningVoter(7, 42);
+        ours.rejoin_state = RejoinState::RunningVoter(LogPos {
+            term: 7,
+            node_id: 3,
+            index: 42,
+        });
         assert!(ours.carries_learners);
         let bytes = nest_rpc::encode(&HelloResp::Info(Box::new(ours.clone()))).unwrap();
 
@@ -1537,8 +1821,22 @@ mod tests {
         for rs in [
             RejoinState::Unknown,
             RejoinState::Ineligible,
-            RejoinState::RunningVoter(7, 42),
-            RejoinState::RecoveringVoter(5, 19),
+            RejoinState::RunningVoter(LogPos {
+                term: 7,
+                node_id: 3,
+                index: 42,
+            }),
+            RejoinState::RecoveringVoter(LogPos {
+                term: 5,
+                node_id: 1,
+                index: 19,
+            }),
+            RejoinState::Refounding(Some(LogPos {
+                term: 5,
+                node_id: 7,
+                index: 101,
+            })),
+            RejoinState::Refounding(None),
         ] {
             let mut msg = info(Some("a"), Some(3), (1, 5));
             msg.rejoin_state = rs;
@@ -1550,45 +1848,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vote_floor_only_applies_to_dirty_voters_behind_frontier() {
-        let mk = |dirty, raft_log, applied| Local {
+    fn pos(term: u64, node_id: u64, index: u64) -> LogPos {
+        LogPos {
+            term,
+            node_id,
+            index,
+        }
+    }
+
+    fn lid(term: u64, node_id: u64, index: u64) -> nest_raft::LogId {
+        pos(term, node_id, index).to_log_id()
+    }
+
+    fn mk_local(
+        dirty: bool,
+        raft_log: Option<LogPos>,
+        applied: Option<LogPos>,
+        durable_log: bool,
+        committed_voter: bool,
+        set_aside: bool,
+        rejoin_fenced: bool,
+    ) -> Local {
+        Local {
             dirty,
             disk: Found::Current,
-            raft_log,
-            applied,
+            raft_log: raft_log.map(LogPos::to_log_id),
+            durable_log,
+            saved_vote: None,
+            applied: applied.map(|p| (p.term, p.index)),
+            applied_log_id: applied.map(LogPos::to_log_id),
+            committed_voter,
+            seed_applied: applied,
             incarnation: None,
             refounds: 0,
             learners: vec![],
-            set_aside: false,
-        };
+            set_aside,
+            rejoin_fenced,
+        }
+    }
+
+    /// Full OpenRaft `(term, node_id, index)` ordering in `vote_floor_for`:
+    /// `(5, 7, 101)` strictly outranks `(5, 1, 102)` (#1433 / Review #5388).
+    #[test]
+    fn vote_floor_only_applies_to_dirty_voters_behind_full_log_id_frontier() {
+        let mk = |dirty, r, a| mk_local(dirty, r, a, true, true, false, false);
         // Clean voter never takes a vote floor.
         assert_eq!(
-            vote_floor_for(&mk(false, Some((5, 10)), Some((5, 10))), Some((5, 12))),
+            vote_floor_for(
+                &mk(false, Some(pos(5, 1, 10)), Some(pos(5, 1, 10))),
+                Some(pos(5, 1, 12))
+            ),
             None
         );
         // Dirty voter behind frontier gets floor.
         assert_eq!(
-            vote_floor_for(&mk(true, Some((5, 10)), Some((5, 10))), Some((5, 12))),
-            Some((5, 12))
+            vote_floor_for(
+                &mk(true, Some(pos(5, 1, 10)), Some(pos(5, 1, 10))),
+                Some(pos(5, 1, 12))
+            ),
+            Some(lid(5, 1, 12))
         );
-        // Dirty voter at or ahead of frontier (including higher term) gets None.
+        // Same-term, different-leader: local `(5, 1, 102)` is strictly behind
+        // frontier `(5, 7, 101)` under OpenRaft `leader_id_adv`, so vote_floor
+        // MUST be set to `(5, 7, 101)`!
         assert_eq!(
-            vote_floor_for(&mk(true, Some((5, 12)), Some((5, 10))), Some((5, 12))),
+            vote_floor_for(
+                &mk(true, Some(pos(5, 1, 102)), Some(pos(5, 1, 102))),
+                Some(pos(5, 7, 101))
+            ),
+            Some(lid(5, 7, 101))
+        );
+        // Conversely, local `(5, 7, 101)` is strictly ahead of `(5, 1, 102)`.
+        assert_eq!(
+            vote_floor_for(
+                &mk(true, Some(pos(5, 7, 101)), Some(pos(5, 7, 101))),
+                Some(pos(5, 1, 102))
+            ),
+            None
+        );
+        // Higher term always outranks lower term.
+        assert_eq!(
+            vote_floor_for(
+                &mk(true, Some(pos(6, 1, 1)), Some(pos(5, 1, 10))),
+                Some(pos(5, 7, 101))
+            ),
             None
         );
         assert_eq!(
-            vote_floor_for(&mk(true, Some((6, 1)), Some((5, 10))), Some((5, 12))),
-            None
-        );
-        assert_eq!(
-            vote_floor_for(&mk(true, Some((5, 10)), Some((5, 10))), None),
+            vote_floor_for(&mk(true, Some(pos(5, 1, 10)), Some(pos(5, 1, 10))), None),
             None
         );
     }
 
     #[tokio::test]
-    async fn leave_for_normal_and_propose_are_mutually_exclusive() {
+    async fn leave_for_normal_propose_durable_fence_and_expired_info_consistency() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rs, _) = RunState::begin(dir.path(), "boot-1").unwrap();
+        let rs = Arc::new(Mutex::new(rs));
         let rpc = Rpc::bind(nest_rpc::RpcConfig {
             node: NodeId(1),
             cluster: "mutex".into(),
@@ -1608,11 +1964,13 @@ mod tests {
             None,
             0,
             None,
+            Some(pos(1, 1, 10)),
+            Some(rs.clone()),
         );
-        hello.open_recovery(Some((1, 10)));
+        hello.open_recovery(Some(pos(1, 1, 10)));
         assert_eq!(
             hello.info().rejoin_state,
-            RejoinState::RecoveringVoter(1, 10)
+            RejoinState::RecoveringVoter(pos(1, 1, 10))
         );
         let plan = Plan {
             id: "p1-".into(),
@@ -1620,8 +1978,8 @@ mod tests {
             seed: 2,
             participants: vec![1, 2, 3],
         };
-        // Accepting a proposal blocks leaving for Normal and flips rejoin_state
-        // to Ineligible so peers stop counting us toward leaderless rejoin.
+        // Accepting a proposal durably fences rejoin in run.json, flips
+        // rejoin_state to Ineligible, and blocks try_leave_for_normal.
         let resp = hello
             .call(
                 NodeId(2),
@@ -1632,8 +1990,38 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(nest_rpc::decode(&resp), Ok(HelloResp::Ok)));
+        assert!(rs.lock().is_rejoin_fenced(None));
         assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
         assert!(!hello.try_leave_for_normal());
+
+        // Even after ACCEPT_TTL expires:
+        // 1. `hello.info()` clears `accepted` to `None` under the lock (never
+        //    serializing stale `accepted: Some(_)` inconsistently);
+        // 2. Durable fence STILL keeps `rejoin_state == Ineligible` and blocks
+        //    `try_leave_for_normal()` across TTL expiry and restarts!
+        {
+            let mut st = hello.st.lock();
+            st.accepted = Some((
+                plan.clone(),
+                Instant::now() - ACCEPT_TTL - Duration::from_secs(1),
+            ));
+        }
+        let after_ttl = hello.info();
+        assert!(
+            after_ttl.accepted.is_none(),
+            "expired uncommitted acceptance must be cleared before serializing Info"
+        );
+        assert_eq!(
+            after_ttl.rejoin_state,
+            RejoinState::Ineligible,
+            "durable proposal fence must survive ACCEPT_TTL expiry"
+        );
+        assert!(!hello.try_leave_for_normal());
+
+        // Restarting from run.json preserves the durable rejoin fence.
+        let (rs_restarted, _) = RunState::begin(dir.path(), "boot-2").unwrap();
+        assert!(rs_restarted.is_rejoin_fenced(None));
+
         // A confirmed live cluster without this host closes participation and
         // clears plan state cleanly.
         hello.close_for_live();
@@ -1642,8 +2030,8 @@ mod tests {
         assert!(!hello.st.lock().committed);
         assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
 
-        // Conversely, once leaving for Normal succeeds, Propose is refused.
-        hello.open_recovery(Some((1, 10)));
+        // Conversely, once leaving for Normal succeeds (unfenced), Propose is refused.
+        hello.open_recovery(Some(pos(1, 1, 10)));
         assert!(hello.try_leave_for_normal());
         assert_eq!(hello.info().rejoin_state, RejoinState::Ineligible);
         let resp = hello
@@ -1657,14 +2045,195 @@ mod tests {
         rpc.shutdown();
     }
 
-    /// Mixed-version fail-closed test (#1433 / Review #5121): when leaderless
-    /// running peers report `RejoinState::Unknown` (0.10.3 / 0.11.0 / 0.11.3
-    /// builds) or `Ineligible`, `decide()` MUST NOT take the leaderless rejoin
-    /// path. Once running peers explicitly report `RunningVoter(term, index)`
-    /// (and enough voters are present), `decide()` rejoins immediately with the
-    /// exact `vote_floor`.
+    /// Review #5388 [IMPORTANT] #1: two running voters + two returnees whose
+    /// in-memory acceptance expired (unfenced): `Hello::info()` clears expired
+    /// `accepted` under the lock so both advertise `accepted: None` and
+    /// `RecoveringVoter` consistently, avoiding mutual exclusion.
     #[tokio::test]
-    async fn leaderless_rejoin_fails_closed_on_unknown_and_ineligible_peers() {
+    async fn expired_acceptance_clears_consistently_for_two_running_two_returning() {
+        async fn bind(id: u64) -> Rpc {
+            Rpc::bind(nest_rpc::RpcConfig {
+                node: NodeId(id),
+                cluster: "expire".into(),
+                secret: b"test".to_vec(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                connect_timeout: Duration::from_secs(1),
+            })
+            .await
+            .unwrap()
+        }
+        // 7 voters (need=4): n1 and n2 are recovering with expired uncommitted
+        // acceptance (no fence); n3 and n4 are running voters; n5..=n7 are off.
+        let rpcs: Vec<Rpc> = futures::future::join_all((1..=4).map(bind)).await;
+        let members: Vec<crate::config::Member> = (1..=7)
+            .map(|id| {
+                let addr = if id <= 4 {
+                    rpcs[(id - 1) as usize].local_addr()
+                } else {
+                    "127.0.0.1:1".parse().unwrap()
+                };
+                crate::config::Member {
+                    id: NodeId(id),
+                    name: format!("n{id}"),
+                    addr,
+                    lan: None,
+                    lanes: None,
+                    voter: true,
+                }
+            })
+            .collect();
+        let mk_cfg = |id: u64| Config {
+            node: crate::config::NodeSection {
+                id: NodeId(id),
+                name: format!("n{id}"),
+                state_dir: PathBuf::from("/tmp/unused"),
+                data_dir: None,
+                disk_transfers: None,
+                mountpoint: None,
+                listen: rpcs[(id - 1) as usize].local_addr(),
+                api_listen: None,
+                data_reserve_gib: 0,
+                role: crate::config::Role::Fabric,
+                lanes_listen: None,
+                lanes: 1,
+                lanes_fabric: 0,
+                counters_listen: None,
+            },
+            cluster: crate::config::ClusterSection {
+                name: "expire".into(),
+                secret_file: PathBuf::from("/tmp/unused"),
+                members: members.clone(),
+            },
+            fabric: Default::default(),
+            fuse: Default::default(),
+            hf: Default::default(),
+            push: Default::default(),
+        };
+        for (idx, rpc) in rpcs.iter().enumerate().take(2) {
+            for m in &members {
+                if m.id != NodeId((idx + 1) as u64) {
+                    rpc.set_peer(m.id, m.addr);
+                }
+            }
+        }
+        for r in &rpcs[2..4] {
+            let mut msg = info(None, Some(0), (5, 100));
+            msg.phase = Phase::Running { leader: None };
+            msg.rejoin_state = RejoinState::RunningVoter(pos(5, 3, 100));
+            let raw = nest_rpc::encode(&HelloResp::Info(Box::new(msg))).unwrap();
+            r.register(
+                service::HELLO,
+                Arc::new(move |_: NodeId, _: Bytes| {
+                    let raw = raw.clone();
+                    async move { Ok(Bytes::from(raw)) }.boxed()
+                }),
+            );
+        }
+        let local = mk_local(
+            true,
+            Some(pos(5, 3, 100)),
+            Some(pos(5, 3, 100)),
+            true,
+            true,
+            false,
+            false,
+        );
+        let expired_plan = Plan {
+            id: "old-".into(),
+            coordinator: 7,
+            seed: 7,
+            participants: vec![1, 2, 7],
+        };
+        let h1 = Hello::register(&rpcs[0], local.phase(), None, 0, None, None, None);
+        let h2 = Hello::register(&rpcs[1], local.phase(), None, 0, None, None, None);
+        for h in [&h1, &h2] {
+            h.st.lock().accepted = Some((
+                expired_plan.clone(),
+                Instant::now() - ACCEPT_TTL - Duration::from_secs(1),
+            ));
+        }
+        let (cfg1, cfg2) = (mk_cfg(1), mk_cfg(2));
+        let (r1, r2) = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join(
+                decide(&cfg1, &rpcs[0], &h1, &local, None, Duration::from_secs(10)),
+                decide(&cfg2, &rpcs[1], &h2, &local, None, Duration::from_secs(10)),
+            ),
+        )
+        .await
+        .expect("both expired returnees must agree and rejoin without mutual exclusion");
+        assert_eq!(r1.unwrap(), Outcome::Normal { vote_floor: None });
+        assert_eq!(r2.unwrap(), Outcome::Normal { vote_floor: None });
+        for r in rpcs {
+            r.shutdown();
+        }
+    }
+
+    /// Review #5388 [BLOCKER] #2 Layer 2: `under_way` refuses a stale committed
+    /// plan whose seed applied frontier is strictly behind this host's applied
+    /// metadata in the parent incarnation.
+    #[test]
+    fn under_way_rejects_stale_plan_behind_local_applied_metadata() {
+        let plan = Plan {
+            id: "stale-".into(),
+            coordinator: 1,
+            seed: 1,
+            participants: vec![1, 2],
+        };
+        let mut seed_info = info(None, Some(0), (5, 10));
+        seed_info.committed = true;
+        seed_info.accepted = Some(plan.clone());
+        seed_info.rejoin_state = RejoinState::Refounding(Some(pos(5, 1, 10)));
+        let infos = BTreeMap::from([(1u64, seed_info)]);
+
+        // Host 2 has NOT moved past seed's `(5, 1, 10)` -> allowed to resume.
+        let at_seed = mk_local(
+            true,
+            Some(pos(5, 1, 10)),
+            Some(pos(5, 1, 10)),
+            true,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            under_way(&infos, 2, &at_seed).map(|(p, _)| p.id.as_str()),
+            Some("stale-")
+        );
+
+        // Host 2 rejoined C and applied newer entry `(6, 2, 11)` -> MUST refuse!
+        let newer = mk_local(
+            true,
+            Some(pos(6, 2, 11)),
+            Some(pos(6, 2, 11)),
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            under_way(&infos, 2, &newer).is_none(),
+            "under_way must refuse stale plan when local applied metadata advanced beyond seed"
+        );
+
+        // Same-term higher leader `(5, 3, 9) > (5, 1, 10)` under leader_id_adv -> MUST refuse!
+        let same_term_higher = mk_local(
+            true,
+            Some(pos(5, 3, 9)),
+            Some(pos(5, 3, 9)),
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(under_way(&infos, 2, &same_term_higher).is_none());
+    }
+
+    /// Mixed-version, relaxed-dirty, set-aside, stale-config, and full LogId
+    /// fail-closed tests (#1433 / Reviews #5121 & #5388).
+    #[tokio::test]
+    async fn leaderless_rejoin_fails_closed_on_unknown_ineligible_relaxed_set_aside_and_uncommitted_voter()
+     {
         async fn bind(id: u64) -> Rpc {
             Rpc::bind(nest_rpc::RpcConfig {
                 node: NodeId(id),
@@ -1677,7 +2246,7 @@ mod tests {
             .unwrap()
         }
 
-        // 7-voter cluster (need = 4). Node 1 is returning dirty at (5, 100);
+        // 7-voter cluster (need = 4). Node 1 is returning dirty at (5, 1, 102);
         // nodes 2..=4 are running leaderless; node 5 is also returning dirty;
         // nodes 6..=7 are off.
         let rpcs: Vec<Rpc> = futures::future::join_all((1..=5).map(bind)).await;
@@ -1730,16 +2299,15 @@ mod tests {
                 rpcs[0].set_peer(m.id, m.addr);
             }
         }
-        let local = Local {
-            dirty: true,
-            disk: Found::Current,
-            raft_log: Some((5, 100)),
-            applied: Some((5, 100)),
-            incarnation: None,
-            refounds: 0,
-            learners: vec![],
-            set_aside: false,
-        };
+        let local_ok = mk_local(
+            true,
+            Some(pos(5, 1, 102)),
+            Some(pos(5, 1, 102)),
+            true,
+            true,
+            false,
+            false,
+        );
 
         let set_peer_info = |rpc: &Rpc, phase: Phase, rs: RejoinState| {
             let mut msg = info(None, Some(0), (5, 100));
@@ -1767,24 +2335,24 @@ mod tests {
                 disk_format: Some(nest_raft::RAFT_FORMAT),
                 applied: Some((5, 100)),
             },
-            RejoinState::RecoveringVoter(5, 100),
+            RejoinState::RecoveringVoter(pos(5, 1, 100)),
         );
-        let hello1 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
-        let res = tokio::time::timeout(
-            Duration::from_millis(900),
-            decide(
-                &cfg,
-                &rpcs[0],
-                &hello1,
-                &local,
-                None,
-                Duration::from_secs(10),
-            ),
-        )
-        .await;
+        let hello1 = Hello::register(&rpcs[0], local_ok.phase(), None, 0, None, None, None);
         assert!(
-            res.is_err(),
-            "running peers with RejoinState::Unknown must fail closed and not trigger leaderless rejoin"
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello1,
+                    &local_ok,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "running peers with RejoinState::Unknown must fail closed"
         );
 
         // Case 2: 2 running RunningVoter peers + 1 recovering peer on old build
@@ -1792,12 +2360,12 @@ mod tests {
         set_peer_info(
             &rpcs[1],
             Phase::Running { leader: None },
-            RejoinState::RunningVoter(5, 105),
+            RejoinState::RunningVoter(pos(5, 7, 101)),
         );
         set_peer_info(
             &rpcs[2],
             Phase::Running { leader: None },
-            RejoinState::RunningVoter(5, 100),
+            RejoinState::RunningVoter(pos(5, 1, 100)),
         );
         set_peer_info(
             &rpcs[3],
@@ -1813,43 +2381,166 @@ mod tests {
             },
             RejoinState::Unknown,
         );
-        let hello2 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
-        let res = tokio::time::timeout(
-            Duration::from_millis(900),
-            decide(
-                &cfg,
-                &rpcs[0],
-                &hello2,
-                &local,
-                None,
-                Duration::from_secs(10),
-            ),
-        )
-        .await;
+        let hello2 = Hello::register(&rpcs[0], local_ok.phase(), None, 0, None, None, None);
         assert!(
-            res.is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello2,
+                    &local_ok,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
             "Ineligible running and Unknown recovering peers must not count toward leaderless quorum"
         );
 
-        // Case 3: once peer 5 reports RecoveringVoter(5, 108) (2 running + 2
-        // recovering = 4 >= 4), decide() returns Normal with vote_floor = max(105, 108) = (5, 108).
+        // Make peer 5 a valid RecoveringVoter so peers 2, 3, 5 = 3 eligible
+        // peers (so only node 1's own eligibility is tested below).
         set_peer_info(
             &rpcs[4],
             Phase::Recovering {
                 dirty: true,
                 disk_format: Some(nest_raft::RAFT_FORMAT),
-                applied: Some((5, 108)),
+                applied: Some((5, 100)),
             },
-            RejoinState::RecoveringVoter(5, 108),
+            RejoinState::RecoveringVoter(pos(5, 1, 100)),
         );
-        let hello3 = Hello::register(&rpcs[0], local.phase(), None, 0, None);
+
+        // Case 3a ([BLOCKER] #1): dirty host with durable_log == false MUST fail closed!
+        let local_relaxed = mk_local(
+            true,
+            Some(pos(5, 1, 102)),
+            Some(pos(5, 1, 102)),
+            false,
+            true,
+            false,
+            false,
+        );
+        let hello_relaxed =
+            Hello::register(&rpcs[0], local_relaxed.phase(), None, 0, None, None, None);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello_relaxed,
+                    &local_relaxed,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "dirty voter without durable_log proof must fail closed on leaderless rejoin"
+        );
+        assert_eq!(hello_relaxed.info().rejoin_state, RejoinState::Ineligible);
+
+        // Case 3b ([IMPORTANT] #2): set_aside host MUST fail closed!
+        let local_set_aside = mk_local(
+            true,
+            Some(pos(5, 1, 102)),
+            Some(pos(5, 1, 102)),
+            true,
+            true,
+            true,
+            false,
+        );
+        let hello_sa =
+            Hello::register(&rpcs[0], local_set_aside.phase(), None, 0, None, None, None);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello_sa,
+                    &local_set_aside,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "set_aside host must not rejoin leaderless minority"
+        );
+        assert_eq!(hello_sa.info().rejoin_state, RejoinState::Ineligible);
+
+        // Case 3c ([IMPORTANT] #2): stale config (voter=true in config, but
+        // committed_voter == false in meta.sqlite) MUST fail closed!
+        let local_non_voter = mk_local(
+            true,
+            Some(pos(5, 1, 102)),
+            Some(pos(5, 1, 102)),
+            true,
+            false,
+            false,
+            false,
+        );
+        let hello_nv =
+            Hello::register(&rpcs[0], local_non_voter.phase(), None, 0, None, None, None);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello_nv,
+                    &local_non_voter,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "host without committed voter membership in meta.sqlite must fail closed"
+        );
+        assert_eq!(hello_nv.info().rejoin_state, RejoinState::Ineligible);
+
+        // Case 3d ([BLOCKER] #2): durably fenced host MUST fail closed!
+        let local_fenced = mk_local(
+            true,
+            Some(pos(5, 1, 102)),
+            Some(pos(5, 1, 102)),
+            true,
+            true,
+            false,
+            true,
+        );
+        let hello_fenced =
+            Hello::register(&rpcs[0], local_fenced.phase(), None, 0, None, None, None);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello_fenced,
+                    &local_fenced,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "host with durable rejoin fence must fail closed"
+        );
+
+        // Case 4 ([BLOCKER] #3): eligible durable-log voter at `(5, 1, 102)`
+        // sees peer 2 at `(5, 7, 101)` -> rejoins with exact `vote_floor = (5, 7, 101)`!
+        let hello_ok = Hello::register(&rpcs[0], local_ok.phase(), None, 0, None, None, None);
         let out = tokio::time::timeout(
             Duration::from_secs(3),
             decide(
                 &cfg,
                 &rpcs[0],
-                &hello3,
-                &local,
+                &hello_ok,
+                &local_ok,
                 None,
                 Duration::from_secs(10),
             ),
@@ -1860,7 +2551,94 @@ mod tests {
         assert_eq!(
             out,
             Outcome::Normal {
-                vote_floor: Some((5, 108))
+                vote_floor: Some(lid(5, 7, 101))
+            }
+        );
+
+        // Case 5 (Fsynced-Vote Exact-Leader Rejoin): a relaxed dirty voter
+        // (`durable_log == false`) may rejoin an unconfirmed running leader `2`
+        // ONLY when its fsynced `saved_vote` matches `2`'s exact committed
+        // `(term, node_id)` — never when `saved_vote` moved to a higher term.
+        let mut stale_leader = info(None, Some(0), (5, 101));
+        stale_leader.phase = Phase::Running { leader: Some(2) };
+        stale_leader.rejoin_state = RejoinState::RunningVoter(pos(5, 2, 101));
+        let raw_leader = nest_rpc::encode(&HelloResp::Info(Box::new(stale_leader))).unwrap();
+        rpcs[1].register(
+            service::HELLO,
+            Arc::new(move |_: NodeId, _: Bytes| {
+                let raw = raw_leader.clone();
+                async move { Ok(Bytes::from(raw)) }.boxed()
+            }),
+        );
+        // Relaxed dirty voter whose fsynced vote moved to term 6 MUST fail closed
+        // against stale term-5 leader 2.
+        let mut local_moved_on = mk_local(
+            true,
+            Some(pos(5, 2, 99)),
+            Some(pos(5, 2, 99)),
+            false,
+            true,
+            false,
+            false,
+        );
+        local_moved_on.saved_vote = Some(nest_raft::Vote::new_committed(6, 7));
+        let hello_moved =
+            Hello::register(&rpcs[0], local_moved_on.phase(), None, 0, None, None, None);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(800),
+                decide(
+                    &cfg,
+                    &rpcs[0],
+                    &hello_moved,
+                    &local_moved_on,
+                    None,
+                    Duration::from_secs(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "relaxed dirty voter with higher fsynced vote (term 6) must NOT rejoin stale term-5 leader"
+        );
+        // Relaxed dirty voter whose fsynced vote IS exact `(5, 2, committed)`
+        // safely rejoins running leader 2 with `vote_floor = (5, 2, 101)`.
+        let mut local_same_leader = mk_local(
+            true,
+            Some(pos(5, 2, 99)),
+            Some(pos(5, 2, 99)),
+            false,
+            true,
+            false,
+            false,
+        );
+        local_same_leader.saved_vote = Some(nest_raft::Vote::new_committed(5, 2));
+        let hello_same = Hello::register(
+            &rpcs[0],
+            local_same_leader.phase(),
+            None,
+            0,
+            None,
+            None,
+            None,
+        );
+        let out_same = tokio::time::timeout(
+            Duration::from_secs(3),
+            decide(
+                &cfg,
+                &rpcs[0],
+                &hello_same,
+                &local_same_leader,
+                None,
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("exact committed leader match must safely rejoin")
+        .unwrap();
+        assert_eq!(
+            out_same,
+            Outcome::Normal {
+                vote_floor: Some(lid(5, 2, 101))
             }
         );
 

@@ -31,7 +31,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -88,6 +88,7 @@ pub(crate) struct LogDb {
     pub(crate) path: PathBuf,
     pub(crate) ckpt: Checkpointer,
     pub(crate) mem: Arc<Mutex<MemLog>>,
+    pub(crate) durable_log: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -601,6 +602,23 @@ impl RoleState {
             } => (vote, committed, last_purged, disk_valid_end),
         };
 
+        // Clear any voter-only `durable_log` flag before entering learner
+        // MemLog mode so a demoted former voter cannot carry a stale durable
+        // log marker on disk (#1433).
+        if log.durable_log.load(Ordering::Acquire) {
+            let log2 = log.clone();
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let c = log2.db.lock();
+                c.pragma_update(None, "synchronous", "FULL").map_err(sql)?;
+                let r = put_state(&c, "durable_log", &false);
+                let _ = c.pragma_update(None, "synchronous", "NORMAL");
+                r.map_err(sql)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            log.durable_log.store(false, Ordering::Release);
+        }
+
         // `meta.sqlite` stays at `PRAGMA synchronous = NORMAL` and
         // `journal_size_limit = WAL_LIMIT` (< LEARNER_WAL_THRESHOLD); only its
         // background checkpointer switches to active-WAL threshold mode.
@@ -753,7 +771,12 @@ impl RoleState {
                             }
                             tx.commit()
                         })();
-                        let _ = c.pragma_update(None, "synchronous", "NORMAL");
+                        let sync_mode = if log2.durable_log.load(Ordering::Acquire) {
+                            "FULL"
+                        } else {
+                            "NORMAL"
+                        };
+                        let _ = c.pragma_update(None, "synchronous", sync_mode);
                         tx_res.map_err(sql)?;
                     }
                     sync_db_and_wal(&log2.path, &log2.sync_fd)?;
@@ -934,10 +957,11 @@ impl RoleState {
     /// (for both voters and learners) before writing the clean-shutdown marker.
     ///
     /// Syncs `meta.sqlite` BEFORE `raft.sqlite` so a power cut mid-shutdown
-    /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`, and a power
-    /// cut immediately after orderly stop never loses uncheckpointed WAL frames
-    /// while `run.json` records a clean shutdown. When shutdown was not caused
-    /// by a fatal storage error, also runs a bounded best-effort
+    /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`, cleanly
+    /// stopped voters have zero un-fsynced Raft WAL rollback (#1433), and a
+    /// power cut immediately after orderly stop never loses uncheckpointed WAL
+    /// frames while `run.json` records a clean shutdown. When shutdown was not
+    /// caused by a fatal storage error, also runs a bounded best-effort
     /// `PRAGMA wal_checkpoint(TRUNCATE)` on each database before syncing so
     /// clean restarts do not inherit multi-region uncheckpointed WAL files.
     ///
@@ -1134,6 +1158,7 @@ mod tests {
             path: raft_path.clone(),
             ckpt: raft_ckpt.clone(),
             mem: mem.clone(),
+            durable_log: Arc::new(AtomicBool::new(false)),
         });
         role.record_meta_applied(7);
 
@@ -1235,6 +1260,7 @@ mod tests {
             path: raft_path.clone(),
             ckpt: raft_ckpt,
             mem: Arc::new(Mutex::new(MemLog::default())),
+            durable_log: Arc::new(AtomicBool::new(false)),
         });
 
         let hook = HookGuard::register(dir.path());
