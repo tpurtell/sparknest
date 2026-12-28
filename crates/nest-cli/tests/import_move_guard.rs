@@ -2,7 +2,7 @@
 //! path guards (#1512, #1530). All tests operate solely on isolated temporary
 //! directories and never touch `/srv/sparknest` or `/mnt/sparknest`.
 
-use nest_types::move_guard::{HF_IMPORT_MOVE_DISABLED_MSG, HOST_MARKER, STORE_MARKER};
+use nest_types::move_guard::{HOST_MARKER, STORE_MARKER};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -228,14 +228,13 @@ fn cli_refuses_import_and_hf_import_move_on_state_data_mount_symlinks_relatives_
     }
 
     // Legitimate external sibling directory:
-    // - `nest hf import --move` passes the path guard and hits MOVE_DISABLED_MSG.
-    // - `nest import --move` passes the client-side guard and only fails trying to connect
-    //   to the (non-running) daemon socket.
+    // both `nest hf import --move` and `nest import --move` pass the client-side
+    // guard and only fail trying to connect to the (non-running) daemon socket.
     let ext_s = external.to_str().unwrap();
     let (ok, out) = run_nest(&root, &["--config", cfg_s, "hf", "import", ext_s, "--move"]);
     assert!(
-        !ok && out.contains(HF_IMPORT_MOVE_DISABLED_MSG),
-        "external hf import --move -> ok={ok}\n{out}"
+        !ok && out.contains("connecting to") && !out.contains("refusing import --move"),
+        "external hf import --move should pass guard and try daemon socket -> ok={ok}\n{out}"
     );
     let (ok, out) = run_nest(
         &root,
@@ -244,6 +243,27 @@ fn cli_refuses_import_and_hf_import_move_on_state_data_mount_symlinks_relatives_
     assert!(
         !ok && out.contains("connecting to") && !out.contains("refusing import --move"),
         "external import --move should pass guard and try daemon socket -> ok={ok}\n{out}"
+    );
+
+    // HF_HOME whose `hub` child is a symlink into the SparkNest mount is refused
+    // client-side before attempting any daemon connection.
+    let hf_home_sym = root.join("hf-home-sym-mount");
+    fs::create_dir_all(&hf_home_sym).unwrap();
+    symlink(mount.join("hf-home/hub"), hf_home_sym.join("hub")).unwrap();
+    let (ok, out) = run_nest(
+        &root,
+        &[
+            "--config",
+            cfg_s,
+            "hf",
+            "import",
+            hf_home_sym.to_str().unwrap(),
+            "--move",
+        ],
+    );
+    assert!(
+        !ok && out.contains("refusing import --move") && out.contains("FUSE"),
+        "hf import --move on HF_HOME with symlinked hub -> ok={ok}\n{out}"
     );
 
     // Every single protected file is byte-for-byte untouched.

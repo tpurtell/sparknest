@@ -138,10 +138,17 @@ nest hf import ~/.cache/huggingface --wait
 export HF_HOME=/mnt/sparknest/hf-home      # try the models from sparknest
 ```
 
-**3. Make it permanent.** Verify the imported models under
-`/mnt/sparknest/hf-home`, then remove the old cache directory manually. Do not
-remove that directory if it is the SparkNest mount itself, a symlink to it, or
-a bind mount of it (`--move` is disabled for safety, `#1512`).
+**3. Make it permanent.** Once verified under `/mnt/sparknest/hf-home`,
+either re-run with `--move` (which verifies every file's cluster metadata
+and live replicas and runs pre-swap mount/alias canary and same-mount
+checks before atomically replacing clean caches with a symlink to the hub,
+keeping any unimported files intact) or remove the old cache directory
+manually. Never manually remove a directory if it is the SparkNest mount
+itself, a symlink to it, or a bind mount of it:
+
+```sh
+nest hf import ~/.cache/huggingface --move --wait
+```
 
 **4. One copy of each model.** The hosts' caches overlapped, so most models
 now had several copies. A free-space target above what any host can reach

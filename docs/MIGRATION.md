@@ -51,9 +51,9 @@ nest hf import --wait ~/.cache/huggingface
 ```
 
 Each repo's blobs are hard-linked where huggingface_hub looks, `hf
-download` finishes each snapshot, and every file is verified; the source
-cache is left untouched (`--move` is disabled for safety, `#1512`).
-Point jobs at the cluster's home:
+download` finishes each snapshot, and every file is verified; without
+`--move`, the source cache is left untouched. Point jobs at the cluster's
+home:
 
 ```sh
 export HF_HOME=/mnt/sparknest/hf-home
@@ -61,9 +61,11 @@ export HF_TOKEN_PATH=~/.cache/huggingface/token   # the token stays yours
 ```
 
 Resume jobs, check that models load from `/mnt/sparknest/hf-home`, and then
-remove `~/.cache/huggingface/hub` manually once verified. Do not remove that
-directory if it is the SparkNest mount itself, a symlink to it, or a bind mount
-of it.
+re-run with `--move` (which verifies cluster metadata, live replicas, and
+pre-swap mount/alias canary checks before atomically replacing clean caches
+with a symlink to the hub) or remove `~/.cache/huggingface/hub` manually
+once verified. Never manually remove a directory if it is the SparkNest
+mount itself, a symlink to it, or a bind mount of it.
 
 ## 3. Adopt each Spark's cache (1.1 to 1.7 TB each)
 
@@ -78,9 +80,9 @@ Blobs the namespace already has, from raptor or an earlier Spark, are
 transfer and no extra space. New repos and blobs are imported. A blob whose
 size differs from the cluster's is reported and left in place for review.
 A repo's `refs/` stay as the first import wrote them. Verify under
-`/mnt/sparknest/hf-home` and remove the old cache directory manually. Do not
-remove that directory if it is the SparkNest mount itself, a symlink to it, or
-a bind mount of it.
+`/mnt/sparknest/hf-home` and either re-run with `--move` or remove the old
+cache directory manually. Never manually remove a directory if it is the
+SparkNest mount itself, a symlink to it, or a bind mount of it.
 
 When all six are done, `nest where hf:<org>/<model>` shows which hosts
 hold a complete copy of each model.

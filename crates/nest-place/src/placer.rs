@@ -2202,6 +2202,7 @@ impl Placer {
                 mountpoint.as_deref(),
                 progress,
                 outcomes.clone(),
+                notes.clone(),
                 spread,
             )
             .await;

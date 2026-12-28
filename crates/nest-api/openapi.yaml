@@ -1624,7 +1624,12 @@ paths:
                 move:
                   type: boolean
                   default: false
-                  description: Disabled for safety (#1512); returns 400 Bad Request if true.
+                  description: >-
+                    Replace verified source cache/repos with symlinks to the SparkNest hub
+                    after metadata/liveness verification, durable metadata sync, and pre-swap
+                    bidirectional hub/alias canary checks. Requires this node's mount and
+                    refuses store/mount/FUSE/bind-mount/alias sources (returns 400 Bad Request).
+                    Do not modify source files while running.
                 hf:
                   type: [string, "null"]
                   description: The `hf` program to finalize with; absent mirrors snapshots offline.

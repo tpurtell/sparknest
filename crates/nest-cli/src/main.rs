@@ -9,7 +9,8 @@ use hyper_util::rt::TokioIo;
 use nest_types::NestError;
 use nest_types::move_guard::{
     DEFAULT_STATE_DIR, HOST_MARKER, ProtectedKind, ProtectedRoot, STORE_MARKER,
-    check_hf_import_move_with_roots, check_move_source_with_roots,
+    check_hf_import_move_source_with_roots, check_hf_import_move_with_roots,
+    check_move_source_with_roots,
 };
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -467,8 +468,7 @@ enum HfCmd {
     /// copied and every file is verified. Last, each repo's blobs move into
     /// the hub's shared store, as `nest hf share` does (not into an
     /// archive; a repo whose files hf cannot name, offline and without
-    /// trees/, keeps them). The source is always left alone (`--move` is
-    /// disabled for safety, #1512).
+    /// trees/, keeps them). Without `--move`, the source is left alone.
     ///
     /// SRC is a hub cache (models--* inside), an HF_HOME (hub/ inside), or
     /// one models--org--name directory.
@@ -476,10 +476,13 @@ enum HfCmd {
     Import {
         /// A hub cache, an HF_HOME, or one models--org--name directory.
         src: PathBuf,
-        /// Disabled for safety (#1512): run without --move, verify
-        /// under the SparkNest mount, then remove the old cache manually. Do
-        /// not remove it if it is the SparkNest mount, a symlink to it, or a
-        /// bind mount of it.
+        /// Replace verified source cache/repos with symlinks to SparkNest's
+        /// hub after metadata/liveness verification, durable metadata sync,
+        /// and pre-swap hub/alias canary checks. Refuses store/mount/FUSE/
+        /// bind-mount/alias sources, requires this node's mount, keeps
+        /// unimported or concurrently modified files untouched, and leaves
+        /// sources untouched on error or cancel. Do not modify files in the
+        /// source tree while `--move` is running.
         #[arg(long = "move")]
         mv: bool,
         /// Do not ask the Hub: mirror the source's snapshots exactly.
@@ -2886,8 +2889,12 @@ async fn main() -> Result<()> {
                     wait,
                 },
         } => {
-            reject_hf_import_move(src, *mv, &cli_protected_roots(&cli))?;
-            let src = std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
+            let src = if *mv {
+                check_hf_import_move_source_with_roots(src, &cli_protected_roots(&cli))
+                    .map_err(map_move_guard_err)?
+            } else {
+                std::fs::canonicalize(src).with_context(|| format!("{}", src.display()))?
+            };
             let hf = if *offline {
                 None
             } else {
@@ -3533,13 +3540,16 @@ fn reject_import_move(src: &Path, roots: &[ProtectedRoot]) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nest_types::move_guard::HF_IMPORT_MOVE_DISABLED_MSG;
     use std::fs;
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn hf_import_move_parses_and_is_refused_with_clear_message() {
-        let cli = Cli::try_parse_from(["nest", "hf", "import", "/tmp/hf-cache", "--move"]).unwrap();
+    fn hf_import_move_parses_and_enforces_path_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().canonicalize().unwrap().join("hf-cache");
+        fs::create_dir_all(&ext).unwrap();
+        let cli =
+            Cli::try_parse_from(["nest", "hf", "import", ext.to_str().unwrap(), "--move"]).unwrap();
         let Cmd::Hf {
             cmd: HfCmd::Import { src, mv, .. },
         } = cli.cmd
@@ -3547,11 +3557,11 @@ mod tests {
             panic!("expected hf import");
         };
         assert!(mv);
-        let err = reject_hf_import_move(&src, mv, &[])
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, HF_IMPORT_MOVE_DISABLED_MSG);
+        assert!(reject_hf_import_move(&src, mv, &[]).is_ok());
         assert!(reject_hf_import_move(&src, false, &[]).is_ok());
+        // Non-existent external source fails closed with --move.
+        let missing = tmp.path().join("does-not-exist");
+        assert!(reject_hf_import_move(&missing, true, &[]).is_err());
     }
 
     #[test]
@@ -3642,14 +3652,19 @@ mod tests {
             "{def_err}"
         );
 
-        // Legitimate external sibling succeeds for import --move and hits MOVE_DISABLED_MSG
-        // for hf import --move.
+        // Legitimate external sibling succeeds for both import --move and hf import --move.
         assert_eq!(reject_import_move(&external, &roots).unwrap(), external);
-        assert_eq!(
-            reject_hf_import_move(&external, true, &roots)
-                .unwrap_err()
-                .to_string(),
-            HF_IMPORT_MOVE_DISABLED_MSG
+        assert!(reject_hf_import_move(&external, true, &roots).is_ok());
+        // HF_HOME whose `hub` child is symlinked to the mount is refused by hf import --move.
+        let hf_home = base.join("hf-home-link");
+        fs::create_dir_all(&hf_home).unwrap();
+        symlink(&mount, hf_home.join("hub")).unwrap();
+        let hf_hub_err = reject_hf_import_move(&hf_home, true, &roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hf_hub_err.contains("refusing import --move") && hf_hub_err.contains("FUSE"),
+            "{hf_hub_err}"
         );
     }
 

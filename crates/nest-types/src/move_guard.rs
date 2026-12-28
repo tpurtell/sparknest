@@ -28,9 +28,6 @@ pub const STORE_MARKER: &str = ".sparknest-store";
 /// Default SparkNest daemon state directory.
 pub const DEFAULT_STATE_DIR: &str = "/srv/sparknest";
 
-/// Refusal message returned whenever `hf import --move` is requested (#1512).
-pub const HF_IMPORT_MOVE_DISABLED_MSG: &str = "--move is disabled for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it.";
-
 /// Maximum symlink hops followed during path resolution (matches Linux `MAXSYMLINKS`).
 const MAX_SYMLINKS: usize = 40;
 
@@ -549,14 +546,95 @@ pub fn check_move_source_with_roots(
     check_move_source_exact(path, &cwd, &combined)
 }
 
+fn is_hf_repo_name(name: &str) -> bool {
+    name.starts_with("models--") || name.starts_with("datasets--") || name.starts_with("spaces--")
+}
+
+fn dir_has_hf_repos(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| is_hf_repo_name(&e.file_name().to_string_lossy()))
+    })
+}
+
+fn leftover_move_asides_for(path: &Path) -> Vec<PathBuf> {
+    let clean = path.components().as_path();
+    let mut out = Vec::new();
+    for cand in [clean.to_path_buf(), clean.join("hub")] {
+        let (Some(parent), Some(base)) = (cand.parent(), cand.file_name()) else {
+            continue;
+        };
+        let prefix = format!(".{}.sparknest-moved-", base.to_string_lossy());
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn attach_leftover_asides(err: NestError, path: &Path, base: &Path) -> NestError {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let leftovers = leftover_move_asides_for(&abs);
+    if leftovers.is_empty() {
+        return err;
+    }
+    let list: Vec<String> = leftovers.iter().map(|p| p.display().to_string()).collect();
+    match err {
+        NestError::Invalid(msg) => NestError::Invalid(format!(
+            "{msg} (leftover old tree from an interrupted move: {}; inspect or recover before removing)",
+            list.join(", ")
+        )),
+        other => other,
+    }
+}
+
+/// Validate a source path for `hf import --move` with an explicit base
+/// directory and protected root list, returning the canonicalized source path.
+///
+/// Enforces every [`check_move_source_exact`] invariant on `path` itself AND,
+/// when `path` is an `HF_HOME` container (holding a `hub` child rather than
+/// `models--*` directories directly), also enforces every invariant on
+/// `<real>/hub` so a previously-moved or symlinked `hub/` pointing into the
+/// SparkNest mount or store is refused fail-closed (#1512, #1524).
+///
+/// If a `.sparknest-moved-*` set-aside tree from an interrupted move sits
+/// beside `path` (or `<path>/hub`), its exact path is included in any refusal
+/// error so the operator knows where the original files remain.
+pub fn check_hf_import_move_source_exact(
+    path: &Path,
+    base: &Path,
+    roots: &[ProtectedRoot],
+) -> NestResult<PathBuf> {
+    let real = check_move_source_exact(path, base, roots)
+        .map_err(|e| attach_leftover_asides(e, path, base))?;
+    let is_single_repo = real
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_hf_repo_name);
+    if !is_single_repo && real.is_dir() && !dir_has_hf_repos(&real) {
+        let hub_child = real.join("hub");
+        if hub_child.symlink_metadata().is_ok() {
+            check_move_source_exact(&hub_child, base, roots)
+                .map_err(|e| attach_leftover_asides(e, path, base))?;
+        }
+    }
+    Ok(real)
+}
+
 /// Shared guard for `hf import --move`:
-/// - When `mv == false`, returns `Ok(())`.
-/// - When `mv == true`, FIRST runs the shared protected-root / FUSE / marker
-///   check so targeting SparkNest's state/data/disk/archive folder or mount
-///   (including symlinks, relative paths, non-existent leaves under the store,
-///   or parent directories) produces an explicit store/mount refusal rather
-///   than suggesting manual deletion; otherwise returns
-///   [`HF_IMPORT_MOVE_DISABLED_MSG`].
+/// - When `mv == false`, returns `Ok(())` (plain non-`--move` imports may read
+///   from anywhere without modifying sources).
+/// - When `mv == true`, enforces [`check_hf_import_move_source_exact`].
 pub fn check_hf_import_move_exact(
     path: &Path,
     mv: bool,
@@ -566,33 +644,16 @@ pub fn check_hf_import_move_exact(
     if !mv {
         return Ok(());
     }
-    let norm_roots = prepare_roots(roots, base)?;
-    let resolved = resolve_path_with_base(path, base)?;
-    check_containment(&resolved, &norm_roots)?;
-
-    let abs_input = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    if let Ok(real) = std::fs::canonicalize(&abs_input) {
-        check_containment(&real, &norm_roots)?;
-        check_not_fuse_path(&real)?;
-        check_markers_and_inodes(&real, &norm_roots)?;
-    }
-    Err(NestError::Invalid(HF_IMPORT_MOVE_DISABLED_MSG.into()))
+    check_hf_import_move_source_exact(path, base, roots).map(|_| ())
 }
 
-/// Shared guard for `hf import --move` merging system `/proc/mounts` FUSE
-/// mounts and resolving relative paths against the current working directory.
-pub fn check_hf_import_move_with_roots(
+/// Validate a source path for `hf import --move`, merging system
+/// `/proc/mounts` FUSE mounts and resolving relative paths against the current
+/// working directory. Returns the canonicalized source path on success.
+pub fn check_hf_import_move_source_with_roots(
     path: &Path,
-    mv: bool,
     extra_roots: &[ProtectedRoot],
-) -> NestResult<()> {
-    if !mv {
-        return Ok(());
-    }
+) -> NestResult<PathBuf> {
     let cwd = if path.is_absolute() {
         PathBuf::from("/")
     } else {
@@ -607,7 +668,20 @@ pub fn check_hf_import_move_with_roots(
     let mut combined = Vec::with_capacity(extra_roots.len() + fuse_mounts.len());
     combined.extend_from_slice(extra_roots);
     combined.extend(fuse_mounts);
-    check_hf_import_move_exact(path, true, &cwd, &combined)
+    check_hf_import_move_source_exact(path, &cwd, &combined)
+}
+
+/// Shared guard for `hf import --move` merging system `/proc/mounts` FUSE
+/// mounts and resolving relative paths against the current working directory.
+pub fn check_hf_import_move_with_roots(
+    path: &Path,
+    mv: bool,
+    extra_roots: &[ProtectedRoot],
+) -> NestResult<()> {
+    if !mv {
+        return Ok(());
+    }
+    check_hf_import_move_source_with_roots(path, extra_roots).map(|_| ())
 }
 
 /// Walk `root` without following symlinks and fail closed if the root or any
@@ -819,33 +893,68 @@ sshfs /mnt/remote fuse.sshfs rw 0 0
             Err(NestError::Invalid(_))
         ));
 
-        // Non-existent path OUTSIDE protected roots:
-        // - `import --move` fails closed
-        // - `hf import --move` returns HF_IMPORT_MOVE_DISABLED_MSG
+        // Non-existent path OUTSIDE protected roots fails closed for both.
         let missing_ext = base.join("does-not-exist");
         assert!(matches!(
             check_move_source_exact(&missing_ext, &base, &roots),
             Err(NestError::Invalid(_))
         ));
-        assert_eq!(
-            check_hf_import_move_exact(&missing_ext, true, &base, &roots)
-                .unwrap_err()
-                .to_string(),
-            NestError::Invalid(HF_IMPORT_MOVE_DISABLED_MSG.into()).to_string()
+        assert!(matches!(
+            check_hf_import_move_exact(&missing_ext, true, &base, &roots),
+            Err(NestError::Invalid(_))
+        ));
+
+        // HF_HOME whose `hub` child is a symlink (live or dangling) to mount or
+        // state_dir is refused by `hf import --move` (#1512, #1524), and any
+        // leftover `.hub.sparknest-moved-*` tree beside it is named explicitly.
+        let hf_home_mnt = base.join("hf-home-sym-mnt");
+        fs::create_dir_all(&hf_home_mnt).unwrap();
+        let leftover_aside = hf_home_mnt.join(".hub.sparknest-moved-42");
+        fs::create_dir_all(&leftover_aside).unwrap();
+        symlink(mount.join("hub"), hf_home_mnt.join("hub")).unwrap();
+        let hf_mnt_err = check_hf_import_move_exact(&hf_home_mnt, true, &base, &roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hf_mnt_err.contains("refusing import --move")
+                && hf_mnt_err.contains("FUSE")
+                && hf_mnt_err.contains(&leftover_aside.display().to_string()),
+            "{hf_mnt_err}"
         );
+        let hf_hub_err = check_hf_import_move_exact(&hf_home_mnt.join("hub"), true, &base, &roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hf_hub_err.contains("refusing import --move")
+                && hf_hub_err.contains(&leftover_aside.display().to_string()),
+            "{hf_hub_err}"
+        );
+        let hf_home_state = base.join("hf-home-sym-state");
+        fs::create_dir_all(&hf_home_state).unwrap();
+        symlink(&state, hf_home_state.join("hub")).unwrap();
+        let hf_state_err = check_hf_import_move_exact(&hf_home_state, true, &base, &roots)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hf_state_err.contains("refusing import --move")
+                && hf_state_err.contains("state directory"),
+            "{hf_state_err}"
+        );
+        let hf_home_loop = base.join("hf-home-sym-loop");
+        fs::create_dir_all(&hf_home_loop).unwrap();
+        symlink(&sym_loop_a, hf_home_loop.join("hub")).unwrap();
+        assert!(matches!(
+            check_hf_import_move_exact(&hf_home_loop, true, &base, &roots),
+            Err(NestError::Invalid(_))
+        ));
 
         // Sibling with shared string prefix (`/srv/sparknest-backup` vs `/srv/sparknest`):
-        // - `import --move` succeeds
-        // - `hf import --move` passes path guard and hits HF_IMPORT_MOVE_DISABLED_MSG
-        // - `hf import` without `--move` succeeds
+        // succeeds for `import --move`, `hf import --move`, and `hf import` without `--move`.
         let ok = check_move_source_exact(&external, &base, &roots).unwrap();
         assert_eq!(ok, external);
-        assert_eq!(
-            check_hf_import_move_exact(&external, true, &base, &roots)
-                .unwrap_err()
-                .to_string(),
-            NestError::Invalid(HF_IMPORT_MOVE_DISABLED_MSG.into()).to_string()
-        );
+        let hf_ok = check_hf_import_move_source_exact(&external, &base, &roots).unwrap();
+        assert_eq!(hf_ok, external);
+        assert!(check_hf_import_move_exact(&external, true, &base, &roots).is_ok());
         assert!(check_hf_import_move_exact(&external, false, &base, &roots).is_ok());
 
         // Relative path to legitimate sibling succeeds.

@@ -5,7 +5,7 @@
 //! allowing legitimate external `--move` sources.
 
 use nest_data::vfs::oflags;
-use nest_place::hfimport::{HfImportOptions, MOVE_DISABLED_MSG};
+use nest_place::hfimport::HfImportOptions;
 use nest_place::import::{Entry, ImportOptions, SealMode, import_entries};
 use nest_testkit::TestCluster;
 use nest_types::{FileId, NestError};
@@ -367,7 +367,9 @@ async fn import_and_hf_import_move_refuse_state_dir_children_symlinks_parents_an
     );
 
     // 4. External sibling `node1-external`:
-    //    - `POST /v1/hf/import` with `move: true` returns MOVE_DISABLED_MSG (400)
+    //    - `POST /v1/hf/import` with `move: true` passes the protected-root
+    //      guard (200) and fails safely because `configured_mp` is not a live
+    //      FUSE mount, leaving `external/sub/ok.txt` untouched!
     //    - `POST /v1/import` with `move: true` succeeds cleanly!
     let (hf_status, hf_resp) = post_unix(
         &sock,
@@ -379,8 +381,15 @@ async fn import_and_hf_import_move_refuse_state_dir_children_symlinks_parents_an
         }),
     )
     .await;
-    assert_eq!(hf_status, 400, "{hf_resp}");
-    assert_eq!(hf_resp["error"].as_str(), Some(MOVE_DISABLED_MSG));
+    assert_eq!(hf_status, 200, "{hf_resp}");
+    let hf_job = wait_job(&c, 1, hf_resp["job"].as_u64().unwrap()).await;
+    assert!(
+        hf_job
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("not on a FUSE mount") || e.contains("not a mounted")),
+        "{hf_job:?}"
+    );
     assert!(external.join("sub/ok.txt").is_file());
 
     let (ok_status, ok_resp) = post_unix(

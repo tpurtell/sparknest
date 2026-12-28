@@ -1,9 +1,10 @@
 //! `nest hf import`: Hugging Face caches in either layout land in the hub
-//! as huggingface_hub would write them, verified, sources left untouched
-//! (`--move` is disabled for safety, #1512).
+//! as huggingface_hub would write them, verified, and with `--move` safely
+//! replaced by symlinks after fast metadata/liveness verification, durable
+//! metadata sync, and pre-swap hub/alias canary checks (#1456, #1512, #1524).
 
 use nest_place::Selector;
-use nest_place::hfimport::{HfImportOptions, MOVE_DISABLED_MSG};
+use nest_place::hfimport::HfImportOptions;
 use nest_testkit::TestCluster;
 #[cfg(debug_assertions)]
 use nest_testkit::{hold_walk, wait_held};
@@ -191,51 +192,147 @@ async fn both_layouts_import_verified_and_sources_stay_untouched() {
         "source untouched"
     );
 
-    // Retrying with --move is cleanly refused for safety (#1512), leaving
-    // every source directory and file completely untouched.
-    let mount_hub = PathBuf::from("/mnt/sparknest/hub");
+    // Retrying with --move against a live FUSE mount succeeds for clean repos
+    // while keeping any repo containing unimported files (`etag-unused`) intact;
+    // once `etag-unused` is removed, the entire `hub` becomes a symlink to
+    // SparkNest's hub and every model stays readable through the symlink.
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mount_hub = mp.join("hub");
+    let hub = src.join("hub");
     let job = wait_job(
         &c,
         p.hf_import(opts(src.clone(), true, Some(mount_hub.clone()))),
     )
     .await;
-    assert!(
-        job.error
-            .as_deref()
-            .is_some_and(|e| e.contains(MOVE_DISABLED_MSG)),
-        "{job:?}"
-    );
-    let hub = src.join("hub");
+    assert_eq!(job.error, None, "{job:?}");
+    // `datasets--org--new` was clean -> swapped to symlink; `models--org--old`
+    // had `etag-unused` -> kept untouched in place with a note.
     assert!(hub.symlink_metadata().unwrap().is_dir());
+    assert!(
+        hub.join("datasets--org--new")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert!(
         hub.join("models--org--old")
             .symlink_metadata()
             .unwrap()
             .is_dir()
     );
-    assert!(
-        hub.join("models--org--old/blobs/etag-weights")
-            .symlink_metadata()
-            .unwrap()
-            .is_file()
-    );
-    assert!(
-        hub.join("datasets--org--new")
-            .symlink_metadata()
-            .unwrap()
-            .is_dir()
-    );
-    assert!(
-        hub.join("blobs/ab/abcdef")
-            .symlink_metadata()
-            .unwrap()
-            .is_file()
-    );
-    // The data lives on in the store.
     assert_eq!(
-        read_path(&c, "/hub/models--org--old/snapshots/c1/model.bin").await,
-        vec![3u8; 3 << 20]
+        std::fs::read(hub.join("models--org--old/blobs/etag-unused")).unwrap(),
+        b"old revision leftovers"
     );
+    assert!(
+        job.notes.iter().any(|n| n.contains("etag-unused")),
+        "{:?}",
+        job.notes
+    );
+    assert!(
+        job.notes.iter().any(|n| n.contains("shared blobs left")),
+        "{:?}",
+        job.notes
+    );
+
+    // Removing the unimported blob lets a repeat `--move` swap `models--org--old`
+    // as well (while refusing to blindly delete `hub/blobs/ab/abcdef` because
+    // `datasets--org--new` was already a symlink on this second run).
+    std::fs::remove_file(hub.join("models--org--old/blobs/etag-unused")).unwrap();
+    let job = wait_job(
+        &c,
+        p.hf_import(opts(src.clone(), true, Some(mount_hub.clone()))),
+    )
+    .await;
+    assert_eq!(job.error, None, "{job:?}");
+    assert!(
+        hub.join("models--org--old")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "models--org--old should be replaced by a symlink once etag-unused is removed"
+    );
+    assert_eq!(
+        std::fs::read_link(hub.join("models--org--old")).unwrap(),
+        mount_hub.join("models--org--old")
+    );
+    let h_read = hub.clone();
+    let got =
+        blk(move || std::fs::read(h_read.join("models--org--old/snapshots/c1/model.bin")).unwrap())
+            .await;
+    assert_eq!(got, vec![3u8; 3 << 20]);
+
+    // Meanwhile a completely clean cache (no unimported `etag-unused`) moves
+    // the entire `hub/` directory to a single symlink in one shot, freeing
+    // both classic blobs and hf 2.0 shared blobs completely.
+    let clean_root = c.state_dir(1).parent().unwrap().join("hf-home-clean");
+    let clean_src = fake_cache(&clean_root);
+    std::fs::remove_file(clean_src.join("hub/models--org--old/blobs/etag-unused")).unwrap();
+    let job = wait_job(
+        &c,
+        p.hf_import(opts(clean_src.clone(), true, Some(mount_hub.clone()))),
+    )
+    .await;
+    assert_eq!(job.error, None, "{job:?}");
+    let clean_hub = clean_src.join("hub");
+    assert!(
+        clean_hub
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "clean hub should be replaced by a symlink"
+    );
+    assert_eq!(std::fs::read_link(&clean_hub).unwrap(), mount_hub);
+    let h_read2 = clean_hub.clone();
+    let got2 = blk(move || {
+        std::fs::read(h_read2.join("datasets--org--new/snapshots/c2/train.parquet")).unwrap()
+    })
+    .await;
+    assert_eq!(got2, vec![5u8; 1 << 20]);
+}
+
+struct UnmountGuard<'a>(&'a TestCluster, u64);
+impl Drop for UnmountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.node(self.1).unmount();
+    }
+}
+
+async fn blk<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+fn simple_repo(hub: &Path, dir: &str, body: &[u8]) -> PathBuf {
+    let m = hub.join(dir);
+    write(&m.join("blobs/etag-w"), body);
+    std::fs::create_dir_all(m.join("snapshots/c1")).unwrap();
+    symlink("../../blobs/etag-w", m.join("snapshots/c1/w.bin")).unwrap();
+    write(&m.join("refs/main"), b"c1");
+    m
+}
+
+fn ls_names(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            format!(
+                "{}{}",
+                e.file_name().to_string_lossy(),
+                std::fs::read_link(e.path())
+                    .map(|t| format!(" -> {}", t.display()))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    v.sort();
+    v
 }
 
 async fn post_unix(sock: &Path, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
@@ -262,25 +359,28 @@ async fn post_unix(sock: &Path, path: &str, body: serde_json::Value) -> (u16, se
     (status, serde_json::from_str(body).unwrap())
 }
 
-/// `--move` is refused fail-closed for safety (#1512) at BOTH the HTTP API
-/// (`POST /v1/hf/import` returning 400 Bad Request before creating any job)
-/// and `hfimport::run`, leaving source caches and mount hub directories
-/// completely untouched.
+/// HTTP API `POST /v1/hf/import` with `move: true`:
+/// - Returns 400 before job creation when the node has no mount or on symlink loops.
+/// - Fails closed via pre-import mount/canary check when `mount_hub` is an
+///   unmounted local directory, leaving sources and the fake dir untouched.
+/// - Succeeds cleanly against a live FUSE mount, replacing `hub` with a symlink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn move_is_refused_at_http_api_and_run_without_creating_job_or_touching_sources() {
+async fn move_http_api_requires_live_mount_and_succeeds_cleanly_when_mounted() {
     let c = ready(1).await;
     let n = c.node(1);
-    let root = c.state_dir(1).parent().unwrap().join("hf-move-refused");
+    let root = c.state_dir(1).parent().unwrap().join("hf-move-api");
     let src = fake_cache(&root);
+    std::fs::remove_file(src.join("hub/models--org--old/blobs/etag-unused")).unwrap();
     let fake_mnt = c.state_dir(1).parent().unwrap().join("fake-mnt");
-    let mount_hub = fake_mnt.join("hub");
-    write(&mount_hub.join("sentinel.txt"), b"keep-me");
+    let fake_hub = fake_mnt.join("hub");
+    write(&fake_hub.join("sentinel.txt"), b"keep-me");
 
-    let api = nest_api::Api {
+    // 1. Node with `mountpoint: None` refuses --move with HTTP 400 before creating a job.
+    let api_no_mp = nest_api::Api {
         vfs: n.vfs.clone(),
         push: None,
         placer: n.placer.clone(),
-        mountpoint: Some(fake_mnt.to_string_lossy().into_owned()),
+        mountpoint: None,
         hub: "/hub".into(),
         web_token: String::new(),
         web_addr: None,
@@ -288,68 +388,99 @@ async fn move_is_refused_at_http_api_and_run_without_creating_job_or_touching_so
         events: Default::default(),
         refs_cache: Default::default(),
     };
-    let sock = c.state_dir(1).join("hf-import-api.sock");
-    tokio::spawn(nest_api::serve_unix(api, sock.clone()));
-    c.eventually("api up", Duration::from_secs(5), |_| sock.exists())
+    let sock_no_mp = c.state_dir(1).join("hf-api-nomp.sock");
+    tokio::spawn(nest_api::serve_unix(api_no_mp, sock_no_mp.clone()));
+    c.eventually("api up", Duration::from_secs(5), |_| sock_no_mp.exists())
         .await;
 
     let (status, resp) = post_unix(
-        &sock,
+        &sock_no_mp,
         "/v1/hf/import",
-        serde_json::json!({
-            "src": src,
-            "move": true,
-            "hf": null,
-        }),
+        serde_json::json!({ "src": src, "move": true, "hf": null }),
     )
     .await;
     assert_eq!(status, 400, "{resp}");
-    assert_eq!(resp["error"].as_str(), Some(MOVE_DISABLED_MSG), "{resp}");
     assert!(
-        n.placer.jobs().is_empty(),
-        "HTTP 400 refusal must not create a job: {:?}",
-        n.placer.jobs()
+        resp["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("must have its mount")),
+        "{resp}"
     );
+    assert!(n.placer.jobs().is_empty());
 
-    // Calling `placer.hf_import` (which invokes `hfimport::run` directly,
-    // bypassing the HTTP API) also refuses fail-closed with the exact message.
+    // Symlink loop is also refused with HTTP 400 before creating a job.
+    let loop_a = c.state_dir(1).parent().unwrap().join("hf-loop-a");
+    let loop_b = c.state_dir(1).parent().unwrap().join("hf-loop-b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    let (status, resp) = post_unix(
+        &sock_no_mp,
+        "/v1/hf/import",
+        serde_json::json!({ "src": loop_a, "move": true, "hf": null }),
+    )
+    .await;
+    assert_eq!(status, 400, "{resp}");
+    assert!(n.placer.jobs().is_empty());
+
+    // 2. Direct `hf_import` targeting an unmounted local directory fails closed
+    //    via the pre-import mount/canary check without importing or mutating sources.
     let job = wait_job(
         &c,
         n.placer
-            .hf_import(opts(src.clone(), true, Some(mount_hub.clone()))),
+            .hf_import(opts(src.clone(), true, Some(fake_hub.clone()))),
     )
     .await;
     assert!(
         job.error
             .as_deref()
-            .is_some_and(|e| e.contains(MOVE_DISABLED_MSG)),
+            .is_some_and(|e| e.contains("not on a FUSE mount") || e.contains("not a mounted")),
         "{job:?}"
     );
-    assert!(job.notes.is_empty(), "{job:?}");
-
-    // Source files, source hub, and mount hub are completely untouched.
     assert!(src.join("hub").symlink_metadata().unwrap().is_dir());
-    assert!(
-        src.join("hub/models--org--old")
-            .symlink_metadata()
-            .unwrap()
-            .is_dir()
-    );
     assert_eq!(
-        std::fs::read(src.join("hub/models--org--old/blobs/etag-config")).unwrap(),
-        b"{\"a\":1}"
-    );
-    assert_eq!(
-        std::fs::read(src.join("hub/blobs/ab/abcdef")).unwrap(),
-        vec![5u8; 1 << 20]
-    );
-    assert!(mount_hub.symlink_metadata().unwrap().is_dir());
-    assert_eq!(
-        std::fs::read(mount_hub.join("sentinel.txt")).unwrap(),
+        std::fs::read(fake_hub.join("sentinel.txt")).unwrap(),
         b"keep-me"
     );
-    // Nothing was imported into the cluster namespace either.
     assert!(lookup(&c, "/hub/models--org--old").is_none());
+
+    // 3. Against a live FUSE mount, POST /v1/hf/import with move=true succeeds cleanly.
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let api_mp = nest_api::Api {
+        vfs: n.vfs.clone(),
+        push: None,
+        placer: n.placer.clone(),
+        mountpoint: Some(mp.to_string_lossy().into_owned()),
+        hub: "/hub".into(),
+        web_token: String::new(),
+        web_addr: None,
+        host: "node1".into(),
+        events: Default::default(),
+        refs_cache: Default::default(),
+    };
+    let sock_mp = c.state_dir(1).join("hf-api-mp.sock");
+    tokio::spawn(nest_api::serve_unix(api_mp, sock_mp.clone()));
+    c.eventually("api up", Duration::from_secs(5), |_| sock_mp.exists())
+        .await;
+    let (status, resp) = post_unix(
+        &sock_mp,
+        "/v1/hf/import",
+        serde_json::json!({ "src": src, "move": true, "hf": null }),
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+    let job = wait_job(&c, resp["job"].as_u64().unwrap()).await;
+    assert_eq!(job.error, None, "{job:?}");
+    assert!(
+        src.join("hub")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_link(src.join("hub")).unwrap(), mp.join("hub"));
 }
 
 /// From another filesystem the blobs are copied into the store.
@@ -1115,5 +1246,1456 @@ async fn partial_import_when_one_repo_fails_reports_it_and_leaves_sources_untouc
             .symlink_metadata()
             .unwrap()
             .is_file()
+    );
+}
+
+/// Repeat `--move` after the source became a symlink to the SparkNest hub —
+/// tested for whole `hub`, single `models--*`, and `HF_HOME` with symlinked
+/// `hub/` (both raw symlink and canonicalized target) — MUST be refused
+/// without modifying or deleting the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_repeat_on_symlinked_hub_hf_home_and_single_repo_is_refused() {
+    for single in [false, true] {
+        let c = ready(1).await;
+        let mp = c
+            .mount(1)
+            .expect("FUSE (/dev/fuse) required for hf import --move tests");
+        let _u = UnmountGuard(&c, 1);
+        let mh = mp.join("hub");
+        let p = c.node(1).placer.clone();
+        let root = c.state_dir(1).parent().unwrap().join("cache");
+        let hub = root.join("hub");
+        let r = simple_repo(&hub, "models--org--a", &vec![9u8; 100_000]);
+        let src = if single { r.clone() } else { hub.clone() };
+
+        let j = wait_job(&c, p.hf_import(opts(src.clone(), true, Some(mh.clone())))).await;
+        assert_eq!(j.error, None, "single={single} first: {j:?}");
+        assert!(src.symlink_metadata().unwrap().file_type().is_symlink());
+
+        let s2 = src.clone();
+        let real = blk(move || std::fs::canonicalize(s2).unwrap()).await;
+        let mut repeats = vec![real, src.clone()];
+        if !single {
+            repeats.push(root.clone());
+        }
+        for again in repeats {
+            let j = wait_job(&c, p.hf_import(opts(again.clone(), true, Some(mh.clone())))).await;
+            assert!(
+                j.error.is_some(),
+                "single={single} repeat on {} must fail: {j:?}",
+                again.display()
+            );
+            let f = mh.join("models--org--a/snapshots/c1/w.bin");
+            let data = blk(move || std::fs::read(f).unwrap()).await;
+            assert_eq!(data, vec![9u8; 100_000]);
+            assert_eq!(
+                lookup(&c, "/hub/models--org--a/blobs/etag-w").map(|a| a.size),
+                Some(100_000)
+            );
+            let mp_check = mp.clone();
+            let hub_is_dir =
+                blk(move || mp_check.join("hub").symlink_metadata().unwrap().is_dir()).await;
+            assert!(hub_is_dir, "hub on mount must stay a real directory");
+        }
+    }
+}
+
+/// The same cluster hub reached through a second node's FUSE mount (`mp2/hub`),
+/// a cluster symlink (`mp2/hub2 -> hub`), the mount root (`mp2`), and a repo
+/// inside the cluster symlink (`mp2/hub2/models--org--b`) MUST ALL be refused
+/// before any swap, leaving the hub, private folders, and both models intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_second_cluster_mount_cluster_symlink_mount_root_and_subdir() {
+    let c = ready(2).await;
+    let mp1 = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u1 = UnmountGuard(&c, 1);
+    let mp2 = c
+        .mount(2)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u2 = UnmountGuard(&c, 2);
+    let mh = mp1.join("hub");
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("cache");
+    simple_repo(&root.join("hub"), "models--org--a", &vec![9u8; 100_000]);
+    simple_repo(&root.join("hub"), "models--org--b", &vec![8u8; 100_000]);
+    let j = wait_job(&c, p.hf_import(opts(root, true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+
+    let m1 = mp1.clone();
+    blk(move || {
+        write(&m1.join("hub/private/x.bin"), b"private-only-copy");
+        symlink("hub", m1.join("hub2")).unwrap();
+    })
+    .await;
+    c.converge().await;
+
+    for src in [
+        mp2.join("hub"),
+        mp2.join("hub2"),
+        mp2.clone(),
+        mp2.join("hub/models--org--a"),
+        mp2.join("hub2/models--org--b"),
+    ] {
+        let j = wait_job(&c, p.hf_import(opts(src.clone(), true, Some(mh.clone())))).await;
+        assert!(
+            j.error.is_some(),
+            "second-mount alias {} must be refused: {j:?}",
+            src.display()
+        );
+        assert_eq!(
+            lookup(&c, "/hub/models--org--a/blobs/etag-w").map(|a| a.size),
+            Some(100_000)
+        );
+        assert_eq!(
+            lookup(&c, "/hub/models--org--b/blobs/etag-w").map(|a| a.size),
+            Some(100_000)
+        );
+        assert_eq!(
+            read_path(&c, "/hub/private/x.bin").await,
+            b"private-only-copy"
+        );
+        let m1_c = mp1.clone();
+        assert!(
+            blk(move || m1_c.join("hub").symlink_metadata().unwrap().is_dir()).await,
+            "hub must stay a real directory after refusing {}",
+            src.display()
+        );
+    }
+}
+
+/// A second cluster mount placed INSIDE the source tree (`models--org--a/trees`)
+/// MUST be refused before touching any file; neither the cluster's private file
+/// nor the imported model nor the source tree may be mutated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_nested_mount_inside_source_tree() {
+    let c = ready(2).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u1 = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("cache");
+    let mp1 = mp.clone();
+    blk(move || write(&mp1.join("private/only.bin"), b"only copy")).await;
+
+    let r = simple_repo(&root.join("hub"), "models--org--a", &vec![9u8; 100_000]);
+    let inner = r.join("trees");
+    std::fs::create_dir_all(&inner).unwrap();
+    c.node(2)
+        .mount_at(&inner)
+        .expect("FUSE (/dev/fuse) required for nested mount test");
+    let _u2 = UnmountGuard(&c, 2);
+
+    let j = wait_job(&c, p.hf_import(opts(root.clone(), true, Some(mh.clone())))).await;
+    assert!(j.error.is_some(), "nested mount must be refused: {j:?}");
+    assert_eq!(read_path(&c, "/private/only.bin").await, b"only copy");
+    assert!(
+        root.join("hub/models--org--a/blobs/etag-w")
+            .symlink_metadata()
+            .unwrap()
+            .is_file()
+    );
+}
+
+/// Private folders, extra files inside a repo, and a repo downloaded
+/// concurrently during import MUST ALL survive untouched.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_preserves_unimported_private_folders_and_concurrent_downloads() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("cache");
+    let hub = root.join("hub");
+    let r = simple_repo(&hub, "models--org--a", &vec![9u8; 100_000]);
+    write(&hub.join("my-finetune/adapter.bin"), b"only copy");
+    write(&r.join("notes.txt"), b"only copy 2");
+
+    let (at, go) = hold_walk(&c, "fill_small_files");
+    let id = p.hf_import(opts(root.clone(), true, Some(mh)));
+    wait_held(at).await;
+    simple_repo(&hub, "models--org--late", b"downloaded during the import");
+    drop(go);
+
+    let j = wait_job(&c, id).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(hub.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(hub.join("my-finetune/adapter.bin")).unwrap(),
+        b"only copy"
+    );
+    assert_eq!(std::fs::read(r.join("notes.txt")).unwrap(), b"only copy 2");
+    assert_eq!(
+        std::fs::read(hub.join("models--org--late/blobs/etag-w")).unwrap(),
+        b"downloaded during the import"
+    );
+    assert!(lookup(&c, "/hub/models--org--late").is_none());
+    assert!(lookup(&c, "/hub/my-finetune").is_none());
+}
+
+/// Ordinary HF housekeeping, partial repeat, `.incomplete`, shared blobs beside
+/// private folders, and user files dropped into `trees/`, `.locks/`, `.no_exist/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_ordinary_cache_housekeeping_partial_repeat_incomplete_shared_private_and_user_files()
+{
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    // 1. Ordinary HF housekeeping files (+ `trees/c1.json`) are all freed cleanly.
+    for (name, extra, body) in [
+        (
+            "cachedir",
+            "CACHEDIR.TAG",
+            b"Signature: 8a477f597d28d172789f06886806bc55\n".as_slice(),
+        ),
+        ("locks", ".locks/models--org--a/etag-w.lock", b""),
+        (
+            "trees",
+            "models--org--a/trees/c1.json",
+            b"{\"format_version\":1}",
+        ),
+        ("no_exist", "models--org--a/.no_exist/c1/missing.json", b""),
+        ("marker", "blobs/.huggingface-shared-blobs", b""),
+    ] {
+        let root = base.join(format!("ord-{name}"));
+        let hub = root.join("hub");
+        simple_repo(&hub, "models--org--a", &vec![9u8; 100_000]);
+        write(&hub.join(extra), body);
+        let j = wait_job(&c, p.hf_import(opts(root.clone(), true, Some(mh.clone())))).await;
+        assert_eq!(j.error, None, "ordinary {name}: {j:?}");
+        assert_eq!(
+            ls_names(&root),
+            vec![format!("hub -> {}", mh.display())],
+            "ordinary {name}: old cache must be completely freed"
+        );
+    }
+
+    // 2. Partial move of one repo, then whole cache, then 3rd run refused.
+    let part = base.join("partial");
+    let part_hub = part.join("hub");
+    let a = simple_repo(&part_hub, "models--org--a", &vec![9u8; 100_000]);
+    simple_repo(&part_hub, "models--org--b", &vec![8u8; 100_000]);
+    let j = wait_job(&c, p.hf_import(opts(a.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(a.symlink_metadata().unwrap().file_type().is_symlink());
+    let j = wait_job(&c, p.hf_import(opts(part.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert_eq!(ls_names(&part), vec![format!("hub -> {}", mh.display())]);
+    let j = wait_job(&c, p.hf_import(opts(part.clone(), true, Some(mh.clone())))).await;
+    assert!(
+        j.error.is_some(),
+        "3rd run on already-moved cache must refuse: {j:?}"
+    );
+
+    // 3. One `.incomplete` file in one of two repos: clean repo moves, other stays in place.
+    let inc = base.join("incomplete-one");
+    let inc_a = simple_repo(&inc.join("hub"), "models--org--a", &vec![9u8; 100_000]);
+    let inc_b = simple_repo(&inc.join("hub"), "models--org--b", &vec![8u8; 100_000]);
+    write(&inc_b.join("blobs/zzz.incomplete"), b"half");
+    let j = wait_job(&c, p.hf_import(opts(inc.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(
+        inc_a.symlink_metadata().unwrap().file_type().is_symlink(),
+        "clean repo `a` should be freed even though `b` has .incomplete"
+    );
+    assert!(inc_b.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(inc_b.join("blobs/zzz.incomplete")).unwrap(),
+        b"half"
+    );
+    assert!(
+        j.notes.iter().any(|n| n.contains("zzz.incomplete")),
+        "{:?}",
+        j.notes
+    );
+
+    // 4. Shared blobs beside a private folder: note names leftover `hub/blobs`.
+    let sp = base.join("shared-private");
+    fake_cache(&sp);
+    write(&sp.join("hub/my-finetune/a.bin"), b"mine");
+    let j = wait_job(&c, p.hf_import(opts(sp.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(
+        sp.join("hub/datasets--org--new")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(sp.join("hub/my-finetune/a.bin")).unwrap(),
+        b"mine"
+    );
+    assert!(
+        j.notes.iter().any(|n| n.contains("shared blobs left")),
+        "{:?}",
+        j.notes
+    );
+
+    // 5. User files in `trees/`, `.locks/`, `.no_exist/` are NOT treated as housekeeping.
+    for (tag, rel, body) in [
+        (
+            "trees-txt",
+            "models--org--a/trees/my-notes.txt",
+            b"only copy".as_slice(),
+        ),
+        ("locks-nonempty", ".locks/models--org--a/a.lock", b"secret"),
+        (
+            "noexist-nonempty",
+            "models--org--a/.no_exist/c1/secret.bin",
+            b"secret",
+        ),
+    ] {
+        let dir = base.join(format!("user-{tag}"));
+        let hub = dir.join("hub");
+        simple_repo(&hub, "models--org--a", &vec![9u8; 100_000]);
+        write(&hub.join(rel), body);
+        let j = wait_job(&c, p.hf_import(opts(dir.clone(), true, Some(mh.clone())))).await;
+        assert_eq!(j.error, None, "{tag}: {j:?}");
+        assert_eq!(
+            std::fs::read(hub.join(rel)).unwrap(),
+            body,
+            "{tag}: user file {rel} must survive untouched"
+        );
+    }
+}
+
+/// Zero-checksum adoption + `--move` contract:
+/// - When a file is ALREADY in SparkNest (held on `n2`, same name+size),
+///   running `hf import --move` on `n1` adopts cleanly and replaces/deletes
+///   the source (works both same-filesystem and cross-filesystem, and tolerates
+///   trailing newlines in `refs/main`).
+/// - When a source blob has a DIFFERENT size from the cluster's existing blob,
+///   import fails cleanly with ZERO source mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_already_in_cluster_deletes_source_and_size_mismatch_refuses() {
+    let c = ready(2).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+    let p = c.node(1).placer.clone();
+
+    // Seed on node 2 first.
+    let s1 = base.join("n2-seed/hub");
+    let payload = vec![0x42u8; 2 << 20];
+    simple_repo(&s1, "models--org--already", &payload);
+    let j2 = c.node(2).placer.hf_import(offline(s1));
+    c.eventually("n2 import", Duration::from_secs(30), |c| {
+        c.node(2).placer.job(j2).is_some_and(|j| j.finished)
+    })
+    .await;
+    assert_eq!(c.node(2).placer.job(j2).unwrap().error, None);
+    c.converge().await;
+    assert_eq!(
+        live_stores(&c, "/hub/models--org--already/blobs/etag-w"),
+        vec![2]
+    );
+
+    // 1. Node 1 runs `--move` on a duplicate cache (including trailing `\n` in refs/main):
+    //    adopts by name+size, verifies live replica + nlink >= 2, replaces with symlink.
+    let dup = base.join("n1-dup");
+    let dup_hub = dup.join("hub");
+    let dr = simple_repo(&dup_hub, "models--org--already", &payload);
+    write(&dr.join("refs/main"), b"c1\n");
+    let j = wait_job(&c, p.hf_import(opts(dup.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "already-in-cluster move must succeed: {j:?}");
+    assert!(dup_hub.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(ls_names(&dup), vec![format!("hub -> {}", mh.display())]);
+    assert_eq!(
+        read_path(&c, "/hub/models--org--already/snapshots/c1/w.bin").await,
+        payload
+    );
+
+    // 2. Size mismatch refuses cleanly with ZERO source mutation.
+    let bad = base.join("size-mismatch");
+    let bad_hub = bad.join("hub");
+    simple_repo(&bad_hub, "models--org--already", b"shorter");
+    let j = wait_job(&c, p.hf_import(opts(bad.clone(), true, Some(mh.clone())))).await;
+    assert!(j.error.is_some(), "size mismatch must refuse --move: {j:?}");
+    assert!(bad_hub.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(bad_hub.join("models--org--already/blobs/etag-w")).unwrap(),
+        b"shorter"
+    );
+
+    // 3. Cross-filesystem duplicate when cluster already holds the file:
+    //    `adopt_local` skips (EXDEV), live replica exists on cluster -> `--move` frees source!
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(shm).unwrap().dev() != std::fs::metadata(c.state_dir(1)).unwrap().dev()
+        {
+            let t = tempfile::tempdir_in(shm).unwrap();
+            let shm_hub = t.path().join("hub");
+            simple_repo(&shm_hub, "models--org--already", &payload);
+            let j = wait_job(&c, p.hf_import(opts(shm_hub.clone(), true, Some(mh)))).await;
+            assert_eq!(
+                j.error, None,
+                "cross-fs duplicate already in cluster should move cleanly: {j:?}"
+            );
+            assert!(shm_hub.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+    }
+}
+
+/// Concurrent in-place write to a cross-device source blob during import —
+/// BOTH when `mtime` advances AND when `mtime` is restored (`rsync --inplace -t`)
+/// — MUST be caught by metadata fingerprint (`mtime`/`ctime`) with ZERO source
+/// deletion and ZERO file-content hashing.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_catches_concurrent_source_mutation_with_and_without_restored_mtime() {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        return;
+    }
+    for keep_mtime in [false, true] {
+        let c = ready(1).await;
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(shm).unwrap().dev() == std::fs::metadata(c.state_dir(1)).unwrap().dev()
+        {
+            return;
+        }
+        let mp = c
+            .mount(1)
+            .expect("FUSE (/dev/fuse) required for hf import --move tests");
+        let _u = UnmountGuard(&c, 1);
+        let mh = mp.join("hub");
+        let p = c.node(1).placer.clone();
+        let t = tempfile::tempdir_in(shm).unwrap();
+        let hub = t.path().join("hub");
+        let r = simple_repo(&hub, "models--org--a", b"version-1");
+        let blob = r.join("blobs/etag-w");
+        let orig_mt = std::fs::metadata(&blob).unwrap().modified().unwrap();
+
+        let (at, go) = hold_walk(&c, "fill_small_files");
+        let id = p.hf_import(opts(hub.clone(), true, Some(mh)));
+        wait_held(at).await;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&blob).unwrap();
+            f.write_all(b"version-2").unwrap();
+            if keep_mtime {
+                f.set_modified(orig_mt).unwrap();
+            }
+        }
+        drop(go);
+
+        let j = wait_job(&c, id).await;
+        assert!(
+            j.error.is_some(),
+            "keep_mtime={keep_mtime}: concurrent source overwrite MUST fail: {j:?}"
+        );
+        assert!(hub.symlink_metadata().unwrap().is_dir());
+        assert_eq!(
+            std::fs::read(&blob).unwrap(),
+            b"version-2",
+            "keep_mtime={keep_mtime}: new source bytes must survive untouched"
+        );
+    }
+}
+
+/// Unreadable subdir (`chmod 000`), unremovable subdir (`chmod 555`), and
+/// hardlinked blobs + external hardlinks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_handles_unreadable_subdir_unremovable_dir_and_hardlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    // 1. Unreadable subdir fails closed without mutating anything.
+    let unread = base.join("unread/hub");
+    let ur = simple_repo(&unread, "models--org--u", b"uuu");
+    write(&ur.join("snapshots/c1/sub/secret.bin"), b"only copy");
+    std::fs::set_permissions(
+        ur.join("snapshots/c1/sub"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let j = wait_job(
+        &c,
+        p.hf_import(opts(unread.clone(), true, Some(mh.clone()))),
+    )
+    .await;
+    std::fs::set_permissions(
+        ur.join("snapshots/c1/sub"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(j.error.is_some(), "unreadable subdir must refuse: {j:?}");
+    assert!(unread.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(ur.join("snapshots/c1/sub/secret.bin")).unwrap(),
+        b"only copy"
+    );
+
+    // 2. Unremovable `blobs/` dir (0o555) reports exact aside path in notes & error.
+    let unrem = base.join("unrem");
+    let unrem_hub = unrem.join("hub");
+    let rr = simple_repo(&unrem_hub, "models--org--ro", &vec![9u8; 64_000]);
+    std::fs::set_permissions(rr.join("blobs"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let j = wait_job(&c, p.hf_import(opts(unrem.clone(), true, Some(mh.clone())))).await;
+    let aside_path = std::fs::read_dir(&unrem)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".hub.sparknest-moved-")
+        })
+        .map(|e| e.path())
+        .expect("set-aside directory must remain when blobs is 0o555");
+    std::fs::set_permissions(
+        aside_path.join("models--org--ro/blobs"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let aside_s = aside_path.display().to_string();
+    assert!(
+        j.error.as_deref().is_some_and(|e| e.contains(&aside_s)),
+        "error must name aside path {aside_s}: {j:?}"
+    );
+    assert!(
+        j.notes.iter().any(|n| n.contains(&aside_s)),
+        "notes must name aside path {aside_s}: {:?}",
+        j.notes
+    );
+    assert_eq!(
+        std::fs::read(aside_path.join("models--org--ro/blobs/etag-w")).unwrap(),
+        vec![9u8; 64_000]
+    );
+
+    // 3. Hardlinked blobs move cleanly while external hardlink `outside.bin` survives.
+    let hl = base.join("hardlinks/hub");
+    let hr = simple_repo(&hl, "models--org--h", b"hhhh");
+    std::fs::hard_link(hr.join("blobs/etag-w"), hr.join("blobs/etag-x")).unwrap();
+    let outside = base.join("outside.bin");
+    std::fs::hard_link(hr.join("blobs/etag-w"), &outside).unwrap();
+    symlink("../../blobs/etag-x", hr.join("snapshots/c1/x.bin")).unwrap();
+    let j = wait_job(&c, p.hf_import(opts(hl.clone(), true, Some(mh)))).await;
+    assert_eq!(j.error, None, "hardlinked blobs must move cleanly: {j:?}");
+    assert!(hl.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"hhhh");
+    for f in ["w.bin", "x.bin"] {
+        assert_eq!(
+            read_path(&c, &format!("/hub/models--org--h/snapshots/c1/{f}")).await,
+            b"hhhh"
+        );
+    }
+}
+
+/// `--archive --move`, `--spread --move`, and plain non-`--move` copy from mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_archive_spread_and_copy_from_mount_without_move() {
+    let c = ready(3).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    // 1. Archive `--move` on the archive's disk.
+    let disk = base.join("scratch-disk");
+    let archive = disk.join("sparknest");
+    std::fs::create_dir_all(&archive).unwrap();
+    p.add_store("scratch", archive.to_str().unwrap(), &["n1".into()])
+        .await
+        .unwrap();
+    p.stores().await.unwrap();
+    let arch_src = fake_cache(&disk.join("hf"));
+    std::fs::remove_file(arch_src.join("hub/models--org--old/blobs/etag-unused")).unwrap();
+    let mut o = opts(arch_src.clone(), true, Some(mh.clone()));
+    o.archive = Some("scratch".into());
+    let j = wait_job(&c, p.hf_import(o)).await;
+    assert_eq!(j.error, None, "archive --move: {j:?}");
+    assert!(
+        arch_src
+            .join("hub")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        read_path(&c, "/hub/models--org--old/snapshots/c1/model.bin").await,
+        vec![3u8; 3 << 20]
+    );
+
+    // 2. Spread `--move` across 3 nodes.
+    let sp_root = base.join("hf-spread-move");
+    let sp_m = sp_root.join("hub/models--org--spreadmv");
+    std::fs::create_dir_all(sp_m.join("snapshots/c1")).unwrap();
+    for i in 0..6u8 {
+        write(
+            &sp_m.join(format!("blobs/etag-{i}")),
+            &vec![i + 1; 512 << 10],
+        );
+        symlink(
+            format!("../../blobs/etag-{i}"),
+            sp_m.join(format!("snapshots/c1/shard-{i}.bin")),
+        )
+        .unwrap();
+    }
+    write(&sp_m.join("refs/main"), b"c1");
+    let mut so = opts(sp_root.clone(), true, Some(mh.clone()));
+    so.spread = true;
+    let j = wait_job(&c, p.hf_import(so)).await;
+    assert_eq!(j.error, None, "spread --move: {j:?}");
+    assert!(
+        sp_root
+            .join("hub")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        read_path(&c, "/hub/models--org--spreadmv/snapshots/c1/shard-0.bin").await,
+        vec![1u8; 512 << 10]
+    );
+
+    // 3. Non-`--move` copy from inside the mount outside the hub still works.
+    let st = mp.join("staging");
+    let s_c = st.clone();
+    blk(move || {
+        simple_repo(&s_c, "models--org--staged", b"staged-bytes");
+    })
+    .await;
+    let j = wait_job(&c, p.hf_import(opts(st, false, Some(mh)))).await;
+    assert_eq!(j.error, None, "copy-from-mount without --move: {j:?}");
+    assert_eq!(
+        read_path(&c, "/hub/models--org--staged/snapshots/c1/w.bin").await,
+        b"staged-bytes"
+    );
+}
+
+/// ZERO source mutation on partial failure OR cancel with `--move` (including
+/// right before the final spread handoff).
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_zero_source_mutation_on_partial_failure_and_cancel() {
+    let c = ready(3).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    // 1. Partial failure (1 of 2 repos fails placement) -> ZERO source mutation on EITHER repo.
+    let part = base.join("partial-move");
+    let part_hub = part.join("hub");
+    let bad_body = vec![7u8; 1 << 20];
+    let bad_sha = sha(&bad_body);
+    relink(&c, &bad_sha, "../../blobs/00/gone").await;
+    staged_revision(&part_hub, "c1", "main", &[("a.bin", &bad_body)]);
+    let good = simple_repo(&part_hub, "datasets--org--good", &vec![4u8; 1 << 20]);
+    let j = wait_job(&c, p.hf_import(opts(part.clone(), true, Some(mh.clone())))).await;
+    assert!(j.error.is_some(), "partial failure must fail job: {j:?}");
+    assert!(part_hub.symlink_metadata().unwrap().is_dir());
+    assert!(
+        good.symlink_metadata().unwrap().is_dir(),
+        "clean sibling repo MUST stay untouched when any repo fails"
+    );
+    assert!(
+        part_hub
+            .join("models--org--m")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert!(
+        j.notes.iter().all(|n| !n.contains(", moved")),
+        "no repo may report moved on partial failure: {:?}",
+        j.notes
+    );
+
+    // 2. Cancelled `--spread --move` during `before_final_handoff` -> ZERO source mutation.
+    let sp = base.join("spread-move-cancel");
+    let sp_m = sp.join("hub/models--org--bigcancel");
+    std::fs::create_dir_all(sp_m.join("snapshots/c1")).unwrap();
+    for i in 0..8u8 {
+        write(
+            &sp_m.join(format!("blobs/etag-{i}")),
+            &vec![i; (512 << 10) + i as usize],
+        );
+        symlink(
+            format!("../../blobs/etag-{i}"),
+            sp_m.join(format!("snapshots/c1/shard-{i}.bin")),
+        )
+        .unwrap();
+    }
+    write(&sp_m.join("refs/main"), b"c1");
+
+    let (at_spread, go_spread) = hold_walk(&c, "small_kept");
+    let (handoff_tx, at_handoff) = mpsc::channel();
+    *p.before_final_handoff.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = handoff_tx.send(());
+    }));
+    let mut so = opts(sp.clone(), true, Some(mh.clone()));
+    so.spread = true;
+    let id = p.hf_import(so);
+    wait_held(at_handoff).await;
+    wait_held(at_spread).await;
+    p.cancel_job(id).await.unwrap();
+    drop(go_spread);
+
+    let j = wait_job(&c, id).await;
+    assert!(j.cancelled, "{j:?}");
+    let err = j.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("cancelled") && err.contains("sources untouched"),
+        "{j:?}"
+    );
+    assert!(sp.join("hub").symlink_metadata().unwrap().is_dir());
+    assert!(sp_m.symlink_metadata().unwrap().is_dir());
+    assert_eq!(ls_names(&sp), vec!["hub"]);
+
+    // 3. Cancelled multi-repo `--move` between repos -> ZERO source mutation.
+    let mc = base.join("multi-move-cancel");
+    let mc_hub = mc.join("hub");
+    simple_repo(&mc_hub, "datasets--org--c1", &vec![2u8; 512 << 10]);
+    simple_repo(&mc_hub, "models--org--c2", &vec![3u8; 512 << 10]);
+    let (at, go_on) = hold_walk(&c, "fill_small_files");
+    let id = p.hf_import(opts(mc.clone(), true, Some(mh)));
+    wait_held(at).await;
+    p.cancel_job(id).await.unwrap();
+    drop(go_on);
+
+    let j = wait_job(&c, id).await;
+    assert!(j.cancelled, "{j:?}");
+    let err = j.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("cancelled") && err.contains("sources untouched"),
+        "{j:?}"
+    );
+    assert!(mc_hub.symlink_metadata().unwrap().is_dir());
+    assert!(
+        mc_hub
+            .join("datasets--org--c1")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert!(
+        mc_hub
+            .join("models--org--c2")
+            .symlink_metadata()
+            .unwrap()
+            .is_dir()
+    );
+}
+
+/// Blob-symlink escape into store/mount is refused fail-closed, and 0-byte
+/// blobs verify and move cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_blob_symlink_into_store_or_mount_and_handles_empty_blob() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    let seed = base.join("escape-seed/hub");
+    simple_repo(&seed, "models--org--seed", b"seed-bytes");
+    assert_eq!(
+        wait_job(&c, p.hf_import(opts(seed, false, Some(mh.clone()))))
+            .await
+            .error,
+        None
+    );
+
+    for (tag, target) in [
+        ("mount", mh.join("models--org--seed/blobs/etag-w")),
+        ("state", c.state_dir(1).join("meta.sqlite")),
+    ] {
+        let esc = base.join(format!("escape-{tag}/hub"));
+        let r = esc.join("models--org--esc");
+        std::fs::create_dir_all(r.join("blobs")).unwrap();
+        std::fs::create_dir_all(r.join("snapshots/c1")).unwrap();
+        symlink(&target, r.join("blobs/etag-esc")).unwrap();
+        symlink("../../blobs/etag-esc", r.join("snapshots/c1/w.bin")).unwrap();
+        write(&r.join("refs/main"), b"c1");
+
+        let j = wait_job(&c, p.hf_import(opts(esc.clone(), true, Some(mh.clone())))).await;
+        assert!(
+            j.error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing import --move")),
+            "blob symlink into {tag} must be refused: {j:?}"
+        );
+        assert!(esc.symlink_metadata().unwrap().is_dir());
+    }
+
+    let empty_root = base.join("empty-blob");
+    let empty_hub = empty_root.join("hub");
+    simple_repo(&empty_hub, "models--org--empty", b"");
+    let j = wait_job(
+        &c,
+        p.hf_import(opts(empty_root.clone(), true, Some(mh.clone()))),
+    )
+    .await;
+    assert_eq!(j.error, None, "0-byte blob move: {j:?}");
+    assert!(
+        empty_hub
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        read_path(&c, "/hub/models--org--empty/snapshots/c1/w.bin").await,
+        b""
+    );
+}
+
+/// When a verified repo's blob/snapshot disappears from the cluster:
+/// - Right before swap (`before_move_swap`): refused with ZERO swap and ZERO
+///   source mutation.
+/// - Right after `rename_exchange` and before unlinks (`before_move_unlink`):
+///   caught before any unlink and restored intact via `swap_back`.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_refuses_when_cluster_blob_disappears_before_swap_or_before_unlink() {
+    for after_swap in [false, true] {
+        let c = ready(1).await;
+        let mp = c
+            .mount(1)
+            .expect("FUSE (/dev/fuse) required for hf import --move tests");
+        let _u = UnmountGuard(&c, 1);
+        let mh = mp.join("hub");
+        let base = c.state_dir(1).parent().unwrap().to_path_buf();
+        let hub = base.join("livecheck/hub");
+        simple_repo(&hub, "models--org--a", b"small and only");
+        simple_repo(&hub, "models--org--b", b"second repo bytes");
+
+        let (at_tx, at_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let hook_fn: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = at_tx.send(());
+            let _ = go_rx.recv();
+        });
+        if after_swap {
+            nest_place::hfimport::set_before_move_unlink_for_test(&c.node(1).vfs, Some(hook_fn));
+        } else {
+            nest_place::hfimport::set_before_move_swap_for_test(&c.node(1).vfs, Some(hook_fn));
+        }
+
+        let p = c.node(1).placer.clone();
+        let id = p.hf_import(opts(hub.clone(), true, Some(mh)));
+        wait_held(at_rx).await;
+
+        for (d, n) in [("snapshots/c1", "w.bin"), ("blobs", "etag-w")] {
+            let dir = dir_id(&c, &format!("/hub/models--org--a/{d}")).await;
+            c.node(1).vfs.unlink(dir, n.as_bytes()).await.unwrap();
+        }
+        let _ = go_tx.send(());
+
+        let j = wait_job(&c, id).await;
+        assert!(
+            j.error
+                .as_deref()
+                .is_some_and(|e| e.contains("disappeared from the cluster")),
+            "after_swap={after_swap}: expected cluster disappearance refusal: {j:?}"
+        );
+        assert!(
+            hub.symlink_metadata().unwrap().is_dir(),
+            "after_swap={after_swap}: source hub must remain (or be restored as) a real dir"
+        );
+        assert_eq!(
+            std::fs::read(hub.join("models--org--a/blobs/etag-w")).unwrap(),
+            b"small and only",
+            "after_swap={after_swap}: source blob must remain intact"
+        );
+        assert_eq!(
+            std::fs::read(hub.join("models--org--b/blobs/etag-w")).unwrap(),
+            b"second repo bytes"
+        );
+    }
+}
+
+/// `--move` must durably commit Raft metadata via `Vfs::sync_metadata()` before
+/// mutating any source, and fail closed with ZERO source mutation on error.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_requires_durable_sync_metadata_and_fails_closed_on_error() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let p = c.node(1).placer.clone();
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+
+    let ok_root = base.join("sync-ok");
+    simple_repo(&ok_root.join("hub"), "models--org--sync1", b"durable-ok");
+    assert_eq!(
+        wait_job(
+            &c,
+            p.hf_import(opts(ok_root.clone(), false, Some(mh.clone()))),
+        )
+        .await
+        .error,
+        None
+    );
+    let before = nest_place::hfimport::sync_metadata_calls_for_test(&c.node(1).vfs);
+    let j = wait_job(
+        &c,
+        p.hf_import(opts(ok_root.clone(), true, Some(mh.clone()))),
+    )
+    .await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert_eq!(
+        nest_place::hfimport::sync_metadata_calls_for_test(&c.node(1).vfs),
+        before + 1,
+        "clean --move must call vfs.sync_metadata() after verification"
+    );
+    assert!(
+        ok_root
+            .join("hub")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let fail_root = base.join("sync-fail");
+    let fail_hub = fail_root.join("hub");
+    simple_repo(&fail_hub, "models--org--sync2", b"must-not-delete");
+    assert_eq!(
+        wait_job(
+            &c,
+            p.hf_import(opts(fail_root.clone(), false, Some(mh.clone()))),
+        )
+        .await
+        .error,
+        None
+    );
+    nest_place::hfimport::set_fail_sync_metadata_for_test(&c.node(1).vfs, true);
+    let j = wait_job(
+        &c,
+        p.hf_import(opts(fail_root.clone(), true, Some(mh.clone()))),
+    )
+    .await;
+    nest_place::hfimport::set_fail_sync_metadata_for_test(&c.node(1).vfs, false);
+    assert!(
+        j.error
+            .as_deref()
+            .is_some_and(|e| e.contains("syncing metadata before move")),
+        "sync_metadata failure must fail closed: {j:?}"
+    );
+    assert!(fail_hub.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(fail_hub.join("models--org--sync2/blobs/etag-w")).unwrap(),
+        b"must-not-delete"
+    );
+
+    let j = wait_job(&c, p.hf_import(opts(fail_root.clone(), true, Some(mh)))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(
+        fail_hub
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// Dedicated canary-only alias test where FUSE-magic checks are bypassed
+/// (simulating an NFS/SMB re-export of the cluster mount with distinct path
+/// and distinct `st_dev`), proving BOTH the target-side canary AND the
+/// source-side canary independently catch every alias shape while leaving
+/// zero leftover canaries.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_canary_only_alias_detection_catches_every_alias_independently() {
+    let c = ready(2).await;
+    let mp1 = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u1 = UnmountGuard(&c, 1);
+    let mp2 = c
+        .mount(2)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u2 = UnmountGuard(&c, 2);
+    let mh1 = mp1.join("hub");
+    let p = c.node(1).placer.clone();
+    let root = c.state_dir(1).parent().unwrap().join("canary-seed");
+    simple_repo(&root.join("hub"), "models--org--a", b"model-a");
+    simple_repo(&root.join("hub"), "models--org--b", b"model-b");
+    let j = wait_job(&c, p.hf_import(opts(root, false, Some(mh1.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+
+    let m1_c = mp1.clone();
+    blk(move || {
+        symlink("hub", m1_c.join("hub2")).unwrap();
+    })
+    .await;
+    c.converge().await;
+
+    let cases = [
+        ("same-hub-via-mp2", mp2.join("hub"), mh1.clone(), true),
+        ("mount-root-ancestor", mp2.clone(), mh1.clone(), true),
+        (
+            "nested-repo-under-hub",
+            mp2.join("hub/models--org--a"),
+            mh1.clone(),
+            true,
+        ),
+        (
+            "single-repo-via-mp2",
+            mp2.join("hub/models--org--a"),
+            mh1.join("models--org--a"),
+            false,
+        ),
+        (
+            "single-repo-via-cluster-symlink",
+            mp2.join("hub2/models--org--b"),
+            mh1.join("models--org--b"),
+            false,
+        ),
+    ];
+
+    for (label, src, target, whole) in cases {
+        // 1. Control: with BOTH canary checks disabled, NONE of the other
+        //    checks catch these aliases (proving ONLY the canary refuses them).
+        {
+            let vfs = c.node(1).vfs.clone();
+            let (s, t, mh, mr) = (src.clone(), target.clone(), mh1.clone(), mp1.clone());
+            blk(move || {
+                nest_place::hfimport::probe_canary_alias_only_for_test(
+                    &s,
+                    &t,
+                    &mh,
+                    Some(&mr),
+                    whole,
+                    vfs,
+                    "/hub".into(),
+                    false,
+                    false,
+                    None,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                panic!("case={label}: control with canaries disabled should pass, got: {e}")
+            });
+        }
+
+        // 2. Target-side canary ONLY (after syncing n2's Raft replica): catches every alias.
+        {
+            let vfs = c.node(1).vfs.clone();
+            let n2_meta = c.node(2).meta.clone();
+            let rt = tokio::runtime::Handle::current();
+            let sync_n2: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let _ = rt.block_on(n2_meta.barrier());
+            });
+            let (s, t, mh, mr) = (src.clone(), target.clone(), mh1.clone(), mp1.clone());
+            let err = blk(move || {
+                nest_place::hfimport::probe_canary_alias_only_for_test(
+                    &s,
+                    &t,
+                    &mh,
+                    Some(&mr),
+                    whole,
+                    vfs,
+                    "/hub".into(),
+                    true,
+                    false,
+                    Some(sync_n2),
+                )
+            })
+            .await
+            .expect_err(&format!(
+                "case={label}: target-side canary MUST catch alias"
+            ))
+            .to_string();
+            assert!(
+                err.contains("canary") && !err.contains("source canary"),
+                "case={label}: target-side canary should catch alias, got: {err}"
+            );
+        }
+
+        // 3. Source-side canary ONLY: catches every alias independently.
+        {
+            let vfs = c.node(1).vfs.clone();
+            let (s, t, mh, mr) = (src.clone(), target.clone(), mh1.clone(), mp1.clone());
+            let err = blk(move || {
+                nest_place::hfimport::probe_canary_alias_only_for_test(
+                    &s,
+                    &t,
+                    &mh,
+                    Some(&mr),
+                    whole,
+                    vfs,
+                    "/hub".into(),
+                    false,
+                    true,
+                    None,
+                )
+            })
+            .await
+            .expect_err(&format!(
+                "case={label}: source-side canary MUST catch alias independently"
+            ))
+            .to_string();
+            assert!(
+                err.contains("source canary"),
+                "case={label}: source-side canary should catch alias independently, got: {err}"
+            );
+        }
+
+        // 4. Both canaries enabled (production configuration): catches every alias.
+        {
+            let vfs = c.node(1).vfs.clone();
+            let (s, t, mh, mr) = (src.clone(), target.clone(), mh1.clone(), mp1.clone());
+            let err = blk(move || {
+                nest_place::hfimport::probe_canary_alias_only_for_test(
+                    &s,
+                    &t,
+                    &mh,
+                    Some(&mr),
+                    whole,
+                    vfs,
+                    "/hub".into(),
+                    true,
+                    true,
+                    None,
+                )
+            })
+            .await
+            .expect_err(&format!(
+                "case={label}: bidirectional canary MUST catch alias"
+            ))
+            .to_string();
+            assert!(err.contains("canary"), "case={label}: {err}");
+        }
+    }
+
+    // Disjoint external directory succeeds cleanly and leaves zero canaries anywhere.
+    let ext = c.state_dir(1).parent().unwrap().join("canary-ext/hub");
+    std::fs::create_dir_all(&ext).unwrap();
+    let vfs = c.node(1).vfs.clone();
+    let (e_c, mh_c, mr_c) = (ext.clone(), mh1.clone(), mp1.clone());
+    blk(move || {
+        nest_place::hfimport::probe_canary_alias_only_for_test(
+            &e_c,
+            &mh_c,
+            &mh_c,
+            Some(&mr_c),
+            true,
+            vfs,
+            "/hub".into(),
+            true,
+            true,
+            None,
+        )
+    })
+    .await
+    .expect("disjoint dir must pass canary probe");
+
+    let check_dirs = vec![
+        ext.clone(),
+        ext.parent().unwrap().to_path_buf(),
+        mp1.clone(),
+        mh1.clone(),
+        mp2.clone(),
+    ];
+    blk(move || {
+        for d in check_dirs {
+            let leftover: Vec<_> = std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains("canary"))
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "leftover canary in {}: {leftover:?}",
+                d.display()
+            );
+        }
+    })
+    .await;
+}
+
+/// Crash recovery: leftover `.sparknest-moved-*` aside path is surfaced on
+/// refusal, stale canary symlinks from killed runs are cleaned up, and regular
+/// files with canary-like names are preserved untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_crash_recovery_names_leftover_aside_and_reaps_stale_canaries() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+    let p = c.node(1).placer.clone();
+
+    // 1. Simulated kill right after `rename_exchange`.
+    let k1 = base.join("k1");
+    let hub1 = k1.join("hub");
+    simple_repo(&hub1, "models--org--a", b"abc");
+    assert_eq!(
+        wait_job(&c, p.hf_import(opts(hub1.clone(), false, Some(mh.clone()))))
+            .await
+            .error,
+        None
+    );
+    let aside1 = k1.join(".hub.sparknest-moved-1");
+    std::fs::rename(&hub1, &aside1).unwrap();
+    symlink(&mh, &hub1).unwrap();
+    let aside_s = aside1.display().to_string();
+    for retry_src in [hub1.clone(), k1.clone()] {
+        let j = wait_job(
+            &c,
+            p.hf_import(opts(retry_src.clone(), true, Some(mh.clone()))),
+        )
+        .await;
+        assert!(
+            j.error.as_deref().is_some_and(|e| e.contains(&aside_s)),
+            "retry on {} must name leftover aside {aside_s}: {j:?}",
+            retry_src.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read(aside1.join("models--org--a/blobs/etag-w")).unwrap(),
+        b"abc"
+    );
+
+    // 2. Simulated kill during canary probe leaves stale canary symlinks -> next `--move` succeeds.
+    let k2 = base.join("k2");
+    let hub2 = k2.join("hub");
+    let r2 = simple_repo(&hub2, "models--org--a", b"abc");
+    symlink("tok", hub2.join(".sparknest-src-canary-1-00")).unwrap();
+    symlink("tok", r2.join(".sparknest-src-canary-1-01")).unwrap();
+    let j = wait_job(&c, p.hf_import(opts(hub2.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(
+        j.error, None,
+        "stale canary symlinks must not block move: {j:?}"
+    );
+    assert!(hub2.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(ls_names(&k2), vec![format!("hub -> {}", mh.display())]);
+
+    // 3. Regular file with canary-like name is NEVER deleted as a stale canary.
+    let k3 = base.join("k3");
+    let hub3 = k3.join("hub");
+    simple_repo(&hub3, "models--org--a", b"abc");
+    write(&hub3.join(".sparknest-src-canary-1-00"), b"real user file");
+    let j = wait_job(&c, p.hf_import(opts(hub3.clone(), true, Some(mh)))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(hub3.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(hub3.join(".sparknest-src-canary-1-00")).unwrap(),
+        b"real user file"
+    );
+}
+
+/// `trees/*.json` is imported as an independent small copy (NEVER hard-linked
+/// with `seal: false`), so mutating the hub's `trees/*.json` NEVER mutates the
+/// user's source file; `trees/*.json` size mismatches fail safely; and
+/// `blobs/xx/<xet>.refs` sidecars are verified before cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_verifies_trees_json_copy_isolation_and_shared_refs_before_cleanup() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+    let p = c.node(1).placer.clone();
+
+    // 1. Plain (non-`--move`) import copies `trees/c1.json` independently:
+    //    mutating the hub's `trees/c1.json` through the mount MUST NOT mutate
+    //    the user's source `trees/c1.json`!
+    let iso = base.join("tree-iso");
+    let iso_hub = iso.join("hub");
+    let iso_r = simple_repo(&iso_hub, "models--org--treeiso", b"tree-iso-body");
+    let src_tree = iso_r.join("trees/c1.json");
+    write(&src_tree, b"{\"format_version\":1,\"v\":1}");
+    let j = wait_job(&c, p.hf_import(opts(iso.clone(), false, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert_eq!(
+        read_path(&c, "/hub/models--org--treeiso/trees/c1.json").await,
+        b"{\"format_version\":1,\"v\":1}"
+    );
+    // Overwrite `/hub/models--org--treeiso/trees/c1.json` on the mount!
+    let hub_tree = mh.join("models--org--treeiso/trees/c1.json");
+    blk(move || {
+        std::fs::write(
+            &hub_tree,
+            b"{\"format_version\":1,\"v\":999,\"mutated\":true}",
+        )
+        .unwrap();
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(&src_tree).unwrap(),
+        b"{\"format_version\":1,\"v\":1}",
+        "mutating hub trees/c1.json MUST NOT mutate the user's source file!"
+    );
+
+    // 2. `--move` imports `trees/c1.json`, verifies it, and frees cleanly.
+    let t1 = base.join("tree-ok");
+    let hub1 = t1.join("hub");
+    let r1 = simple_repo(&hub1, "models--org--tree", b"tree-model-body");
+    write(&r1.join("trees/c1.json"), b"{\"format_version\":1,\"v\":1}");
+    let j = wait_job(&c, p.hf_import(opts(t1.clone(), true, Some(mh.clone())))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(hub1.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        read_path(&c, "/hub/models--org--tree/trees/c1.json").await,
+        b"{\"format_version\":1,\"v\":1}"
+    );
+
+    // 3. A second cache with a DIFFERENT-SIZED `trees/c1.json` fails
+    //    verification and preserves the source `trees/c1.json` untouched.
+    let t2 = base.join("tree-diff-size");
+    let hub2 = t2.join("hub");
+    let r2 = simple_repo(&hub2, "models--org--tree", b"tree-model-body");
+    write(
+        &r2.join("trees/c1.json"),
+        b"{\"format_version\":1,\"v\":2,\"extra\":true}",
+    );
+    let j = wait_job(&c, p.hf_import(opts(t2.clone(), true, Some(mh.clone())))).await;
+    assert!(
+        j.error
+            .as_deref()
+            .is_some_and(|e| e.contains("trees/c1.json") && e.contains("size mismatch")),
+        "different-sized trees/c1.json must fail verification: {j:?}"
+    );
+    assert!(hub2.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(r2.join("trees/c1.json")).unwrap(),
+        b"{\"format_version\":1,\"v\":2,\"extra\":true}"
+    );
+
+    // 4. `blobs/ab/<xet>.refs` referencing only verified repos frees cleanly,
+    //    while a `.refs` naming an unmoved repo is preserved untouched.
+    let good_ref = base.join("refs-ok");
+    let good_hub = good_ref.join("hub");
+    let gd = good_hub.join("datasets--org--sh1");
+    write(&good_hub.join("blobs/ab/abcdef"), b"shared-payload");
+    write(
+        &good_hub.join("blobs/ab/abcdef.refs"),
+        b"datasets--org--sh1/blobs/etag-s\n",
+    );
+    std::fs::create_dir_all(gd.join("blobs")).unwrap();
+    symlink("../../blobs/ab/abcdef", gd.join("blobs/etag-s")).unwrap();
+    std::fs::create_dir_all(gd.join("snapshots/c1")).unwrap();
+    symlink("../../blobs/etag-s", gd.join("snapshots/c1/data.bin")).unwrap();
+    write(&gd.join("refs/main"), b"c1");
+    let j = wait_job(
+        &c,
+        p.hf_import(opts(good_ref.clone(), true, Some(mh.clone()))),
+    )
+    .await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(
+        good_hub
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let bad_ref = base.join("refs-bad");
+    let bad_hub = bad_ref.join("hub");
+    let bd = bad_hub.join("datasets--org--sh2");
+    write(&bad_hub.join("blobs/ab/fedcba"), b"shared-payload-2");
+    write(
+        &bad_hub.join("blobs/ab/fedcba.refs"),
+        b"datasets--org--sh2/blobs/etag-s\nmodels--org--unmoved/blobs/etag-x\n",
+    );
+    std::fs::create_dir_all(bd.join("blobs")).unwrap();
+    symlink("../../blobs/ab/fedcba", bd.join("blobs/etag-s")).unwrap();
+    std::fs::create_dir_all(bd.join("snapshots/c1")).unwrap();
+    symlink("../../blobs/etag-s", bd.join("snapshots/c1/data.bin")).unwrap();
+    write(&bd.join("refs/main"), b"c1");
+    let j = wait_job(&c, p.hf_import(opts(bad_ref.clone(), true, Some(mh)))).await;
+    assert_eq!(j.error, None, "{j:?}");
+    assert!(bad_hub.symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read(bad_hub.join("blobs/ab/fedcba.refs")).unwrap(),
+        b"datasets--org--sh2/blobs/etag-s\nmodels--org--unmoved/blobs/etag-x\n"
+    );
+}
+
+/// Concurrent two `hf import --move` runs targeting the same cache or an
+/// overlapping repo are refused cleanly with `Busy` while the first run
+/// finishes without corruption.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn move_rejects_concurrent_move_on_same_or_overlapping_source() {
+    let c = ready(1).await;
+    let mp = c
+        .mount(1)
+        .expect("FUSE (/dev/fuse) required for hf import --move tests");
+    let _u = UnmountGuard(&c, 1);
+    let mh = mp.join("hub");
+    let base = c.state_dir(1).parent().unwrap().to_path_buf();
+    let root = base.join("concurrent");
+    let hub = root.join("hub");
+    let repo_a = simple_repo(&hub, "models--org--conc", b"concurrent-bytes");
+    let p = c.node(1).placer.clone();
+
+    let (at, go) = hold_walk(&c, "fill_small_files");
+    let first = p.hf_import(opts(root.clone(), true, Some(mh.clone())));
+    wait_held(at).await;
+
+    let second = wait_job(&c, p.hf_import(opts(root.clone(), true, Some(mh.clone())))).await;
+    assert!(
+        second
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already running")),
+        "concurrent move on same cache must fail with Busy: {second:?}"
+    );
+    let third = wait_job(&c, p.hf_import(opts(repo_a, true, Some(mh.clone())))).await;
+    assert!(
+        third
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already running")),
+        "concurrent move on overlapping repo must fail with Busy: {third:?}"
+    );
+
+    drop(go);
+    let first_done = wait_job(&c, first).await;
+    assert_eq!(first_done.error, None, "{first_done:?}");
+    assert!(hub.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        read_path(&c, "/hub/models--org--conc/snapshots/c1/w.bin").await,
+        b"concurrent-bytes"
     );
 }

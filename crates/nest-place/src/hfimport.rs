@@ -17,10 +17,21 @@
 //!    mirrored exactly instead. Refs are copied from the source unless the
 //!    destination already has them.
 //! 3. **Verify.** Every file of every source snapshot must resolve in
-//!    sparknest to a settled file of the same size.
-//!
-//! Sources are never modified or deleted (`--move` is disabled for
-//! safety, #1512).
+//!    sparknest to a settled file of the same size. With `--move`, every
+//!    source blob, plain snapshot file, `trees/*.json`, and ref is
+//!    additionally verified via cluster metadata (size, `GenState::Stable`,
+//!    live replica, distinct mount inode, and `st_nlink >= 2` when sharing an
+//!    inode with a local store object) and durable `sync_metadata()` before
+//!    any source is touched — with zero file-content hashing.
+//! 4. **Move** (only when asked, `#1524`): only after every repo and every
+//!    file has imported, committed, and passed metadata/liveness verification
+//!    (with zero errors and no cancellation), a bidirectional hub/alias canary
+//!    probe and single-mount (`openat2` + `statx`) checks verify the mount
+//!    target is live and disjoint from the source, and clean caches/repos are
+//!    atomically swapped with symlinks to SparkNest's hub before fd-anchored
+//!    staged cleanup of audited entries only. Any unimported, unreadable,
+//!    cross-filesystem, bind-mounted, or concurrently modified entry is kept
+//!    intact and reported in the job notes.
 //!
 //! **Into an archive** (`archive`, ADR-055): this host is a gateway of the
 //! archive store and the blobs go into it, never into a host's store:
@@ -28,17 +39,30 @@
 //! (paced, as every write into an archive). hf would write blobs through
 //! the mount onto this host, so snapshots are mirrored from the source.
 
+use crate::hfimport_move::{
+    ActiveMoveGuard, EntryFp, ExpectedEntry, ExpectedTree, MoveCtx, SwapResult,
+    VerifiedClusterTarget, VerifiedRepoData, audit_tree, check_distinct_mount_file,
+    leftover_asides, mount_root_of, rename_exchange, stat_source_regular_verified, swap_one_using,
+    sync_metadata_for_move, verify_local_store_links, verify_pre_import_canary,
+};
+#[cfg(debug_assertions)]
+pub use crate::hfimport_move::{
+    probe_canary_alias_only_for_test, set_before_move_swap_for_test,
+    set_before_move_unlink_for_test, set_fail_sync_metadata_for_test, sync_metadata_calls_for_test,
+};
 use crate::import::{Entry, ImportProgress, import_entries};
 use crate::selector;
 use nest_data::Vfs;
-use nest_types::{FileId, FileKind, GenState, NestError, NestResult};
+use nest_types::move_guard::protected_dir_inode_set;
+use nest_types::{
+    FileId, FileKind, GenState, Generation, NestError, NestResult, ReplicaState, StoreId,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// Refusal message returned whenever `hf import --move` is requested (#1512).
-pub const MOVE_DISABLED_MSG: &str = nest_types::move_guard::HF_IMPORT_MOVE_DISABLED_MSG;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HfImportOptions {
@@ -47,11 +71,13 @@ pub struct HfImportOptions {
     pub src: PathBuf,
     /// Namespace hub directory, e.g. `/hub`.
     pub hub: String,
-    /// The same hub on disk through this node's mount (for hf).
+    /// The same hub on disk through this node's mount (for hf, and for the
+    /// symlinks `--move` leaves behind).
     pub mount_hub: Option<PathBuf>,
     /// The `hf` program; `None` mirrors snapshots without asking the Hub.
     pub hf: Option<PathBuf>,
-    /// Disabled for safety (#1512); refused fail-closed if true.
+    /// Replace verified source cache/repos with symlinks to SparkNest's hub
+    /// after metadata/liveness verification and pre-swap alias canary checks.
     #[serde(default)]
     pub r#move: bool,
     /// Copy blobs that are on another filesystem (else they are errors).
@@ -87,23 +113,31 @@ pub struct RepoOutcome {
 
 #[derive(Clone, Debug)]
 enum SnapFile {
-    /// A link to `blobs/<etag>`.
-    Blob(String),
+    /// A link to `blobs/<etag>` with its symlink fingerprint and raw target.
+    Blob(String, (EntryFp, PathBuf)),
     /// A plain file in the snapshot (caches made without symlinks).
-    Plain(PathBuf),
+    Plain(PathBuf, EntryFp),
 }
+
+type SrcBlob = (PathBuf, EntryFp, Option<(EntryFp, PathBuf)>);
 
 #[derive(Clone, Debug)]
 struct SrcRepo {
+    dir: PathBuf,
     /// `models--org--name`
     name: String,
     repo_id: String,
     repo_type: &'static str,
-    /// etag → (real file, size)
-    blobs: std::collections::BTreeMap<String, (PathBuf, u64)>,
+    /// etag → (real file, fingerprint, optional symlink (fp, target) in blobs/)
+    blobs: std::collections::BTreeMap<String, SrcBlob>,
     /// commit → [(path in snapshot, file)]
     snapshots: Vec<(String, Vec<(String, SnapFile)>)>,
-    refs: Vec<(String, String)>,
+    /// (rel path under refs/, trimmed commit, fingerprint)
+    refs: Vec<(String, String, EntryFp)>,
+    /// Top-level `trees/<name>.json` files: `(filename, path, fingerprint)`.
+    trees: Vec<(String, PathBuf, EntryFp)>,
+    /// Read/stat errors observed while scanning (for fail-closed `--move`).
+    scan_errors: Vec<String>,
 }
 
 fn repo_meta(name: &str) -> Option<(String, &'static str)> {
@@ -117,11 +151,12 @@ fn repo_meta(name: &str) -> Option<(String, &'static str)> {
     Some((rest.replacen("--", "/", 1), t))
 }
 
-/// Repo directories under `src` (or `src` itself if it is one repo directory).
-fn find_repos(src: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// `(cache, repos, single)`: `single` when `src` is one repo directory.
+fn find_repos(src: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>, bool)> {
     let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if repo_meta(name).is_some() {
-        return Ok(vec![src.to_path_buf()]);
+        let cache = src.parent().unwrap_or(src).to_path_buf();
+        return Ok((cache, vec![src.to_path_buf()], true));
     }
     let cache = if src.join("hub").is_dir() && !has_repos(src) {
         src.join("hub")
@@ -135,7 +170,7 @@ fn find_repos(src: &Path) -> std::io::Result<Vec<PathBuf>> {
         .map(|e| e.path())
         .collect();
     repos.sort();
-    Ok(repos)
+    Ok((cache, repos, false))
 }
 
 fn has_repos(d: &Path) -> bool {
@@ -153,68 +188,116 @@ fn scan_repo(dir: &Path) -> std::io::Result<SrcRepo> {
         .into_owned();
     let (repo_id, repo_type) = repo_meta(&name).expect("filtered");
     let mut blobs = std::collections::BTreeMap::new();
-    if let Ok(rd) = std::fs::read_dir(dir.join("blobs")) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with('.') || n.ends_with(".incomplete") || n.ends_with(".lock") {
-                continue;
-            }
-            // hf 2.0: a link into the shared store; follow it.
-            if let Ok(real) = std::fs::canonicalize(e.path())
-                && let Ok(md) = std::fs::metadata(&real)
-                && md.is_file()
-            {
-                blobs.insert(n, (real, md.len()));
-            }
-        }
-    }
-    let mut snapshots = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir.join("snapshots")) {
-        for e in rd.flatten() {
-            let commit = e.file_name().to_string_lossy().into_owned();
-            let mut files = Vec::new();
-            let mut stack = vec![(e.path(), String::new())];
-            while let Some((d, prefix)) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&d) else {
+    let mut scan_errors = Vec::new();
+    let blobs_dir = dir.join("blobs");
+    match std::fs::read_dir(&blobs_dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with('.') || n.ends_with(".incomplete") || n.ends_with(".lock") {
                     continue;
-                };
-                for f in rd.flatten() {
-                    let n = f.file_name().to_string_lossy().into_owned();
-                    let rel = if prefix.is_empty() {
-                        n.clone()
-                    } else {
-                        format!("{prefix}/{n}")
-                    };
-                    let Ok(md) = f.path().symlink_metadata() else {
+                }
+                let lmd = match e.path().symlink_metadata() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        scan_errors.push(format!("blobs/{n}: {err}"));
                         continue;
-                    };
-                    if md.is_dir() {
-                        stack.push((f.path(), rel));
-                    } else if md.file_type().is_symlink() {
-                        let t = std::fs::read_link(f.path()).unwrap_or_default();
-                        let etag = t
-                            .file_name()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if blobs.contains_key(&etag) {
-                            files.push((rel, SnapFile::Blob(etag)));
-                        }
-                    } else if md.is_file() {
-                        files.push((rel, SnapFile::Plain(f.path())));
                     }
+                };
+                let link = lmd
+                    .file_type()
+                    .is_symlink()
+                    .then(|| {
+                        std::fs::read_link(e.path())
+                            .ok()
+                            .map(|t| (EntryFp::of_metadata(&lmd), t))
+                    })
+                    .flatten();
+                // hf 2.0: a link into the shared store; follow it.
+                if let Ok(real) = std::fs::canonicalize(e.path())
+                    && let Ok(md) = std::fs::metadata(&real)
+                    && md.is_file()
+                {
+                    blobs.insert(n, (real, EntryFp::of_metadata(&md), link));
                 }
             }
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            snapshots.push((commit, files));
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => scan_errors.push(format!("blobs: {e}")),
+    }
+    let mut snapshots = Vec::new();
+    let snaps_dir = dir.join("snapshots");
+    match std::fs::read_dir(&snaps_dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let commit = e.file_name().to_string_lossy().into_owned();
+                let mut files = Vec::new();
+                let mut stack = vec![(e.path(), String::new())];
+                while let Some((d, prefix)) = stack.pop() {
+                    let rd = match std::fs::read_dir(&d) {
+                        Ok(rd) => rd,
+                        Err(err) => {
+                            scan_errors.push(format!("snapshots/{commit}/{prefix}: {err}"));
+                            continue;
+                        }
+                    };
+                    for f in rd.flatten() {
+                        let n = f.file_name().to_string_lossy().into_owned();
+                        let rel = if prefix.is_empty() {
+                            n.clone()
+                        } else {
+                            format!("{prefix}/{n}")
+                        };
+                        let md = match f.path().symlink_metadata() {
+                            Ok(m) => m,
+                            Err(err) => {
+                                scan_errors.push(format!("snapshots/{commit}/{rel}: {err}"));
+                                continue;
+                            }
+                        };
+                        if md.is_dir() {
+                            stack.push((f.path(), rel));
+                        } else if md.file_type().is_symlink() {
+                            let t = std::fs::read_link(f.path()).unwrap_or_default();
+                            let etag = t
+                                .file_name()
+                                .map(|x| x.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if blobs.contains_key(&etag) {
+                                files.push((
+                                    rel,
+                                    SnapFile::Blob(etag, (EntryFp::of_metadata(&md), t)),
+                                ));
+                            }
+                        } else if md.is_file() {
+                            files.push((rel, SnapFile::Plain(f.path(), EntryFp::of_metadata(&md))));
+                        }
+                    }
+                }
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+                snapshots.push((commit, files));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => scan_errors.push(format!("snapshots: {e}")),
     }
     snapshots.sort_by(|a, b| a.0.cmp(&b.0));
     let mut refs = Vec::new();
     let refs_dir = dir.join("refs");
     let mut stack = vec![(refs_dir.clone(), String::new())];
     while let Some((d, prefix)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(err) if prefix.is_empty() && err.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(err) => {
+                scan_errors.push(format!("refs/{prefix}: {err}"));
+                continue;
+            }
         };
         for f in rd.flatten() {
             let n = f.file_name().to_string_lossy().into_owned();
@@ -223,20 +306,59 @@ fn scan_repo(dir: &Path) -> std::io::Result<SrcRepo> {
             } else {
                 format!("{prefix}/{n}")
             };
-            if f.path().is_dir() {
+            let md = match f.path().symlink_metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    scan_errors.push(format!("refs/{rel}: {err}"));
+                    continue;
+                }
+            };
+            if md.is_dir() {
                 stack.push((f.path(), rel));
-            } else if let Ok(c) = std::fs::read_to_string(f.path()) {
-                refs.push((rel, c.trim().to_string()));
+            } else if md.is_file() {
+                match std::fs::read_to_string(f.path()) {
+                    Ok(c) => refs.push((rel, c.trim().to_string(), EntryFp::of_metadata(&md))),
+                    Err(err) => scan_errors.push(format!("refs/{rel}: {err}")),
+                }
             }
         }
     }
+    refs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut trees = Vec::new();
+    let trees_dir = dir.join("trees");
+    match std::fs::read_dir(&trees_dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with('.') || !n.ends_with(".json") {
+                    continue;
+                }
+                let md = match e.path().symlink_metadata() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        scan_errors.push(format!("trees/{n}: {err}"));
+                        continue;
+                    }
+                };
+                if md.is_file() {
+                    trees.push((n, e.path(), EntryFp::of_metadata(&md)));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => scan_errors.push(format!("trees: {e}")),
+    }
+    trees.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(SrcRepo {
+        dir: dir.to_path_buf(),
         name,
         repo_id,
         repo_type,
         blobs,
         snapshots,
         refs,
+        trees,
+        scan_errors,
     })
 }
 
@@ -244,8 +366,23 @@ fn sql(e: rusqlite::Error) -> NestError {
     NestError::Io(format!("metadata: {e}"))
 }
 
-/// Resolve a namespace path to a settled regular file, following links.
-fn settled_size(vfs: &Vfs, path: &str) -> NestResult<Option<u64>> {
+struct ResolvedRegular {
+    file_id: FileId,
+    generation: Generation,
+    size: u64,
+    live_stores: Vec<StoreId>,
+    has_live: bool,
+}
+
+/// Resolve a namespace path to a regular file, following symlinks.
+/// When `require_stable` is true, requires `GenState::Stable` and at least one
+/// `ReplicaState::Live` replica; when false (for freshly written `refs/*` or
+/// `trees/*.json`), `GenState::Owned` with an active owner also counts as live.
+fn resolve_regular_file(
+    vfs: &Vfs,
+    path: &str,
+    require_stable: bool,
+) -> NestResult<Option<ResolvedRegular>> {
     vfs.data()
         .with_reader(|c| {
             let mut p = path.to_string();
@@ -258,7 +395,32 @@ fn settled_size(vfs: &Vfs, path: &str) -> NestResult<Option<u64>> {
                 };
                 match a.kind {
                     FileKind::Regular => {
-                        return Ok((a.gen_state == GenState::Stable).then_some(a.size));
+                        if a.nlink == 0 || (require_stable && a.gen_state != GenState::Stable) {
+                            return Ok(None);
+                        }
+                        let live_stores: Vec<StoreId> = if a.gen_state == GenState::Stable {
+                            nest_meta::query::replicas(c, id)?
+                                .into_iter()
+                                .filter(|r| {
+                                    r.generation == a.generation && r.state == ReplicaState::Live
+                                })
+                                .map(|r| r.store)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let has_live = if a.gen_state == GenState::Stable {
+                            !live_stores.is_empty()
+                        } else {
+                            a.owner.is_some()
+                        };
+                        return Ok(Some(ResolvedRegular {
+                            file_id: id,
+                            generation: a.generation,
+                            size: a.size,
+                            live_stores,
+                            has_live,
+                        }));
                     }
                     FileKind::Symlink => {
                         let t = nest_meta::query::readlink(c, id)?.unwrap_or_default();
@@ -278,6 +440,11 @@ fn settled_size(vfs: &Vfs, path: &str) -> NestResult<Option<u64>> {
             Ok(None)
         })
         .map_err(sql)
+}
+
+/// Resolve a namespace path to a settled regular file's size, following links.
+fn settled_size(vfs: &Vfs, path: &str) -> NestResult<Option<u64>> {
+    Ok(resolve_regular_file(vfs, path, true)?.map(|r| r.size))
 }
 
 async fn mkdirs(vfs: &Vfs, path: &str) -> NestResult<FileId> {
@@ -311,7 +478,7 @@ async fn mirror_snapshot(
     files: &[(String, SnapFile)],
 ) -> NestResult<()> {
     for (rel, f) in files {
-        let SnapFile::Blob(etag) = f else { continue };
+        let SnapFile::Blob(etag, _) = f else { continue };
         let (dir_rel, name) = rel
             .rsplit_once('/')
             .map_or(("", rel.as_str()), |(d, n)| (d, n));
@@ -348,9 +515,73 @@ async fn write_small(vfs: &Vfs, path: &str, body: &[u8]) -> NestResult<bool> {
         .await
     {
         Ok((_, fh, _)) => {
-            let r = vfs.write(fh, 0, body.to_vec()).await;
+            let mut r = vfs.write(fh, 0, body.to_vec()).await.map(|_| true);
+            if r.is_ok()
+                && let Err(e) = vfs.fsync(fh, false).await
+            {
+                r = Err(e);
+            }
             vfs.release(fh, None).await;
-            r.map(|_| true)
+            r
+        }
+        Err(NestError::Exists) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Copy a mutable small repo metadata file (such as `trees/*.json`) into
+/// SparkNest as an independent file via `Vfs::create(EXCL)`, streamed writes,
+/// and `fsync` — NEVER hard-linking the user's file, so later hub mutations
+/// never modify the user's source file.
+async fn copy_small_file(vfs: &Vfs, src: &Path, path: &str) -> NestResult<bool> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parent = mkdirs(vfs, dir).await?;
+    match vfs
+        .create(
+            parent,
+            name.as_bytes(),
+            0o644,
+            nest_data::vfs::oflags::WRONLY | nest_data::vfs::oflags::EXCL,
+        )
+        .await
+    {
+        Ok((_, fh, _)) => {
+            let res = async {
+                let src_p = src.to_path_buf();
+                let mut f = tokio::task::spawn_blocking(move || std::fs::File::open(&src_p))
+                    .await
+                    .map_err(|e| NestError::Io(e.to_string()))?
+                    .map_err(|e| NestError::Io(e.to_string()))?;
+                let mut off = 0u64;
+                loop {
+                    let (f_back, chunk) =
+                        tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                            use std::io::Read;
+                            let mut buf = vec![0u8; 1 << 20];
+                            let n = f.read(&mut buf)?;
+                            buf.truncate(n);
+                            Ok((f, buf))
+                        })
+                        .await
+                        .map_err(|e| NestError::Io(e.to_string()))?
+                        .map_err(|e| NestError::Io(e.to_string()))?;
+                    f = f_back;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let n = chunk.len() as u64;
+                    vfs.write(fh, off, chunk).await?;
+                    off += n;
+                }
+                vfs.fsync(fh, false).await?;
+                Ok(true)
+            }
+            .await;
+            vfs.release(fh, None).await;
+            if res.is_err() {
+                let _ = vfs.unlink(parent, name.as_bytes()).await;
+            }
+            res
         }
         Err(NestError::Exists) => Ok(false),
         Err(e) => Err(e),
@@ -367,7 +598,7 @@ async fn hf_finalize(
 ) -> Result<(), String> {
     let names: Vec<&str> = files
         .iter()
-        .filter(|(_, f)| matches!(f, SnapFile::Blob(_)))
+        .filter(|(_, f)| matches!(f, SnapFile::Blob(..)))
         .map(|(r, _)| r.as_str())
         .collect();
     for chunk in names.chunks(200) {
@@ -403,7 +634,16 @@ pub async fn run(
     outcomes: Arc<Mutex<Vec<RepoOutcome>>>,
     spread: Option<Arc<crate::placer::Placer>>,
 ) -> NestResult<()> {
-    run_with_mountpoint(vfs, opts, None, progress, outcomes, spread).await
+    run_with_mountpoint(
+        vfs,
+        opts,
+        None,
+        progress,
+        outcomes,
+        Arc::new(Mutex::new(Vec::new())),
+        spread,
+    )
+    .await
 }
 
 pub async fn run_with_mountpoint(
@@ -412,8 +652,12 @@ pub async fn run_with_mountpoint(
     mountpoint: Option<&str>,
     progress: Arc<Mutex<ImportProgress>>,
     outcomes: Arc<Mutex<Vec<RepoOutcome>>>,
+    notes: Arc<Mutex<Vec<String>>>,
     spread: Option<Arc<crate::placer::Placer>>,
 ) -> NestResult<()> {
+    let mut protected_inodes = HashSet::new();
+    let mut move_roots = Vec::new();
+    let mut move_src = opts.src.clone();
     if opts.r#move {
         let mut roots = crate::import::protected_roots(&vfs, mountpoint);
         if let Some(mh) = &opts.mount_hub {
@@ -423,11 +667,24 @@ pub async fn run_with_mountpoint(
             ));
         }
         let check = opts.src.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::import::check_hf_import_move_with_roots(&check, true, &roots)
+        let roots_for_scan = roots.clone();
+        let (canon, inodes) = tokio::task::spawn_blocking(move || -> NestResult<_> {
+            let canon =
+                nest_types::move_guard::check_hf_import_move_source_with_roots(&check, &roots)?;
+            let inodes = protected_dir_inode_set(&roots)?;
+            Ok((canon, inodes))
         })
         .await
         .map_err(|e| NestError::Io(e.to_string()))??;
+        move_src = canon;
+        protected_inodes = inodes;
+        move_roots = roots_for_scan;
+        if opts.mount_hub.is_none() {
+            return Err(NestError::Invalid(
+                "--move leaves a link to sparknest's hub behind, so this node must have its mount"
+                    .into(),
+            ));
+        }
     }
     let archive = match &opts.archive {
         Some(name) => Some(archive_here(&vfs, name)?),
@@ -438,18 +695,92 @@ pub async fn run_with_mountpoint(
             "an import goes into an archive or is spread over hosts, not both".into(),
         ));
     }
+    let hub = opts.hub.trim_end_matches('/').to_string();
     // A spread import's handing-out of the previous batch, running while
     // the next batch copies.
     let mut handing: Option<tokio::task::JoinHandle<NestResult<()>>> = None;
-    let src = opts.src.clone();
-    let repos = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-        let dirs = find_repos(&src)?;
-        let repos: Vec<SrcRepo> = dirs.iter().filter_map(|d| scan_repo(d).ok()).collect();
-        Ok(repos)
-    })
-    .await
-    .expect("blocking task")
-    .map_err(|e| NestError::Invalid(format!("{}: {e}", opts.src.display())))?;
+    let src_for_scan = if opts.r#move {
+        move_src.clone()
+    } else {
+        opts.src.clone()
+    };
+    let mv_mode = opts.r#move;
+    let mh_pre = opts.mount_hub.clone();
+    let hub_pre = hub.clone();
+    let inodes_pre = protected_inodes.clone();
+    let vfs_pre = vfs.clone();
+    let rt_pre = tokio::runtime::Handle::current();
+    let (cache, repos, single, all_scanned, _active_move) =
+        tokio::task::spawn_blocking(move || -> NestResult<_> {
+            let (cache, dirs, single) = find_repos(&src_for_scan)
+                .map_err(|e| NestError::Invalid(format!("{}: {e}", src_for_scan.display())))?;
+            let active_move = if mv_mode {
+                let check_dir = if single {
+                    dirs.first().map(PathBuf::as_path).unwrap_or(&cache)
+                } else {
+                    cache.as_path()
+                };
+                let mut lock_paths: Vec<&Path> = Vec::with_capacity(dirs.len() + 1);
+                lock_paths.push(check_dir);
+                for d in &dirs {
+                    lock_paths.push(d.as_path());
+                }
+                let guard = ActiveMoveGuard::acquire_all(&lock_paths)?;
+                if let Some(mh) = &mh_pre {
+                    let mount_root = mount_root_of(mh, &hub_pre);
+                    let ctx = MoveCtx {
+                        vfs: vfs_pre,
+                        rt: rt_pre,
+                        hub_ns: hub_pre,
+                    };
+                    verify_pre_import_canary(
+                        check_dir,
+                        mh,
+                        mount_root.as_deref(),
+                        &inodes_pre,
+                        &ctx,
+                    )?;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            let mut repos = Vec::with_capacity(dirs.len());
+            let mut all_scanned = true;
+            for d in &dirs {
+                match scan_repo(d) {
+                    Ok(r) => {
+                        if mv_mode && !r.scan_errors.is_empty() {
+                            return Err(NestError::Invalid(format!(
+                                "refusing hf import --move: cannot inspect {} ({})",
+                                r.dir.display(),
+                                r.scan_errors[0]
+                            )));
+                        }
+                        if mv_mode {
+                            for etag in used_blobs(&r) {
+                                let (real_path, _, _) = &r.blobs[etag];
+                                crate::import::check_move_source_with_roots(
+                                    real_path,
+                                    &move_roots,
+                                )?;
+                            }
+                        }
+                        repos.push(r);
+                    }
+                    Err(e) if mv_mode => {
+                        return Err(NestError::Invalid(format!(
+                            "refusing hf import --move: cannot scan {}: {e}",
+                            d.display()
+                        )));
+                    }
+                    Err(_) => all_scanned = false,
+                }
+            }
+            Ok((cache, repos, single, all_scanned, active_move))
+        })
+        .await
+        .map_err(|e| NestError::Io(e.to_string()))??;
     if repos.is_empty() {
         return Err(NestError::Invalid(format!(
             "no models--*, datasets--* or spaces--* directories in {}",
@@ -461,15 +792,18 @@ pub async fn run_with_mountpoint(
         for r in &repos {
             let used = used_blobs(r);
             p.total_files += used.len() as u64 + plain_count(r);
-            p.total_bytes += used.iter().map(|e| r.blobs[*e].1).sum::<u64>();
+            p.total_bytes += used.iter().map(|e| r.blobs[*e].1.size).sum::<u64>();
         }
     }
-    let hub = opts.hub.trim_end_matches('/').to_string();
+    let mut all_verified = all_scanned;
+    // `(outcome_idx, repo_idx)` for every repo that passed Phase 3 import.
+    let mut imported_repos: Vec<(usize, usize)> = Vec::new();
     // Verified repos whose blobs are on hosts: converted to the shared
     // store at the end (`share`).
     let mut shared_names = Vec::new();
-    for r in &repos {
+    for (repo_idx, r) in repos.iter().enumerate() {
         if progress.lock().cancelled {
+            all_verified = false;
             break;
         }
         let base = format!("{hub}/{}", r.name);
@@ -489,7 +823,7 @@ pub async fn run_with_mountpoint(
             .collect();
         for (commit, files) in &r.snapshots {
             for (rel, f) in files {
-                if let SnapFile::Plain(p) = f {
+                if let SnapFile::Plain(p, _) = f {
                     entries.push(Entry {
                         src: p.clone(),
                         dst: format!("{base}/snapshots/{commit}/{rel}"),
@@ -513,16 +847,19 @@ pub async fn run_with_mountpoint(
                 .lock()
                 .errors
                 .push(format!("{}: {}", out.repo, out.note));
+            all_verified = false;
             outcomes.lock().push(out);
             continue;
         }
         if progress.lock().errors.len() > errs_before {
             out.status = "failed".into();
             out.note = "some blobs could not be placed (see errors)".into();
+            all_verified = false;
             outcomes.lock().push(out);
             continue;
         }
         if progress.lock().cancelled {
+            all_verified = false;
             break;
         }
         // 2. Snapshots: hf where possible, else the source's links.
@@ -550,9 +887,10 @@ pub async fn run_with_mountpoint(
             }
         }
         if progress.lock().cancelled {
+            all_verified = false;
             break;
         }
-        for (name, commit) in &r.refs {
+        for (name, commit, _) in &r.refs {
             if progress.lock().cancelled {
                 break;
             }
@@ -564,15 +902,31 @@ pub async fn run_with_mountpoint(
             }
         }
         if progress.lock().cancelled {
+            all_verified = false;
             break;
         }
-        // 3. Verify every source snapshot file.
+        // Copy `trees/*.json` as independent mutable files (NEVER hard-linked).
+        for (name, path, _) in &r.trees {
+            if progress.lock().cancelled {
+                break;
+            }
+            if let Err(e) = copy_small_file(&vfs, path, &format!("{base}/trees/{name}")).await {
+                out.status = "failed".into();
+                out.note = format!("copying trees/{name}: {e}");
+            }
+        }
+        if progress.lock().cancelled {
+            all_verified = false;
+            break;
+        }
+        // 3. Verify every source snapshot file resolves to a settled file of
+        //    the expected size.
         let mut bad = Vec::new();
         for (commit, files) in &r.snapshots {
             for (rel, f) in files {
                 let want = match f {
-                    SnapFile::Blob(e) => r.blobs[e].1,
-                    SnapFile::Plain(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                    SnapFile::Blob(e, _) => r.blobs[e].1.size,
+                    SnapFile::Plain(_, fp) => fp.size,
                 };
                 if settled_size(&vfs, &format!("{base}/snapshots/{commit}/{rel}"))
                     .ok()
@@ -586,20 +940,27 @@ pub async fn run_with_mountpoint(
         if bad.is_empty() && out.status != "failed" {
             // This host has the weights; give it its own copy of the repo's
             // small files other hosts wrote (refs, trees/*.json, configs), so
-            // it counts as holding the whole model. Into an archive, the
-            // weights are not here and the small files stay where they are.
-            if archive.is_none() {
+            // it counts as holding the whole model. Into an archive or when
+            // spreading over hosts, the weights are not all kept here so small
+            // files stay where they are.
+            if archive.is_none() && spread.is_none() {
                 fill_small_files(&vfs, &base, &progress).await;
             }
             // Snapshots were mirrored, not hf's: that is the expected path.
             if archive.is_some() && out.status == "mirrored" && out.note.is_empty() {
                 out.status = "done".into();
             }
-            outcomes.lock().push(out);
+            let idx = {
+                let mut o = outcomes.lock();
+                o.push(out);
+                o.len() - 1
+            };
+            imported_repos.push((idx, repo_idx));
             if archive.is_none() {
                 shared_names.push(r.name.clone());
             }
         } else {
+            all_verified = false;
             out.status = "failed".into();
             // A step before failed (its note says why): keep that note.
             if !bad.is_empty() {
@@ -626,7 +987,87 @@ pub async fn run_with_mountpoint(
         }
     }
     finish_handoff(&mut handing, &progress).await;
-    // 4. Share: the blobs land in each repo's own blobs/ (the layout before
+
+    // 4. Fast metadata-only verification, durable sync_metadata(), and atomic
+    //    move (only when `--move`, every repo imported cleanly, zero errors,
+    //    and not cancelled). Zero file-content reads or SHA-256 hashing.
+    let mut swapped = SwapResult::default();
+    if opts.r#move
+        && all_verified
+        && !imported_repos.is_empty()
+        && !progress.lock().cancelled
+        && progress.lock().errors.is_empty()
+        && let Some(mh) = &opts.mount_hub
+    {
+        let verified_repos = verify_all_for_move(
+            &vfs,
+            &hub,
+            mh,
+            archive.as_ref(),
+            &repos,
+            &imported_repos,
+            &outcomes,
+            &progress,
+            &mut all_verified,
+        )
+        .await;
+        if all_verified
+            && !verified_repos.is_empty()
+            && !progress.lock().cancelled
+            && progress.lock().errors.is_empty()
+            && let Err(e) = sync_metadata_for_move(&vfs).await
+        {
+            all_verified = false;
+            progress
+                .lock()
+                .errors
+                .push(format!("syncing metadata before move: {e}"));
+        }
+        if all_verified
+            && !verified_repos.is_empty()
+            && !progress.lock().cancelled
+            && progress.lock().errors.is_empty()
+        {
+            let verified_dirs: Vec<(usize, PathBuf)> = verified_repos
+                .iter()
+                .map(|(idx, ri, _)| (*idx, repos[*ri].dir.clone()))
+                .collect();
+            let (try_whole, mount_root, mh2, cache2, prog, inodes2) = (
+                !single,
+                mount_root_of(mh, &hub),
+                mh.clone(),
+                cache.clone(),
+                progress.clone(),
+                protected_inodes.clone(),
+            );
+            let ctx = MoveCtx {
+                vfs: vfs.clone(),
+                rt: tokio::runtime::Handle::current(),
+                hub_ns: hub.clone(),
+            };
+            let verified_src: Vec<(SrcRepo, VerifiedRepoData)> = verified_repos
+                .into_iter()
+                .map(|(_, ri, data)| (repos[ri].clone(), data))
+                .collect();
+            swapped = tokio::task::spawn_blocking(move || {
+                swap_in_links(
+                    &cache2,
+                    &verified_src,
+                    try_whole,
+                    &mh2,
+                    mount_root.as_deref(),
+                    &inodes2,
+                    Some(&ctx),
+                    || prog.lock().cancelled,
+                )
+            })
+            .await
+            .expect("blocking task");
+            record_swap(&outcomes, &verified_dirs, &swapped, &progress, &notes);
+        }
+    }
+
+    // 5. Share: the blobs land in each repo's own blobs/ (the layout before
     // huggingface_hub 1.32); convert them to the hub's shared store, as an
     // hf ≥ 1.32 download would have left them. Renames on the mount: no
     // data moves. Needs this node's mount and hf; a repo hf cannot convert
@@ -641,11 +1082,598 @@ pub async fn run_with_mountpoint(
         .await;
     }
     if progress.lock().cancelled {
-        return Err(NestError::Io(
-            "cancelled; repos already imported stay, sources untouched".into(),
-        ));
+        return Err(NestError::Io(cancelled_message(&swapped, repos.len())));
     }
     Ok(())
+}
+
+fn local_store_devs(vfs: &Vfs, archive: Option<&Arc<nest_data::Archive>>) -> HashSet<u64> {
+    let mut devs = HashSet::new();
+    if let Ok(md) = std::fs::metadata(vfs.data().store().root()) {
+        devs.insert(md.dev());
+    }
+    for d in vfs.data().disks() {
+        if let Ok(md) = std::fs::metadata(d.store.root()) {
+            devs.insert(md.dev());
+        }
+    }
+    if let Some(a) = archive
+        && let Ok(md) = std::fs::metadata(a.store.root())
+    {
+        devs.insert(md.dev());
+    }
+    devs
+}
+
+/// Fast metadata-only verification of EVERY snapshot file (blob or plain),
+/// `trees/*.json`, and `refs/*` across all imported repos before `--move`
+/// mutates any source. Checks names, sizes, `GenState::Stable`, live replica
+/// existence, distinct mount inodes, source fingerprint invariance, and
+/// `st_nlink >= 2` when sharing an inode with a local store object — with
+/// ZERO file-content reads or SHA-256 hashing.
+#[allow(clippy::too_many_arguments)]
+async fn verify_all_for_move(
+    vfs: &Arc<Vfs>,
+    hub: &str,
+    mount_hub: &Path,
+    archive: Option<&Arc<nest_data::Archive>>,
+    repos: &[SrcRepo],
+    imported_repos: &[(usize, usize)],
+    outcomes: &Mutex<Vec<RepoOutcome>>,
+    progress: &Arc<Mutex<ImportProgress>>,
+    all_verified: &mut bool,
+) -> Vec<(usize, usize, VerifiedRepoData)> {
+    if let Err(e) = vfs.data().meta().barrier().await {
+        *all_verified = false;
+        progress.lock().errors.push(format!(
+            "verifying before move: metadata barrier failed: {e}"
+        ));
+        return Vec::new();
+    }
+    let store_devs = local_store_devs(vfs, archive);
+    let mut verified_repos = Vec::with_capacity(imported_repos.len());
+    for &(outcome_idx, repo_idx) in imported_repos {
+        if progress.lock().cancelled {
+            *all_verified = false;
+            break;
+        }
+        let r = &repos[repo_idx];
+        let base = format!("{hub}/{}", r.name);
+        let mut bad: Vec<String> = Vec::new();
+        let mut data = VerifiedRepoData::default();
+        let mut fp_cache: HashMap<(u64, u64, FileId), EntryFp> = HashMap::new();
+
+        'snaps: for (commit, files) in &r.snapshots {
+            for (rel, f) in files {
+                if progress.lock().cancelled {
+                    break 'snaps;
+                }
+                let (scan_fp, src_path, key) = match f {
+                    SnapFile::Blob(etag, _) => (
+                        r.blobs[etag].1,
+                        r.blobs[etag].0.clone(),
+                        PathBuf::from("blobs").join(etag),
+                    ),
+                    SnapFile::Plain(path, fp) => (
+                        *fp,
+                        path.clone(),
+                        PathBuf::from(format!("snapshots/{commit}/{rel}")),
+                    ),
+                };
+                let ns_path = format!("{base}/snapshots/{commit}/{rel}");
+                let Some(resolved) = resolve_regular_file(vfs, &ns_path, true).ok().flatten()
+                else {
+                    bad.push(format!("{rel} (missing or unsettled in cluster)"));
+                    continue;
+                };
+                if !resolved.has_live {
+                    bad.push(format!("{rel} (no live replica in cluster)"));
+                    continue;
+                }
+                if resolved.size != scan_fp.size {
+                    bad.push(format!(
+                        "{rel} (size mismatch: source {}, cluster {})",
+                        scan_fp.size, resolved.size
+                    ));
+                    continue;
+                }
+                let mount_file = mount_hub
+                    .join(&r.name)
+                    .join("snapshots")
+                    .join(commit)
+                    .join(rel);
+                let cache_key = (scan_fp.dev, scan_fp.ino, resolved.file_id);
+                if let Some(&cached_fp) = fp_cache.get(&cache_key) {
+                    let dst_size = resolved.size;
+                    let mount_check = tokio::task::spawn_blocking(move || {
+                        check_distinct_mount_file(&mount_file, &cached_fp, dst_size)
+                    })
+                    .await
+                    .map_err(|e| NestError::Io(e.to_string()));
+                    match mount_check {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) | Err(e) => {
+                            bad.push(format!("{rel} ({e})"));
+                            continue;
+                        }
+                    }
+                    data.files.insert(key, cached_fp);
+                    data.targets.push(VerifiedClusterTarget {
+                        ns_path,
+                        file_id: resolved.file_id,
+                        generation: resolved.generation,
+                        size: resolved.size,
+                        require_stable: true,
+                    });
+                    continue;
+                }
+                // Cross-device sources are never hard-linked into a local
+                // store, so their `ctime` must also stay invariant.
+                let require_strict = !store_devs.contains(&scan_fp.dev);
+                let vfs_c = vfs.clone();
+                let src_path_c = src_path.clone();
+                let live_stores = resolved.live_stores;
+                let (fid, generation, dst_size) =
+                    (resolved.file_id, resolved.generation, resolved.size);
+                let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
+                    let cur_fp =
+                        stat_source_regular_verified(&src_path_c, &scan_fp, require_strict)?;
+                    if cur_fp.size != dst_size {
+                        return Err(NestError::Invalid(format!(
+                            "size changed during verification: {}, cluster {dst_size}",
+                            cur_fp.size
+                        )));
+                    }
+                    check_distinct_mount_file(&mount_file, &cur_fp, dst_size)?;
+                    verify_local_store_links(
+                        &vfs_c,
+                        fid,
+                        generation,
+                        dst_size,
+                        &live_stores,
+                        &src_path_c,
+                        &cur_fp,
+                    )?;
+                    Ok(cur_fp)
+                })
+                .await
+                .map_err(|e| NestError::Io(e.to_string()));
+                let cur_fp = match check_res {
+                    Ok(Ok(fp)) => fp,
+                    Ok(Err(e)) | Err(e) => {
+                        bad.push(format!("{rel} ({e})"));
+                        continue;
+                    }
+                };
+                fp_cache.insert(cache_key, cur_fp);
+                data.files.insert(key, cur_fp);
+                data.targets.push(VerifiedClusterTarget {
+                    ns_path,
+                    file_id: fid,
+                    generation,
+                    size: dst_size,
+                    require_stable: true,
+                });
+            }
+        }
+
+        if !progress.lock().cancelled {
+            for (name, tree_path, scan_fp) in &r.trees {
+                if progress.lock().cancelled {
+                    break;
+                }
+                let ns_path = format!("{base}/trees/{name}");
+                let Some(resolved) = resolve_regular_file(vfs, &ns_path, false).ok().flatten()
+                else {
+                    bad.push(format!("trees/{name} (missing in cluster)"));
+                    continue;
+                };
+                if !resolved.has_live {
+                    bad.push(format!("trees/{name} (no live replica in cluster)"));
+                    continue;
+                }
+                if resolved.size != scan_fp.size {
+                    bad.push(format!(
+                        "trees/{name} (size mismatch: source {}, cluster {})",
+                        scan_fp.size, resolved.size
+                    ));
+                    continue;
+                }
+                let mount_file = mount_hub.join(&r.name).join("trees").join(name);
+                let vfs_c = vfs.clone();
+                let tree_path_c = tree_path.clone();
+                let scan_fp_c = *scan_fp;
+                let live_stores = resolved.live_stores;
+                let (fid, generation, dst_size) =
+                    (resolved.file_id, resolved.generation, resolved.size);
+                let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
+                    // `trees/*.json` is always copied, never hard-linked -> strict match.
+                    let cur_fp = stat_source_regular_verified(&tree_path_c, &scan_fp_c, true)?;
+                    check_distinct_mount_file(&mount_file, &cur_fp, dst_size)?;
+                    verify_local_store_links(
+                        &vfs_c,
+                        fid,
+                        generation,
+                        dst_size,
+                        &live_stores,
+                        &tree_path_c,
+                        &cur_fp,
+                    )?;
+                    Ok(cur_fp)
+                })
+                .await
+                .map_err(|e| NestError::Io(e.to_string()));
+                let cur_fp = match check_res {
+                    Ok(Ok(fp)) => fp,
+                    Ok(Err(e)) | Err(e) => {
+                        bad.push(format!("trees/{name} ({e})"));
+                        continue;
+                    }
+                };
+                data.files
+                    .insert(PathBuf::from(format!("trees/{name}")), cur_fp);
+                data.targets.push(VerifiedClusterTarget {
+                    ns_path,
+                    file_id: fid,
+                    generation,
+                    size: dst_size,
+                    require_stable: false,
+                });
+            }
+        }
+
+        if !progress.lock().cancelled {
+            for (rel, commit, scan_fp) in &r.refs {
+                if progress.lock().cancelled {
+                    break;
+                }
+                let ns_path = format!("{base}/refs/{rel}");
+                let Some(resolved) = resolve_regular_file(vfs, &ns_path, false).ok().flatten()
+                else {
+                    bad.push(format!("refs/{rel} (missing in cluster)"));
+                    continue;
+                };
+                if !resolved.has_live || (resolved.size == 0 && !commit.is_empty()) {
+                    bad.push(format!("refs/{rel} (missing or empty in cluster)"));
+                    continue;
+                }
+                let ref_path = r.dir.join("refs").join(rel);
+                let mount_file = mount_hub.join(&r.name).join("refs").join(rel);
+                let vfs_c = vfs.clone();
+                let scan_fp_c = *scan_fp;
+                let live_stores = resolved.live_stores;
+                let (fid, generation, dst_size) =
+                    (resolved.file_id, resolved.generation, resolved.size);
+                let check_res = tokio::task::spawn_blocking(move || -> NestResult<EntryFp> {
+                    // `refs/*` is always copied, never hard-linked -> strict match.
+                    let cur_fp = stat_source_regular_verified(&ref_path, &scan_fp_c, true)?;
+                    check_distinct_mount_file(&mount_file, &cur_fp, dst_size)?;
+                    verify_local_store_links(
+                        &vfs_c,
+                        fid,
+                        generation,
+                        dst_size,
+                        &live_stores,
+                        &ref_path,
+                        &cur_fp,
+                    )?;
+                    Ok(cur_fp)
+                })
+                .await
+                .map_err(|e| NestError::Io(e.to_string()));
+                let cur_fp = match check_res {
+                    Ok(Ok(fp)) => fp,
+                    Ok(Err(e)) | Err(e) => {
+                        bad.push(format!("refs/{rel} ({e})"));
+                        continue;
+                    }
+                };
+                data.files
+                    .insert(PathBuf::from(format!("refs/{rel}")), cur_fp);
+                data.targets.push(VerifiedClusterTarget {
+                    ns_path,
+                    file_id: fid,
+                    generation,
+                    size: dst_size,
+                    require_stable: false,
+                });
+            }
+        }
+
+        if progress.lock().cancelled {
+            *all_verified = false;
+            break;
+        }
+        if bad.is_empty() {
+            verified_repos.push((outcome_idx, repo_idx, data));
+        } else {
+            *all_verified = false;
+            let note = format!("{} file(s) did not verify, e.g. {}", bad.len(), bad[0]);
+            {
+                let mut o = outcomes.lock();
+                if let Some(x) = o.get_mut(outcome_idx) {
+                    x.status = "failed".into();
+                    x.note = note.clone();
+                }
+            }
+            progress
+                .lock()
+                .errors
+                .push(format!("{}: {note}", r.repo_id));
+        }
+    }
+    verified_repos
+}
+
+/// Build the expected file/symlink/dir tree for a whole cache (`cache = Some`)
+/// or a single repo (`cache = None`) from verified post-import fingerprints.
+fn build_expected(cache: Option<&Path>, repos: &[(SrcRepo, VerifiedRepoData)]) -> ExpectedTree {
+    let mut tree = ExpectedTree::default();
+    let canon_cache = cache.and_then(|c| std::fs::canonicalize(c).ok());
+    for (r, verified) in repos {
+        tree.repo_names.insert(r.name.clone().into());
+        tree.targets.extend(verified.targets.iter().cloned());
+        let pfx = |p: PathBuf| {
+            if cache.is_some() {
+                PathBuf::from(&r.name).join(p)
+            } else {
+                p
+            }
+        };
+        let canon_base = canon_cache
+            .clone()
+            .or_else(|| std::fs::canonicalize(&r.dir).ok());
+        for etag in used_blobs(r) {
+            let (real_path, _, link) = &r.blobs[etag];
+            let rel = PathBuf::from("blobs").join(etag);
+            let Some(&fp) = verified.files.get(&rel) else {
+                tree.dirty
+                    .push(format!("{} (missing verified entry)", pfx(rel).display()));
+                continue;
+            };
+            let ef = ExpectedEntry::File { fp };
+            match link {
+                Some((link_fp, target)) => {
+                    tree.insert(
+                        pfx(rel),
+                        ExpectedEntry::Link {
+                            fp: *link_fp,
+                            target: target.clone(),
+                        },
+                    );
+                    if let Some(inner) = canon_base
+                        .as_deref()
+                        .and_then(|b| real_path.strip_prefix(b).ok())
+                    {
+                        tree.insert(inner.to_path_buf(), ef);
+                    }
+                }
+                None => tree.insert(pfx(rel), ef),
+            }
+        }
+        for (commit, files) in &r.snapshots {
+            for (rel, f) in files {
+                let sp = PathBuf::from(format!("snapshots/{commit}/{rel}"));
+                let entry = match f {
+                    SnapFile::Blob(_, (link_fp, target)) => ExpectedEntry::Link {
+                        fp: *link_fp,
+                        target: target.clone(),
+                    },
+                    SnapFile::Plain(..) => {
+                        let Some(&fp) = verified.files.get(&sp) else {
+                            tree.dirty
+                                .push(format!("{} (missing verified entry)", pfx(sp).display()));
+                            continue;
+                        };
+                        ExpectedEntry::File { fp }
+                    }
+                };
+                tree.insert(pfx(sp), entry);
+            }
+        }
+        for (name, _, _) in &r.trees {
+            let tp = PathBuf::from(format!("trees/{name}"));
+            let Some(&fp) = verified.files.get(&tp) else {
+                tree.dirty
+                    .push(format!("{} (missing verified entry)", pfx(tp).display()));
+                continue;
+            };
+            tree.insert(pfx(tp), ExpectedEntry::File { fp });
+        }
+        for (rel, _, _) in &r.refs {
+            let rp = PathBuf::from(format!("refs/{rel}"));
+            let Some(&fp) = verified.files.get(&rp) else {
+                tree.dirty
+                    .push(format!("{} (missing verified ref)", pfx(rp).display()));
+                continue;
+            };
+            tree.insert(pfx(rp), ExpectedEntry::File { fp });
+        }
+    }
+    tree
+}
+
+/// Replace verified sources with links into sparknest's hub: whole cache when
+/// `try_whole` and the entire cache tree passes pre-audit cleanly, else per
+/// repo so private folders or repos with `.incomplete` files stay untouched in
+/// place while clean repos are freed (#1512, #1524).
+#[allow(clippy::too_many_arguments)]
+fn swap_in_links(
+    cache: &Path,
+    repos: &[(SrcRepo, VerifiedRepoData)],
+    try_whole: bool,
+    mount_hub: &Path,
+    mount_root: Option<&Path>,
+    protected_inodes: &HashSet<(u64, u64)>,
+    ctx: Option<&MoveCtx>,
+    mut cancelled: impl FnMut() -> bool,
+) -> SwapResult {
+    let mut res = SwapResult::default();
+    if repos.is_empty() || cancelled() {
+        return res;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let whole_exp = try_whole
+        .then(|| build_expected(Some(cache), repos))
+        .filter(|exp| audit_tree(cache, exp, true, mount_hub, protected_inodes).is_ok());
+    if let Some(expected) = whole_exp {
+        if swap_one_using(
+            cache,
+            mount_hub,
+            mount_hub,
+            mount_root,
+            stamp,
+            true,
+            &expected,
+            protected_inodes,
+            ctx,
+            &mut res,
+            rename_exchange,
+        ) {
+            res.whole_cache = true;
+            res.moved = repos.iter().map(|(r, _)| r.dir.clone()).collect();
+        }
+    } else {
+        res.leftovers.extend(leftover_asides(cache));
+        for item in repos {
+            if cancelled() {
+                break;
+            }
+            let target = mount_hub.join(item.0.dir.file_name().unwrap_or_default());
+            let expected = build_expected(None, std::slice::from_ref(item));
+            if swap_one_using(
+                &item.0.dir,
+                &target,
+                mount_hub,
+                mount_root,
+                stamp,
+                false,
+                &expected,
+                protected_inodes,
+                ctx,
+                &mut res,
+                rename_exchange,
+            ) {
+                res.moved.push(item.0.dir.clone());
+            }
+            if res.error.is_some() {
+                break;
+            }
+        }
+        let shared_blobs = cache.join("blobs");
+        if try_whole
+            && shared_blobs.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && !res.whole_cache
+        {
+            res.shared_blobs_left = Some(shared_blobs);
+        }
+    }
+    res.leftovers.sort();
+    res.leftovers.dedup();
+    res
+}
+
+fn record_swap(
+    outcomes: &Mutex<Vec<RepoOutcome>>,
+    verified_dirs: &[(usize, PathBuf)],
+    swapped: &SwapResult,
+    progress: &Mutex<ImportProgress>,
+    notes: &Mutex<Vec<String>>,
+) {
+    if !swapped.moved.is_empty() {
+        let mut o = outcomes.lock();
+        for d in &swapped.moved {
+            for (idx, vd) in verified_dirs {
+                if vd == d
+                    && let Some(x) = o.get_mut(*idx)
+                {
+                    x.moved = true;
+                }
+            }
+        }
+    }
+    let mut n = notes.lock();
+    if let Some(aside) = &swapped.aside_left {
+        tracing::warn!(aside = %aside.display(), "hf import: swap-back failed; original files preserved");
+        n.push(format!(
+            "original files preserved at {} (swap-back failed)",
+            aside.display()
+        ));
+    }
+    for (aside, summary) in &swapped.kept_asides {
+        tracing::warn!(aside = %aside.display(), %summary, "hf import: kept source/set-aside tree");
+        n.push(format!("kept {}: {summary}", aside.display()));
+    }
+    for (aside, err) in &swapped.unremoved_asides {
+        tracing::warn!(aside = %aside.display(), error = %err, "hf import: old tree could not be removed");
+        n.push(format!(
+            "old tree left at {}: could not remove ({err})",
+            aside.display()
+        ));
+    }
+    if let Some(blobs) = &swapped.shared_blobs_left {
+        n.push(format!(
+            "shared blobs left at {} (whole cache not replaced)",
+            blobs.display()
+        ));
+    }
+    for left in &swapped.leftovers {
+        n.push(format!("leftover from an earlier move: {}", left.display()));
+    }
+    drop(n);
+    if let Some(e) = &swapped.error {
+        progress.lock().errors.push(format!("moving: {e}"));
+    }
+}
+
+/// Cancellation summary reflecting what really happened at the sources.
+fn cancelled_message(swapped: &SwapResult, total_repos: usize) -> String {
+    let mut msg = if swapped.whole_cache {
+        "cancelled; repos already imported stay, source cache replaced by a link".into()
+    } else if !swapped.moved.is_empty() {
+        let names: Vec<String> = swapped
+            .moved
+            .iter()
+            .map(|d| {
+                let s = d
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                repo_meta(&s).map_or(s, |(id, _)| id)
+            })
+            .collect();
+        let tail = if swapped.moved.len() < total_repos && swapped.aside_left.is_none() {
+            " (the rest left alone)"
+        } else {
+            ""
+        };
+        format!(
+            "cancelled; repos already imported stay, sources replaced by links before it stopped: {}{tail}",
+            names.join(", ")
+        )
+    } else if let Some(aside) = &swapped.aside_left {
+        format!(
+            "cancelled; repos already imported stay, source moved aside at {}",
+            aside.display()
+        )
+    } else {
+        "cancelled; repos already imported stay, sources untouched".into()
+    };
+    if !swapped.kept_asides.is_empty() {
+        let paths: Vec<_> = swapped
+            .kept_asides
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect();
+        msg.push_str(&format!("; kept old tree at {}", paths.join(", ")));
+    }
+    if let Some(e) = &swapped.error {
+        msg.push_str(&format!(" (moving: {e})"));
+    }
+    msg
 }
 
 /// The import's last step: `share` each repo in `names` (directory names),
@@ -714,7 +1742,7 @@ fn used_blobs(r: &SrcRepo) -> Vec<&String> {
         .iter()
         .flat_map(|(_, f)| f.iter())
         .filter_map(|(_, f)| match f {
-            SnapFile::Blob(e) => Some(e),
+            SnapFile::Blob(e, _) => Some(e),
             _ => None,
         })
         .collect();
@@ -727,7 +1755,7 @@ fn plain_count(r: &SrcRepo) -> u64 {
     r.snapshots
         .iter()
         .flat_map(|(_, f)| f.iter())
-        .filter(|(_, f)| matches!(f, SnapFile::Plain(_)))
+        .filter(|(_, f)| matches!(f, SnapFile::Plain(..)))
         .count() as u64
 }
 
@@ -2776,11 +3804,11 @@ mod fetch_tests {
 }
 
 #[cfg(test)]
-mod move_disabled_tests {
+mod move_cancel_and_record_tests {
     use super::*;
 
     #[test]
-    fn move_option_still_deserializes_and_refusal_message_is_clear() {
+    fn move_option_deserializes_and_cancelled_message_reflects_actual_state() {
         let opts: HfImportOptions = serde_json::from_value(serde_json::json!({
             "src": "/tmp/hf",
             "hub": "/hub",
@@ -2788,9 +3816,94 @@ mod move_disabled_tests {
         }))
         .unwrap();
         assert!(opts.r#move);
+
+        let untouched = SwapResult::default();
         assert_eq!(
-            MOVE_DISABLED_MSG,
-            "--move is disabled for safety (#1512): run 'nest hf import' without --move, verify the imported models under the SparkNest mount, then remove the old cache directory manually. Do not remove that directory if it is the SparkNest mount itself, a symlink to it, or a bind mount of it."
+            cancelled_message(&untouched, 2),
+            "cancelled; repos already imported stay, sources untouched"
+        );
+
+        let partial = SwapResult {
+            moved: vec![PathBuf::from("/cache/models--org--a")],
+            ..Default::default()
+        };
+        let msg = cancelled_message(&partial, 2);
+        assert!(
+            msg.contains("org/a") && msg.contains("(the rest left alone)"),
+            "{msg}"
+        );
+
+        let aside_only = SwapResult {
+            aside_left: Some(PathBuf::from("/home/.hub.sparknest-moved-7")),
+            error: Some(std::io::Error::other("swap-back failed")),
+            ..Default::default()
+        };
+        let msg = cancelled_message(&aside_only, 1);
+        assert!(msg.contains("/home/.hub.sparknest-moved-7"), "{msg}");
+    }
+
+    #[test]
+    fn record_swap_reports_aside_left_kept_unremoved_and_shared_blobs() {
+        let outcomes = Mutex::new(vec![RepoOutcome {
+            repo: "org/a".into(),
+            status: "done".into(),
+            ..Default::default()
+        }]);
+        let progress = Mutex::new(ImportProgress::default());
+        let notes = Mutex::new(Vec::new());
+        let swapped = SwapResult {
+            aside_left: Some(PathBuf::from("/home/.hub.sparknest-moved-7")),
+            kept_asides: vec![(
+                PathBuf::from("/home/hub/models--org--b"),
+                "1 unimported".into(),
+            )],
+            unremoved_asides: vec![(PathBuf::from("/home/.a.sparknest-moved-7"), "EACCES".into())],
+            shared_blobs_left: Some(PathBuf::from("/home/hub/blobs")),
+            leftovers: vec![PathBuf::from("/home/.hub.sparknest-moved-1")],
+            error: Some(std::io::Error::other(
+                "restore from /home/.hub.sparknest-moved-7 failed",
+            )),
+            ..Default::default()
+        };
+        record_swap(
+            &outcomes,
+            &[(0, PathBuf::from("/home/hub/models--org--a"))],
+            &swapped,
+            &progress,
+            &notes,
+        );
+        let n = notes.lock();
+        assert!(
+            n.iter()
+                .any(|s| s.contains("original files preserved at /home/.hub.sparknest-moved-7")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|s| s.contains("kept /home/hub/models--org--b")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|s| s.contains("old tree left at /home/.a.sparknest-moved-7")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|s| s.contains("shared blobs left at /home/hub/blobs")),
+            "{n:?}"
+        );
+        assert!(
+            n.iter()
+                .any(|s| s.contains("leftover from an earlier move")),
+            "{n:?}"
+        );
+        assert!(
+            progress
+                .lock()
+                .errors
+                .iter()
+                .any(|e| e.contains("/home/.hub.sparknest-moved-7"))
         );
     }
 }
