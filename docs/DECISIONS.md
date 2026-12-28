@@ -4616,9 +4616,21 @@ new message, `PushMsg::Times`; the record keeps them per source as
 - **The times never hold a load up.** The source waits at most 200 ms for
   the hub to take them, every tick and before `SourceDone`; a `Times` the
   hub is slow to answer is given up.
-- **After the hub ended a load** (failed, or its last source done) it
-  drops later reports: the record has each source's last report before,
-  at most a tick (250 ms) old.
+- **The times are best effort.** After the hub ended a load (failed, or
+  its last source done) it drops later reports, and a report it did not
+  take within the 200 ms is given up. The record has the last report that
+  arrived: it may be several ticks old, and a source's times may be
+  missing altogether.
+
+**A call that is dropped leaves no request waiting.** Giving a report up
+drops its RPC call, as timeouts around calls did before (`nest-rpc`'s own
+pings and path probes). `Conn::call` left such a call's entry among the
+connection's waiting requests until the connection closed; if its frame
+had not been sent, for good. The connection then always had "a request
+waiting": while it was otherwise idle it was probed every half silence
+budget, and each entry kept a few bytes. A peer that answered the probes
+was never failed over for it. The entry now goes when the call ends or is
+dropped; a late answer finds none and is ignored.
 
 **Compatibility.** `Times` is appended to `PushMsg`. An older hub refuses
 it and the source goes on; an older source sends none and its times read

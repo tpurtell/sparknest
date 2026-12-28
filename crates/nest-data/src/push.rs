@@ -1755,9 +1755,11 @@ impl Push {
     }
 
     /// A source's times so far: into the load's record, while the load
-    /// runs. What a source reports after the hub ended the load (it failed,
-    /// or its last source was done) is dropped: the record then has the
-    /// times of the source's last report before, at most a tick older.
+    /// runs. Best effort: what a source reports after the hub ended the
+    /// load (it failed, or its last source was done) is dropped, and a
+    /// report the hub did not take within `TIMES_WAIT` is given up, so the
+    /// record has the last report that did arrive, which may be several
+    /// ticks old, or none at all.
     fn times(&self, group: u64, source: Src, times: crate::push_record::SourceTimes) {
         let mut st = self.state.lock();
         let State { hub, history, .. } = &mut *st;
@@ -3181,10 +3183,17 @@ impl Counters {
     /// source that hangs waiting shows what it waits for. That wait is
     /// added to its total only when it ends, so never twice.
     fn times(&self, group: u64, source: Src) -> PushMsg {
-        let mut t = *self.times.lock();
-        if let Some((what, since)) = t.running {
-            *t.of(what) += since.elapsed().as_nanos() as u64;
-        }
+        // The wait's time so far is read while the lock is held: one that
+        // ends meanwhile is in its total or in this, never in neither.
+        let mut t = {
+            let guard = self.times.lock();
+            let mut t = *guard;
+            if let Some((what, since)) = t.running {
+                *t.of(what) += since.elapsed().as_nanos() as u64;
+            }
+            t
+        };
+        t.running = None;
         PushMsg::Times {
             group,
             source,

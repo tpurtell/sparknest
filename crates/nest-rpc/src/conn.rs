@@ -168,6 +168,20 @@ type ConnSlot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
 
 type Pending = Mutex<HashMap<u64, oneshot::Sender<Result<Bytes, RpcError>>>>;
 
+/// A request of ours while its `call` waits: taken out of `Pending` when
+/// that call ends or is dropped. An answer that comes later finds no entry
+/// and is ignored.
+struct Waiting<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.id);
+    }
+}
+
 type SharedDial = futures::future::Shared<BoxFuture<'static, Result<Arc<Conn>, RpcError>>>;
 
 /// How long a connection has gone without a word from the peer while we
@@ -478,6 +492,16 @@ impl Conn {
                 };
             }
         }
+        // From here on the request is no longer waiting once this call
+        // ends, however it ends: answered, failed, or dropped by a caller
+        // that stopped waiting (a timeout around it). An entry left behind
+        // would never go on a live connection (if its frame was not sent,
+        // no answer names it), and `silence` would see a request waiting
+        // for as long as the connection lasts.
+        let _waiting = Waiting {
+            pending: &self.pending,
+            id,
+        };
         if !self.alive()
             || self
                 .tx
@@ -490,7 +514,6 @@ impl Conn {
                 .await
                 .is_err()
         {
-            self.pending.lock().remove(&id);
             return Err(RpcError::Unreachable(self.peer, crate::CLOSED.into()));
         }
         rx.await
@@ -1014,6 +1037,78 @@ async fn serve(inner: Arc<Inner>, mut s: TcpStream) {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    /// A caller that stops waiting before its request was even sent (the
+    /// send queue is full) leaves nothing behind: on the connection, which
+    /// stays up, no request is waiting, and the next one is answered.
+    #[tokio::test]
+    async fn a_call_dropped_before_it_was_sent_leaves_no_request_waiting() {
+        let a = node(1, b"s").await;
+        let b = node(2, b"s").await;
+        a.set_peer(NodeId(2), b.local_addr());
+        let c = a.conn(NodeId(2)).await.unwrap();
+        assert_eq!(
+            &c.call(7, Bytes::from_static(b"x")).await.unwrap()[..],
+            b"2<-1:x"
+        );
+        assert!(c.silence().is_none());
+        // Every place in the send queue is taken: the call's frame waits.
+        let full = c.tx.clone();
+        let places = full.reserve_many(full.capacity()).await.unwrap();
+        let call = c.call(7, Bytes::from_static(b"never sent"));
+        let short = Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, call).await.is_err());
+        assert!(c.pending.lock().is_empty());
+        assert!(c.silence().is_none(), "{:?}", c.silence());
+        drop(places);
+        // Alive, and its silence clock starts again with the next request.
+        assert!(c.alive());
+        assert_eq!(
+            &c.call(7, Bytes::from_static(b"y")).await.unwrap()[..],
+            b"2<-1:y"
+        );
+        assert!(c.pending.lock().is_empty() && c.silence().is_none());
+    }
+
+    /// A caller that stops waiting after its request was sent: the answer
+    /// comes later, finds nobody, and is ignored; the connection goes on.
+    #[tokio::test]
+    async fn an_answer_to_a_call_that_was_dropped_is_ignored() {
+        let a = node(1, b"s").await;
+        let b = node(2, b"s").await;
+        let answered = Arc::new(AtomicBool::new(false));
+        let did = answered.clone();
+        b.register(
+            9,
+            Arc::new(move |_p: NodeId, _b: Bytes| {
+                let did = did.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    did.store(true, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"late"))
+                }
+                .boxed()
+            }),
+        );
+        a.set_peer(NodeId(2), b.local_addr());
+        let c = a.conn(NodeId(2)).await.unwrap();
+        let call = c.call(9, Bytes::new());
+        let short = Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, call).await.is_err());
+        assert!(c.pending.lock().is_empty());
+        assert!(c.silence().is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !answered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the handler never answered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Its late answer is on the wire before this one's.
+        assert_eq!(
+            &c.call(7, Bytes::from_static(b"z")).await.unwrap()[..],
+            b"2<-1:z"
+        );
+        assert!(c.alive() && c.pending.lock().is_empty() && c.silence().is_none());
+    }
 
     async fn node(id: u64, secret: &[u8]) -> Rpc {
         let rpc = Rpc::bind(RpcConfig {
