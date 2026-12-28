@@ -331,7 +331,9 @@ enum Cmd {
         src: PathBuf,
         dst: String,
         /// Remove the sources once imported. Do not modify or rename files in
-        /// the source tree while --move is running.
+        /// the source tree while --move is running. Requires `RENAME_NOREPLACE`
+        /// support and free directory space to stage unlinks; refuses safely
+        /// otherwise.
         #[arg(long = "move")]
         mv: bool,
         /// none | all | blobs | auto (follow the destination's policy)

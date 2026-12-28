@@ -637,7 +637,7 @@ impl StageDir {
         self.fd.as_ref().expect("StageDir open").as_raw_fd()
     }
 
-    fn restore_entry(&self, slot: &CStr, orig_name: &CStr) {
+    fn restore_entry(&self, slot: &CStr, orig_name: &CStr) -> String {
         // First try putting the mismatched entry straight back at its original
         // name without overwriting anything (`RENAME_NOREPLACE`).
         // SAFETY: both fds are valid open directories and both names are NUL-terminated.
@@ -651,7 +651,7 @@ impl StageDir {
             )
         };
         if rc == 0 {
-            return;
+            return "restored to original name".to_string();
         }
         // If another writer already created `orig_name`, preserve the isolated
         // file under a unique sibling name rather than overwriting or dropping it.
@@ -660,7 +660,7 @@ impl StageDir {
             let nonce: u64 = rand::random();
             let mut candidate = base.to_vec();
             candidate.extend_from_slice(format!(".sparknest-kept.{nonce:016x}").as_bytes());
-            if let Ok(c_cand) = CString::new(candidate) {
+            if let Ok(c_cand) = CString::new(candidate.clone()) {
                 // SAFETY: valid directory fds and NUL-terminated single names.
                 let rc = unsafe {
                     libc::renameat2(
@@ -672,10 +672,17 @@ impl StageDir {
                     )
                 };
                 if rc == 0 {
-                    return;
+                    return format!(
+                        "preserved as {} in parent directory",
+                        String::from_utf8_lossy(&candidate)
+                    );
                 }
             }
         }
+        format!(
+            "left in staging directory {}/0",
+            self.name.to_string_lossy()
+        )
     }
 
     fn unlink_verified(
@@ -736,9 +743,9 @@ impl StageDir {
         let st = match fstatat_nofollow_raw(self.stage_fd(), slot) {
             Ok(st) => st,
             Err(e) => {
-                self.restore_entry(slot, name);
+                let where_kept = self.restore_entry(slot, name);
                 return Err(NestError::Invalid(format!(
-                    "refusing import --move: cannot verify staged {}: {e}",
+                    "refusing import --move: cannot verify staged {}: {e} ({where_kept})",
                     display_path.display()
                 )));
             }
@@ -747,9 +754,9 @@ impl StageDir {
         let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
         if (st.st_mode & libc::S_IFMT) != expect_mode_type || (dev, ino) != (expect_dev, expect_ino)
         {
-            self.restore_entry(slot, name);
+            let where_kept = self.restore_entry(slot, name);
             return Err(NestError::Invalid(format!(
-                "refusing import --move: source entry {} changed before unlink (restored untouched)",
+                "refusing import --move: source entry {} changed before unlink ({where_kept})",
                 display_path.display()
             )));
         }
@@ -760,9 +767,9 @@ impl StageDir {
         if rc != 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() != std::io::ErrorKind::NotFound {
-                self.restore_entry(slot, name);
+                let where_kept = self.restore_entry(slot, name);
                 return Err(NestError::Io(format!(
-                    "unlinking {}: {e}",
+                    "unlinking {}: {e} ({where_kept})",
                     display_path.display()
                 )));
             }

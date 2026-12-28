@@ -1026,7 +1026,7 @@ fn rename_exchange(a: &Path, b: &Path) -> bool {
 /// Regression test (#1530 R2): concurrent same-directory `RENAME_EXCHANGE`
 /// chaos while `import --move` runs must NEVER lose any file's content (every
 /// original payload remains either on disk in `src` or readable in the
-/// namespace) and must NEVER commit a partner's content under the wrong name.
+/// namespace).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn import_move_name_exchange_chaos_loses_no_content() {
     use std::collections::BTreeSet;
