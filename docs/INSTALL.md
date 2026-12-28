@@ -9,6 +9,8 @@ own hosts.
 
 - Linux with glibc 2.39 or newer (Ubuntu 24.04+), x86_64 or arm64.
 - FUSE 3 from the distribution (`sudo apt install fuse3`, for `fusermount3`).
+- `python3` (e.g. `sudo apt install python3`) for the `sparknest-rdma-counters`
+  and `sparknest-fabric-qos` helper tools.
 - RDMA (RoCE v2 or InfiniBand) with rdma-core for fabric-speed transfers.
   Without it, set `fabric.mode = "tcp"`; everything else works.
 - An odd number of voting hosts is usual; three tolerate one failure, seven
