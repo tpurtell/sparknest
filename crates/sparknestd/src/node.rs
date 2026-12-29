@@ -938,9 +938,14 @@ impl Node {
         if let Some(l) = self.vfs.lanes() {
             l.shutdown();
         }
+        // Close data producer admission under synchronization before shutting
+        // down metadata/Raft so no paused releaser, delayed retry, effect, or
+        // reconciliation task can enqueue new work behind `drain_in_flight()`.
         self.data.shutdown();
         let flushed = self.meta.shutdown().await;
         if mark_clean {
+            // Fences any ongoing reconciliation and drains already-accepted
+            // in-flight syncs plus their follow-up unlinks before `end_clean()`.
             self.data.drain_in_flight().await;
         }
         self.rpc.shutdown();

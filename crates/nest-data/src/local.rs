@@ -155,6 +155,10 @@ struct DeleteGate {
     held: HashMap<(StoreId, ObjectKey), HeldDelete>,
     pending_sync: HashMap<(StoreId, ObjectKey), PendingSyncDelete>,
     next_sync_seq: u64,
+    /// Set once shutdown closes producer admission into `shards`, `sync_shards`,
+    /// and delete releases. While true, only already-accepted in-flight
+    /// `pending_sync` completions may submit their follow-up `ObjOp::Delete`.
+    shutdown_closed: bool,
 }
 
 impl DeleteGate {
@@ -441,6 +445,23 @@ pub struct DataNode {
     /// `sync_replacement_before_delete` executes (#1626).
     #[cfg(debug_assertions)]
     pub before_pre_delete_sync: nest_store::Hook,
+    /// Tests: run in `spawn_delete_releaser` right after passing its stop check
+    /// with ready held deletes and right before calling
+    /// `release_ready_held_deletes` (#1626).
+    #[cfg(debug_assertions)]
+    pub before_releaser_release: nest_store::Hook,
+    /// Tests: run in `submit_sync_later` right after waking and passing its
+    /// stop check, right before acquiring `delete_gate` to re-enqueue (#1626).
+    #[cfg(debug_assertions)]
+    pub before_sync_retry_enqueue: nest_store::Hook,
+    /// Tests: run in `submit_later` right after waking and passing its stop
+    /// check, right before acquiring `delete_gate` to re-enqueue (#1626).
+    #[cfg(debug_assertions)]
+    pub before_op_retry_enqueue: nest_store::Hook,
+    /// Tests: run in `reconcile` right after passing its initial shutdown
+    /// check, right before acquiring the exclusive `work` write lock (#1626).
+    #[cfg(debug_assertions)]
+    pub before_reconcile_lock: nest_store::Hook,
     /// Tests: how many of the next `try_writing` fail.
     #[cfg(debug_assertions)]
     pub failing_reads: AtomicU64,
@@ -592,6 +613,14 @@ impl DataNode {
             before_walk: Default::default(),
             #[cfg(debug_assertions)]
             before_pre_delete_sync: Default::default(),
+            #[cfg(debug_assertions)]
+            before_releaser_release: Default::default(),
+            #[cfg(debug_assertions)]
+            before_sync_retry_enqueue: Default::default(),
+            #[cfg(debug_assertions)]
+            before_op_retry_enqueue: Default::default(),
+            #[cfg(debug_assertions)]
+            before_reconcile_lock: Default::default(),
             #[cfg(debug_assertions)]
             failing_reads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -1192,8 +1221,40 @@ impl DataNode {
         self.admitted.store(true, Ordering::SeqCst);
     }
 
+    /// Close producer admission under `delete_gate` and notify all background
+    /// tasks to stop. Once this returns, no releaser, delayed retry, effect
+    /// handler, or reconciliation task can enqueue new work into `shards` or
+    /// `sync_shards`; already-accepted in-flight `pending_sync` operations may
+    /// still submit their follow-up `ObjOp::Delete` unlinks so
+    /// [`Self::drain_in_flight`] can finish them cleanly.
     pub fn shutdown(&self) {
+        self.delete_gate.lock().shutdown_closed = true;
         let _ = self.stopping.send(true);
+        let _ = self.starting.lock().take();
+    }
+
+    fn is_shutdown_closed(&self) -> bool {
+        self.delete_gate.lock().shutdown_closed
+    }
+
+    #[cfg(debug_assertions)]
+    fn run_before_releaser_release_hook(&self) {
+        let durable = self
+            .meta
+            .get()
+            .map_or(0, |m| m.cluster_durable_meta_index());
+        let has_ready = self
+            .delete_gate
+            .lock()
+            .held
+            .values()
+            .any(|h| h.index <= durable);
+        if has_ready {
+            let hook = self.before_releaser_release.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
     }
 
     fn shard(&self, file: FileId) -> &mpsc::UnboundedSender<ObjOp> {
@@ -1228,6 +1289,7 @@ impl DataNode {
         index: u64,
         target: ObjectKey,
     ) {
+        debug_assert!(!gate.shutdown_closed);
         let (target, seq) = gate.begin_sync(store, key, index, target);
         self.submit_sync(SyncOp::SyncAndDelete {
             store,
@@ -1261,15 +1323,23 @@ impl DataNode {
         self.flush_shards().await;
     }
 
-    /// Wait for already-dispatched object ops and off-shard pre-delete
-    /// replacement syncs (plus any resulting `ObjOp::Delete` ops) without
-    /// issuing cluster metadata sync RPCs or releasing deletes still waiting
-    /// on voter majority durability.
+    /// Close producer admission, fence any ongoing reconciliation, and wait for
+    /// already-dispatched object ops and off-shard pre-delete replacement syncs
+    /// (plus any resulting `ObjOp::Delete` ops) without issuing cluster
+    /// metadata sync RPCs or releasing deletes still waiting on voter majority
+    /// durability.
     ///
     /// Used on orderly shutdown so in-flight pre-delete syncs and follow-up
     /// unlinks finish cleanly before writing the clean-shutdown marker, while
-    /// still-held deletes remain intact on disk.
+    /// late producers cannot enqueue behind the flush barriers and deferred
+    /// held deletes remain intact on disk.
     pub async fn drain_in_flight(&self) {
+        self.shutdown();
+        // Quiesce any ongoing `reconcile()` / `scan()` (holding `work`
+        // exclusively) and any currently executing `ObjOp` before flushing the
+        // queues. Late `reconcile()` callers acquiring `work` afterward observe
+        // `shutdown_closed` and exit immediately without touching disk.
+        drop(self.work.write().await);
         self.flush_shards().await;
         self.flush_sync_shards().await;
         self.flush_shards().await;
@@ -1362,28 +1432,21 @@ impl DataNode {
         if !archive {
             self.st.lock().fenced.insert((store, key));
         }
-        if self.is_meta_durable(index) {
-            self.dispatch_delete(store, key, index, archive, sync_before);
+        let durable = self.is_meta_durable(index);
+        let mut gate = self.delete_gate.lock();
+        if !durable || gate.shutdown_closed {
+            gate.insert_held(store, key, index, archive, sync_before);
+            let notify = !gate.shutdown_closed;
+            drop(gate);
+            if notify {
+                self.held_notify.notify_one();
+            }
             return;
         }
-        let mut gate = self.delete_gate.lock();
-        gate.insert_held(store, key, index, archive, sync_before);
-        drop(gate);
-        self.held_notify.notify_one();
-    }
-
-    fn dispatch_delete(
-        &self,
-        store: StoreId,
-        key: ObjectKey,
-        index: u64,
-        archive: bool,
-        sync_before: Option<ObjectKey>,
-    ) {
         if archive {
+            drop(gate);
             self.spawn_archive_delete(store, key);
         } else if let Some(target) = sync_before {
-            let mut gate = self.delete_gate.lock();
             self.enqueue_sync_delete_locked(&mut gate, store, key, index, target);
         } else {
             self.submit(ObjOp::Delete { store, key });
@@ -1391,6 +1454,9 @@ impl DataNode {
     }
 
     fn spawn_archive_delete(&self, store: StoreId, key: ObjectKey) {
+        if *self.stopping.borrow() || self.is_shutdown_closed() {
+            return;
+        }
         let primary = self
             .archive_row(store)
             .and_then(|(_, c)| c.gateways.first().copied());
@@ -1398,9 +1464,13 @@ impl DataNode {
             && let Some(a) = self.archive(store)
         {
             let weak = self.weak.clone();
+            let mut stop = self.stopping.subscribe();
             tokio::spawn(async move {
                 let start = std::time::Instant::now();
                 while let Some(d) = weak.upgrade() {
+                    if *stop.borrow() || d.is_shutdown_closed() {
+                        return;
+                    }
                     match d.remove_archive(a.id, &a.store, key).await {
                         Ok(Removal::Claimed) => {}
                         // Don't strand a worker on an abandoned marker.
@@ -1414,7 +1484,11 @@ impl DataNode {
                         }
                     }
                     drop(d);
-                    tokio::time::sleep(CLAIMED_RETRY).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|s| *s) => return,
+                        _ = tokio::time::sleep(CLAIMED_RETRY) => {}
+                    }
                 }
             });
         }
@@ -1426,6 +1500,9 @@ impl DataNode {
             .get()
             .map_or(0, |m| m.cluster_durable_meta_index());
         let mut gate = self.delete_gate.lock();
+        if gate.shutdown_closed {
+            return 0;
+        }
         let ready_keys: Vec<(StoreId, ObjectKey)> = gate
             .held
             .iter()
@@ -1483,13 +1560,20 @@ impl DataNode {
     /// space-pressure reclamation on `ENOSPC`, and `Claim::look` before
     /// reusing a held key). Returns the number of held deletes released.
     pub async fn flush_held_deletes(&self) -> usize {
+        if self.is_shutdown_closed() {
+            self.flush_sync_shards().await;
+            return 0;
+        }
         let mut released = self.release_ready_held_deletes();
         if let Some((_, max_idx)) = self.held_index_bounds()
             && let Some(meta) = self.meta.get()
+            && !self.is_shutdown_closed()
         {
             // First check if voters have already checkpointed/synced past
             // `max_idx` (zero fsyncs).
-            if meta.refresh_cluster_durable_meta(max_idx).await < max_idx {
+            if meta.refresh_cluster_durable_meta(max_idx).await < max_idx
+                && !self.is_shutdown_closed()
+            {
                 // Still undurable: run one majority `Sync` barrier so we never
                 // unlink ahead of durable metadata, failing safe without
                 // blocking if quorum is unavailable.
@@ -1519,10 +1603,15 @@ impl DataNode {
         tokio::spawn(async move {
             loop {
                 let Some(d) = weak.upgrade() else { return };
-                if *stop.borrow() {
+                if *stop.borrow() || d.is_shutdown_closed() {
                     return;
                 }
+                #[cfg(debug_assertions)]
+                d.run_before_releaser_release_hook();
                 d.release_ready_held_deletes();
+                if *stop.borrow() || d.is_shutdown_closed() {
+                    return;
+                }
                 let Some((min_idx, _)) = d.held_index_bounds() else {
                     let notified = held_notify.notified();
                     tokio::pin!(notified);
@@ -1549,7 +1638,15 @@ impl DataNode {
                 }
                 if durable >= min_idx {
                     if let Some(d) = weak.upgrade() {
+                        if d.is_shutdown_closed() {
+                            return;
+                        }
+                        #[cfg(debug_assertions)]
+                        d.run_before_releaser_release_hook();
                         d.release_ready_held_deletes();
+                        if *stop.borrow() || d.is_shutdown_closed() {
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -1568,7 +1665,7 @@ impl DataNode {
     }
 
     fn submit_later(&self, op: ObjOp) {
-        if *self.stopping.borrow() {
+        if *self.stopping.borrow() || self.is_shutdown_closed() {
             return;
         }
         let weak = self.weak.clone();
@@ -1582,13 +1679,23 @@ impl DataNode {
             if let Some(d) = weak.upgrade()
                 && !*d.stopping.borrow()
             {
-                d.submit(op);
+                #[cfg(debug_assertions)]
+                {
+                    let hook = d.before_op_retry_enqueue.0.lock().unwrap().take();
+                    if let Some(f) = hook {
+                        f();
+                    }
+                }
+                let gate = d.delete_gate.lock();
+                if !gate.shutdown_closed {
+                    d.submit(op);
+                }
             }
         });
     }
 
     fn submit_sync_later(&self, store: StoreId, key: ObjectKey, target: ObjectKey, seq: u64) {
-        if *self.stopping.borrow() {
+        if *self.stopping.borrow() || self.is_shutdown_closed() {
             return;
         }
         let weak = self.weak.clone();
@@ -1602,11 +1709,19 @@ impl DataNode {
             if let Some(d) = weak.upgrade()
                 && !*d.stopping.borrow()
             {
+                #[cfg(debug_assertions)]
+                {
+                    let hook = d.before_sync_retry_enqueue.0.lock().unwrap().take();
+                    if let Some(f) = hook {
+                        f();
+                    }
+                }
                 let gate = d.delete_gate.lock();
-                if gate
-                    .pending_sync
-                    .get(&(store, key))
-                    .is_some_and(|p| p.seq == seq)
+                if !gate.shutdown_closed
+                    && gate
+                        .pending_sync
+                        .get(&(store, key))
+                        .is_some_and(|p| p.seq == seq)
                 {
                     d.submit_sync(SyncOp::SyncAndDelete {
                         store,
@@ -1633,8 +1748,8 @@ impl DataNode {
             SmEvent::Resync { .. } => {
                 // State was replaced wholesale; reconcile off the apply path
                 // with the workers held.
-                if self.meta.get().is_none() {
-                    return; // still starting: attach() reconciles anyway
+                if self.meta.get().is_none() || self.is_shutdown_closed() {
+                    return; // still starting or shutting down
                 }
                 if !self.admitted.load(Ordering::SeqCst) {
                     // Recovering (ADR-026): the recovery fsck settles the
@@ -1660,12 +1775,21 @@ impl DataNode {
         let mut stop = self.stopping.subscribe();
         tokio::spawn(async move {
             tokio::select! {
-                _ = meta.wait_current() => {}
+                biased;
                 _ = stop.wait_for(|s| *s) => return,
+                _ = meta.wait_current() => {}
+            }
+            if *stop.borrow() {
+                return;
             }
             if let Some(d) = weak.upgrade() {
+                if d.is_shutdown_closed() {
+                    return;
+                }
                 d.checked.store(true, Ordering::SeqCst);
-                if let Err(e) = d.scan(true).await {
+                if let Err(e) = d.scan(true).await
+                    && !d.is_shutdown_closed()
+                {
                     tracing::error!(error = %e, "reconcile failed");
                 }
             }
@@ -1674,10 +1798,18 @@ impl DataNode {
     }
 
     fn spawn_reconcile(&self) {
+        if *self.stopping.borrow() || self.is_shutdown_closed() {
+            return;
+        }
         let weak = self.weak.clone();
         tokio::spawn(async move {
             let Some(d) = weak.upgrade() else { return };
-            if let Err(e) = d.reconcile().await {
+            if *d.stopping.borrow() || d.is_shutdown_closed() {
+                return;
+            }
+            if let Err(e) = d.reconcile().await
+                && !d.is_shutdown_closed()
+            {
                 tracing::error!(error = %e, "reconcile failed");
             }
         });
@@ -1770,7 +1902,10 @@ impl DataNode {
             } if *owner == self.id => {
                 let key = ObjectKey::new(*file, *generation);
                 let from = from_gen.map(|g| ObjectKey::new(*file, g));
-                self.submit(ObjOp::Prepare { key, from, index });
+                let gate = self.delete_gate.lock();
+                if !gate.shutdown_closed {
+                    self.submit(ObjOp::Prepare { key, from, index });
+                }
             }
             Effect::Orphaned { file, sessions } => {
                 let mut st = self.st.lock();
@@ -2140,10 +2275,23 @@ impl DataNode {
         let Some(d) = self.weak.upgrade() else {
             anyhow::bail!("shutting down");
         };
+        if d.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
+        }
         // A task of its own: should the caller give up, the lock still stays
         // until the scan is over.
         tokio::spawn(async move {
+            #[cfg(debug_assertions)]
+            {
+                let hook = d.before_reconcile_lock.0.lock().unwrap().take();
+                if let Some(f) = hook {
+                    f();
+                }
+            }
             let _alone = d.work.clone().write_owned().await;
+            if d.is_shutdown_closed() {
+                anyhow::bail!("shutting down");
+            }
             d.scan(true).await
         })
         .await?
@@ -2154,11 +2302,22 @@ impl DataNode {
         let Some(d) = self.weak.upgrade() else {
             anyhow::bail!("shutting down");
         };
+        if self.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
+        }
         if refresh_durable {
             let applied = self.meta().applied_index();
             if applied > 0 && !self.is_meta_durable(applied) {
-                self.meta().refresh_cluster_durable_meta(applied).await;
+                let mut stop = self.stopping.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => anyhow::bail!("shutting down"),
+                    _ = self.meta().refresh_cluster_durable_meta(applied) => {}
+                }
             }
+        }
+        if self.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
         }
         let me = self.id;
         let disks: Vec<Arc<Archive>> = self.disks();
@@ -2171,6 +2330,9 @@ impl DataNode {
         let mut on_disks: HashMap<ObjectKey, StoreId> = HashMap::new();
         let mut disk_report = ReconcileReport::default();
         for disk in disks {
+            if self.is_shutdown_closed() {
+                anyhow::bail!("shutting down");
+            }
             let (d, st, id) = (d.clone(), disk.store.clone(), disk.id);
             match tokio::task::spawn_blocking(move || reconcile_disk(&d, &st, id, held)).await? {
                 Ok((r, working)) => {
@@ -2180,10 +2342,14 @@ impl DataNode {
                     disk_missing.extend(r.missing.into_iter().map(|k| (id, k)));
                     on_disks.extend(working.into_iter().map(|k| (k, id)));
                 }
+                Err(e) if self.is_shutdown_closed() => return Err(e),
                 Err(e) => {
                     tracing::error!(disk = %disk.name, error = %e, "reconciling a disk failed")
                 }
             }
+        }
+        if self.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
         }
         let elsewhere: HashSet<ObjectKey> = on_disks.keys().copied().collect();
         let mut report =
@@ -2199,8 +2365,10 @@ impl DataNode {
             );
         }
         report.deleted.extend(disk_report.deleted);
-        let mine = report.missing.iter().map(|k| (me.live_store(), *k));
-        self.spawn_retire(mine.chain(disk_missing).collect());
+        if !self.is_shutdown_closed() {
+            let mine = report.missing.iter().map(|k| (me.live_store(), *k));
+            self.spawn_retire(mine.chain(disk_missing).collect());
+        }
         let mut st = self.st.lock();
         let mine = me.live_store();
         st.fenced
@@ -2476,6 +2644,9 @@ fn reconcile_blocking(
             f();
         }
     }
+    if d.is_shutdown_closed() {
+        anyhow::bail!("shutting down");
+    }
     let (store, me) = (&d.store, d.id);
     // One view of both: a copy turned into a working object is in either.
     let mut c = d.meta().open_reader()?;
@@ -2493,6 +2664,9 @@ fn reconcile_blocking(
     let mut keep: HashSet<ObjectKey> = HashSet::new();
     let durable = d.is_meta_durable(applied_index);
     for a in &owned {
+        if d.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
+        }
         let key = ObjectKey::new(a.id, a.generation);
         keep.insert(key);
         if disk.contains_key(&key) || elsewhere.contains(&key) {
@@ -2553,6 +2727,9 @@ fn reconcile_blocking(
             .or_insert(k.generation);
     }
     for k in disk.keys() {
+        if d.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
+        }
         if expected.contains(k) || keep.contains(k) {
             report.kept += 1;
         } else if report
@@ -2633,6 +2810,9 @@ fn reconcile_disk(
     id: StoreId,
     held: bool,
 ) -> anyhow::Result<(ReconcileReport, Vec<ObjectKey>)> {
+    if d.is_shutdown_closed() {
+        anyhow::bail!("shutting down");
+    }
     let mut c = d.meta().open_reader()?;
     let c = c.transaction()?;
     let applied_index = nest_raft::last_applied_index(&c)?;
@@ -2662,6 +2842,9 @@ fn reconcile_disk(
             .or_insert(k.generation);
     }
     for k in disk.keys() {
+        if d.is_shutdown_closed() {
+            anyhow::bail!("shutting down");
+        }
         if expected.contains(k) {
             report.kept += 1;
         } else if owned.contains(k) {
@@ -2717,7 +2900,7 @@ async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work:
         if let RunOutcome::NeedDurableBeforeRekey { key, from, index } = outcome {
             // Sync metadata durably BEFORE rekeying `from -> key` in place
             // without holding `work`, so reconciliation can never deadlock.
-            if *node.stopping.borrow() {
+            if *node.stopping.borrow() || node.is_shutdown_closed() {
                 continue;
             }
             let mut stop = node.stopping.subscribe();
@@ -2733,11 +2916,14 @@ async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work:
             } else {
                 false
             };
-            if *node.stopping.borrow() {
+            if *node.stopping.borrow() || node.is_shutdown_closed() {
                 continue;
             }
             if synced {
                 let turn = work.clone().read_owned().await;
+                if *node.stopping.borrow() || node.is_shutdown_closed() {
+                    continue;
+                }
                 let node3 = node.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let _turn = turn;
@@ -2870,6 +3056,44 @@ mod tests {
         assert!(!gate.cancel_on_publish(store, other, 20));
         assert!(gate.is_empty());
         assert_eq!(gate.distinct_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_in_flight_closes_producer_admission_without_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(nest_store::ObjectStore::open(dir.path()).unwrap());
+        let (data, _handler) =
+            super::DataNode::new(nest_types::NodeId(1), store.clone(), Duration::from_secs(2));
+        let k1 = ObjectKey::new(FileId(101), Generation(1));
+        let k2 = ObjectKey::new(FileId(101), Generation(2));
+        store.create(k1).unwrap();
+        store.create(k2).unwrap();
+
+        // Closing admission via `drain_in_flight()` must release any untaken
+        // `starting` work guard without deadlocking, keep new deletes held
+        // rather than dispatching them, and refuse subsequent `release_ready_held_deletes`.
+        tokio::time::timeout(Duration::from_secs(2), data.drain_in_flight())
+            .await
+            .expect("drain_in_flight must not deadlock when attach() was never called");
+        assert!(data.is_shutdown_closed());
+
+        // Attempting to enqueue a durable delete (index 0) after shutdown
+        // closes admission must hold it instead of dispatching to shards/sync_shards.
+        data.enqueue_delete_with_sync(StoreId(1), k1, 0, false, Some(k2));
+        assert_eq!(data.release_ready_held_deletes(), 0);
+        assert_eq!(data.pending_sync_delete_count(), 0);
+        assert_eq!(data.held_delete_count(), 1);
+        data.flush_shards().await;
+        data.flush_sync_shards().await;
+        data.flush_shards().await;
+        assert!(
+            store.exists(k1),
+            "post-shutdown enqueue must remain held on disk"
+        );
+        assert!(
+            data.reconcile().await.is_err(),
+            "reconcile must fail closed once shutdown closes producer admission"
+        );
     }
 
     #[test]

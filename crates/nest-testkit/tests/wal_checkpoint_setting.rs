@@ -5230,6 +5230,402 @@ async fn orderly_shutdown_drains_in_flight_pre_delete_sync_and_keeps_uncheckpoin
     assert!(got_x[4096..].iter().all(|&b| b == 0x61));
 }
 
+/// Regression test for #1626 R2 (#5620):
+/// A `spawn_delete_releaser` task that already passed its `stopping` check and
+/// paused right before `release_ready_held_deletes()` MUST NOT be able to
+/// enqueue a late pre-delete sync behind `drain_in_flight()`'s sync flush (or
+/// after `end_clean()`), while an ALREADY-accepted in-flight pre-delete sync
+/// MUST still finish its follow-up `ObjOp::Delete` unlink before clean
+/// shutdown completes and deferred/unreleased held deletes stay intact on disk.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn orderly_shutdown_fences_paused_releaser_while_draining_accepted_sync() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let file_x = write_stable_file(&c, 1, "r2-accepted-x.bin", &[0x11u8; 16 << 10]).await;
+    let file_z = write_stable_file(&c, 1, "r2-paused-rel-z.bin", &[0x22u8; 16 << 10]).await;
+    let file_y = write_stable_file(&c, 1, "r2-deferred-y.bin", b"keep-uncheckpointed").await;
+    let k_x1 = ObjectKey::new(file_x, c.attr(1, file_x).unwrap().generation);
+    let k_x2 = ObjectKey::new(file_x, Generation(k_x1.generation.0 + 1));
+    let k_z1 = ObjectKey::new(file_z, c.attr(1, file_z).unwrap().generation);
+    let k_z2 = ObjectKey::new(file_z, Generation(k_z1.generation.0 + 1));
+    let k_y = ObjectKey::new(file_y, c.attr(1, file_y).unwrap().generation);
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let s1 = StoreHookGuard::register(store1.root());
+    s1.reset();
+
+    // 1. Dispatch an already-accepted pre-delete sync for `file_x` (`k_x1`)
+    //    and deterministically stall it on `sync_worker`.
+    let (fh_x, _) = c.node(1).vfs.open(file_x, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_x, 0, vec![0x33u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh_x, None).await;
+    c.eventually("file_x rewritten", Duration::from_secs(5), |c| {
+        c.attr(1, file_x)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_x2.generation)
+    })
+    .await;
+
+    let (x_entered_tx, x_entered_rx) = tokio::sync::oneshot::channel();
+    let (x_release_tx, x_release_rx) = std::sync::mpsc::channel::<()>();
+    *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = x_entered_tx.send(());
+        let _ = x_release_rx.recv();
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), x_entered_rx)
+        .await
+        .expect("accepted pre-delete sync for file_x must start before shutdown")
+        .unwrap();
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 1);
+
+    // 2. Rewrite `file_z` so `k_z1` sits in `delete_gate.held`, arm the
+    //    releaser pause hook right after its stop check and BEFORE
+    //    `release_ready_held_deletes()`, then advance durability so the
+    //    releaser wakes, passes its stop check, and pauses right before enqueue.
+    let (fh_z, _) = c.node(1).vfs.open(file_z, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_z, 0, vec![0x44u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh_z, None).await;
+    c.eventually("file_z rewritten", Duration::from_secs(5), |c| {
+        c.attr(1, file_z)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_z2.generation)
+    })
+    .await;
+
+    let (rel_entered_tx, rel_entered_rx) = tokio::sync::oneshot::channel();
+    let (rel_release_tx, rel_release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    *c.node(1).data.before_releaser_release.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = rel_entered_tx.send(());
+        let _ = tokio::task::block_in_place(|| rel_release_rx.recv());
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rel_entered_rx)
+        .await
+        .expect("delete releaser must pass stop check and pause before release_ready_held_deletes")
+        .unwrap();
+    assert!(store1.exists(k_z1));
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 1);
+
+    // 3. Unlink `file_y` without syncing metadata -> deferred in `held`.
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"r2-deferred-y.bin")
+        .await
+        .unwrap();
+    c.eventually("file_y deleted in metadata", Duration::from_secs(5), |c| {
+        c.attr(1, file_y).is_none()
+    })
+    .await;
+    assert!(store1.exists(k_x1) && store1.exists(k_z1) && store1.exists(k_y));
+
+    // Keep `data1` (and its shard/sync workers) alive past `c.stop(1)` so that
+    // if the late releaser WERE allowed to enqueue behind the flush, workers
+    // would actually execute the sync + delete and trip our assertions.
+    let data1 = c.node(1).data.clone();
+
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_done_check = shutdown_done.clone();
+    let unblocker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown_done_check.load(Ordering::SeqCst),
+            "shutdown must wait for already-accepted pre-delete sync k_x1"
+        );
+        let _ = x_release_tx.send(());
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), c.stop(1))
+        .await
+        .expect("orderly shutdown must complete while releaser is paused");
+    shutdown_done.store(true, Ordering::SeqCst);
+    unblocker.await.unwrap();
+
+    // Accepted sync + follow-up unlink finished before `end_clean()`.
+    assert!(
+        !store1.exists(k_x1),
+        "accepted pre-delete sync's follow-up unlink of k_x1 must complete before shutdown returns"
+    );
+    assert!(
+        s1.durable_objects().contains(&k_x2),
+        "k_x2 + shard dir must be durable before k_x1 was unlinked: {:?}",
+        s1.events()
+    );
+    assert!(store1.exists(k_z1) && store1.exists(k_y));
+    let marker = std::fs::read_to_string(c.state_dir(1).join("run.json")).unwrap();
+    assert!(
+        marker.contains("\"clean\": true") || marker.contains("\"clean\":true"),
+        "clean shutdown marker must be true: {marker}"
+    );
+
+    // 4. Release the paused releaser AFTER clean shutdown while workers are
+    //    still alive: `delete_gate.shutdown_closed` MUST prevent it from
+    //    enqueueing `k_z1` into `sync_shards` or `shards`.
+    let deletions_at_shutdown = data1.deletions();
+    s1.reset();
+    rel_release_tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    data1.drain_in_flight().await;
+
+    assert!(
+        store1.exists(k_z1),
+        "late paused releaser must not enqueue or unlink k_z1 after shutdown"
+    );
+    assert!(
+        store1.exists(k_y),
+        "uncheckpointed deferred delete k_y must stay intact on disk"
+    );
+    assert_eq!(
+        data1.deletions(),
+        deletions_at_shutdown,
+        "no post-shutdown object deletes may complete after releasing paused releaser"
+    );
+    assert!(
+        s1.events().is_empty(),
+        "no post-shutdown sync or delete I/O may occur after releasing paused releaser: {:?}",
+        s1.events()
+    );
+    assert_eq!(data1.pending_sync_delete_count(), 0);
+    assert_eq!(data1.held_delete_count(), 2);
+    drop(data1);
+
+    // Restart node 1 and verify clean recovery + intact rewritten files.
+    c.restart(1).await;
+    c.eventually(
+        "node 1 restarted and serving",
+        Duration::from_secs(15),
+        |c| c.node(1).data.caught_up() && c.node(1).data.lease_valid(),
+    )
+    .await;
+    let got_x = read_all_file(&c, 1, file_x).await;
+    assert_eq!(got_x.len(), 16 << 10);
+    assert!(got_x[..4096].iter().all(|&b| b == 0x33));
+    assert!(got_x[4096..].iter().all(|&b| b == 0x11));
+    let got_z = read_all_file(&c, 1, file_z).await;
+    assert_eq!(got_z.len(), 16 << 10);
+    assert!(got_z[..4096].iter().all(|&b| b == 0x44));
+    assert!(got_z[4096..].iter().all(|&b| b == 0x22));
+}
+
+/// Regression test for #1626 R2 (#5620):
+/// Orderly shutdown fences ALL other late/in-flight producers too:
+/// 1. `submit_sync_later` paused after passing its stop check cannot re-enqueue
+///    a delayed pre-delete sync behind the sync flush or after `end_clean()`.
+/// 2. `submit_later` paused after passing its stop check cannot re-enqueue a
+///    delayed `ObjOp::Delete` behind the object flush or after `end_clean()`.
+/// 3. An in-flight `reconcile()` holding the exclusive `work` lock is fenced
+///    by `drain_in_flight()` before `end_clean()`, and a late `reconcile()`
+///    paused before acquiring `work` fails closed without touching disk.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn orderly_shutdown_fences_delayed_retries_and_reconcile() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let file_r = write_stable_file(&c, 1, "r2-sync-retry.bin", &[0x51u8; 8192]).await;
+    let file_d = write_stable_file(&c, 1, "r2-op-retry.bin", &[0x61u8; 8192]).await;
+    let k_r1 = ObjectKey::new(file_r, c.attr(1, file_r).unwrap().generation);
+    let k_r2 = ObjectKey::new(file_r, Generation(k_r1.generation.0 + 1));
+    let k_d = ObjectKey::new(file_d, c.attr(1, file_d).unwrap().generation);
+    checkpoint_baseline_and_freeze(&c).await;
+
+    // 1. Trigger `submit_sync_later` for `k_r1` by moving `k_r2` aside after
+    //    rewrite finalizes, pause the delayed retry right after its stop check,
+    //    then restore `k_r2` so an unfenced retry WOULD sync and delete `k_r1`.
+    let (fh_r, _) = c.node(1).vfs.open(file_r, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_r, 0, vec![0x52u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh_r, None).await;
+    c.eventually("file_r rewritten", Duration::from_secs(5), |c| {
+        c.attr(1, file_r)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_r2.generation)
+    })
+    .await;
+    let k_r2_path = store1.path(k_r2);
+    let k_r2_aside = store1.root().join("staging").join("r2-sync-retry.aside");
+    std::fs::rename(&k_r2_path, &k_r2_aside).unwrap();
+
+    let (sync_retry_entered_tx, sync_retry_entered_rx) = tokio::sync::oneshot::channel();
+    let (sync_retry_release_tx, sync_retry_release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    *c.node(1).data.before_sync_retry_enqueue.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = sync_retry_entered_tx.send(());
+        let _ = tokio::task::block_in_place(|| sync_retry_release_rx.recv());
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sync_retry_entered_rx)
+        .await
+        .expect("submit_sync_later must wake, pass stop check, and pause before enqueue")
+        .unwrap();
+    std::fs::rename(&k_r2_aside, &k_r2_path).unwrap();
+    assert!(store1.exists(k_r1) && store1.exists(k_r2));
+
+    // 2. Trigger `submit_later` for `ObjOp::Delete { k_d }` by holding a local
+    //    `Claim` on `k_d`, pause the delayed retry right after its stop check,
+    //    then drop the claim so an unfenced retry (or reconcile) WOULD delete `k_d`.
+    let claim_d = c
+        .node(1)
+        .data
+        .claim(NodeId(1).live_store(), &store1, k_d)
+        .await;
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"r2-op-retry.bin")
+        .await
+        .unwrap();
+    c.eventually("file_d removed in metadata", Duration::from_secs(5), |c| {
+        c.attr(1, file_d).is_none()
+    })
+    .await;
+
+    let (op_retry_entered_tx, op_retry_entered_rx) = tokio::sync::oneshot::channel();
+    let (op_retry_release_tx, op_retry_release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    *c.node(1).data.before_op_retry_enqueue.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = op_retry_entered_tx.send(());
+        let _ = tokio::task::block_in_place(|| op_retry_release_rx.recv());
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), op_retry_entered_rx)
+        .await
+        .expect("submit_later must wake, pass stop check, and pause before enqueue")
+        .unwrap();
+    drop(claim_d);
+    assert!(store1.exists(k_d));
+
+    // 3. Start BOTH an ongoing `reconcile()` paused while holding the
+    //    exclusive `work` lock (`before_reconcile`) AND a late `reconcile()`
+    //    paused right before acquiring `work` (`before_reconcile_lock`).
+    let data1 = c.node(1).data.clone();
+
+    let (rec_in_entered_tx, rec_in_entered_rx) = tokio::sync::oneshot::channel();
+    let (rec_in_release_tx, rec_in_release_rx) = std::sync::mpsc::channel::<()>();
+    *data1.before_reconcile.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = rec_in_entered_tx.send(());
+        let _ = rec_in_release_rx.recv();
+    }));
+    let rec_inflight = {
+        let d = data1.clone();
+        tokio::spawn(async move { d.reconcile().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), rec_in_entered_rx)
+        .await
+        .expect("in-flight reconcile must enter before_reconcile holding work")
+        .unwrap();
+
+    let (rec_late_entered_tx, rec_late_entered_rx) = tokio::sync::oneshot::channel();
+    let (rec_late_release_tx, rec_late_release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    *data1.before_reconcile_lock.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = rec_late_entered_tx.send(());
+        let _ = tokio::task::block_in_place(|| rec_late_release_rx.recv());
+    }));
+    let rec_late = {
+        let d = data1.clone();
+        tokio::spawn(async move { d.reconcile().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), rec_late_entered_rx)
+        .await
+        .expect("late reconcile must pause right before acquiring work lock")
+        .unwrap();
+
+    let s1 = StoreHookGuard::register(store1.root());
+    s1.reset();
+
+    // 4. Orderly shutdown MUST wait for `rec_inflight` (holding `work`) before
+    //    `end_clean()`, while NOT deadlocking on the paused late producers.
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_done_check = shutdown_done.clone();
+    let unblocker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown_done_check.load(Ordering::SeqCst),
+            "shutdown must wait for ongoing reconcile holding work before end_clean()"
+        );
+        let _ = rec_in_release_tx.send(());
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), c.stop(1))
+        .await
+        .expect("orderly shutdown must complete once ongoing reconcile releases work");
+    shutdown_done.store(true, Ordering::SeqCst);
+    unblocker.await.unwrap();
+
+    assert!(
+        rec_inflight.await.unwrap().is_err(),
+        "ongoing reconcile must bail cleanly on shutdown_closed without mutating disk"
+    );
+    let marker = std::fs::read_to_string(c.state_dir(1).join("run.json")).unwrap();
+    assert!(
+        marker.contains("\"clean\": true") || marker.contains("\"clean\":true"),
+        "clean shutdown marker must be true: {marker}"
+    );
+    assert!(store1.exists(k_r1) && store1.exists(k_d));
+
+    // 5. Release ALL paused late producers AFTER `end_clean()` while `data1`
+    //    and its worker tasks are still alive: none may enqueue or delete.
+    let deletions_at_shutdown = data1.deletions();
+    s1.reset();
+    sync_retry_release_tx.send(()).unwrap();
+    op_retry_release_tx.send(()).unwrap();
+    rec_late_release_tx.send(()).unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), rec_late)
+            .await
+            .expect("late reconcile must exit promptly")
+            .unwrap()
+            .is_err(),
+        "late reconcile must fail closed after shutdown_closed"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    data1.drain_in_flight().await;
+
+    assert!(
+        store1.exists(k_r1),
+        "paused submit_sync_later must not enqueue or unlink k_r1 after shutdown"
+    );
+    assert!(
+        store1.exists(k_d),
+        "paused submit_later and late reconcile must not unlink k_d after shutdown"
+    );
+    assert_eq!(
+        data1.deletions(),
+        deletions_at_shutdown,
+        "no post-shutdown object deletes may complete after releasing paused producers"
+    );
+    assert!(
+        s1.events().is_empty(),
+        "no post-shutdown sync or delete I/O may occur after releasing paused producers: {:?}",
+        s1.events()
+    );
+    drop(data1);
+}
+
 /// Regression test for #1626:
 /// When an off-shard pre-delete replacement sync fails and enters retry:
 /// 1. Same-shard writes continue immediately without stalling.
