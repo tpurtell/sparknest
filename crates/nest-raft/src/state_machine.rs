@@ -196,6 +196,9 @@ impl StateMachine {
                 ));
             }
         }
+        let persisted_wal_ckpt =
+            nest_meta::query::setting(&c, nest_types::Setting::WalCheckpointSecs)?;
+        role.apply_wal_checkpoint_setting(persisted_wal_ckpt);
         // Pick up the newest local snapshot so it can be served to lagging peers.
         let mut current = None;
         if let Ok(rd) = std::fs::read_dir(&snap_dir) {
@@ -318,6 +321,23 @@ fn snapshot_meta_of(path: &Path) -> rusqlite::Result<Option<(Meta, String)>> {
     )))
 }
 
+fn cmd_updates_wal_checkpoint_setting(cmd: &nest_meta::Command) -> bool {
+    match cmd {
+        nest_meta::Command::SetSetting { name, .. } => {
+            name == nest_types::Setting::WalCheckpointSecs.name()
+        }
+        nest_meta::Command::Batch(cmds) => cmds.iter().any(cmd_updates_wal_checkpoint_setting),
+        _ => false,
+    }
+}
+
+fn batch_updates_wal_checkpoint_setting(entries: &[Entry]) -> bool {
+    entries.iter().any(|e| match &e.payload {
+        EntryPayload::Normal(Request { cmd, .. }) => cmd_updates_wal_checkpoint_setting(cmd),
+        _ => false,
+    })
+}
+
 fn apply_entries(
     node: nest_types::NodeId,
     c: &mut Connection,
@@ -413,38 +433,54 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             EntryPayload::Membership(m) => Some((e.log_id.index, m.clone())),
             _ => None,
         });
+        let check_wal_setting = batch_updates_wal_checkpoint_setting(&batch);
         let db = self.db.clone();
         let node = self.node;
         #[cfg(any(test, feature = "test-hooks"))]
         let meta_path = self.meta_path.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let pending = self.ckpt.wal_restart_pending();
-        let (responses, effects, index) = tokio::task::spawn_blocking(move || {
-            // A busy database is transient (a reader or checkpoint in the
-            // way); the transaction rolled back, so retrying is safe. Anything
-            // else is fatal for this node, as openraft requires.
-            let mut attempt = 0;
-            loop {
-                let mut guard = db.lock();
-                #[cfg(any(test, feature = "test-hooks"))]
-                if attempt == 0 {
-                    crate::storage_hook::on_disk_write(&meta_path);
-                    crate::storage_hook::maybe_wal_restart_fsync(&guard, &meta_path, &pending);
-                }
-                match apply_entries(node, &mut guard, batch.clone()) {
-                    Err(rusqlite::Error::SqliteFailure(e, _))
-                        if e.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 20 =>
-                    {
-                        attempt += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+        let (responses, effects, index, updated_wal_setting) =
+            tokio::task::spawn_blocking(move || {
+                // A busy database is transient (a reader or checkpoint in the
+                // way); the transaction rolled back, so retrying is safe. Anything
+                // else is fatal for this node, as openraft requires.
+                let mut attempt = 0;
+                loop {
+                    let mut guard = db.lock();
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if attempt == 0 {
+                        crate::storage_hook::on_disk_write(&meta_path);
+                        crate::storage_hook::maybe_wal_restart_fsync(&guard, &meta_path, &pending);
                     }
-                    r => break r,
+                    match apply_entries(node, &mut guard, batch.clone()) {
+                        Err(rusqlite::Error::SqliteFailure(e, _))
+                            if e.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 20 =>
+                        {
+                            attempt += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+                        }
+                        Ok((responses, effects, index)) => {
+                            let wal_setting = if check_wal_setting {
+                                Some(nest_meta::query::setting(
+                                    &guard,
+                                    nest_types::Setting::WalCheckpointSecs,
+                                )?)
+                            } else {
+                                None
+                            };
+                            break Ok((responses, effects, index, wal_setting));
+                        }
+                        Err(e) => break Err(e),
+                    }
                 }
-            }
-        })
-        .await
-        .map_err(io::Error::other)?
-        .map_err(sm_err)?;
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(sm_err)?;
+        if let Some(wal_setting) = updated_wal_setting {
+            self.role.apply_wal_checkpoint_setting(wal_setting);
+        }
         self.handler.on_event(&SmEvent::Applied { index, effects });
         if let Some((m_idx, m)) = last_membership {
             if is_non_voting_learner_in(&m, self.node) {
@@ -497,29 +533,33 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let db = self.db.clone();
         let snap_dir = self.snap_dir.clone();
         let want = meta.last_log_id;
-        let final_path = tokio::task::spawn_blocking(move || -> rusqlite::Result<PathBuf> {
-            let Some((embedded, id)) = snapshot_meta_of(&incoming)? else {
-                return Err(rusqlite::Error::InvalidQuery);
-            };
-            if embedded.last_log_id != want {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let mut c = db.lock();
-            c.restore(MAIN_DB, &incoming, None::<fn(rusqlite::backup::Progress)>)?;
-            nest_meta::schema::init(&c)?;
-            c.execute_batch(SM_SCHEMA)?;
-            let fp = snap_dir.join(format!("snapshot-{id}.sqlite"));
-            std::fs::rename(&incoming, &fp).map_err(|e| {
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                    Some(e.to_string()),
-                )
-            })?;
-            Ok(fp)
-        })
-        .await
-        .map_err(io::Error::other)?
-        .map_err(sm_err)?;
+        let (final_path, persisted_wal_ckpt) =
+            tokio::task::spawn_blocking(move || -> rusqlite::Result<(PathBuf, Option<u64>)> {
+                let Some((embedded, id)) = snapshot_meta_of(&incoming)? else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                };
+                if embedded.last_log_id != want {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                let mut c = db.lock();
+                c.restore(MAIN_DB, &incoming, None::<fn(rusqlite::backup::Progress)>)?;
+                nest_meta::schema::init(&c)?;
+                c.execute_batch(SM_SCHEMA)?;
+                let wal_setting =
+                    nest_meta::query::setting(&c, nest_types::Setting::WalCheckpointSecs)?;
+                let fp = snap_dir.join(format!("snapshot-{id}.sqlite"));
+                std::fs::rename(&incoming, &fp).map_err(|e| {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                        Some(e.to_string()),
+                    )
+                })?;
+                Ok((fp, wal_setting))
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(sm_err)?;
+        self.role.apply_wal_checkpoint_setting(persisted_wal_ckpt);
         let old = self.current.lock().replace(CurrentSnapshot {
             meta: meta.clone(),
             path: final_path.clone(),

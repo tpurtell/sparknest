@@ -1231,7 +1231,7 @@ paths:
         description: A setting name; unknown names are 404.
         schema:
           type: string
-          enum: [read-recovery-wait, preferred-leader, control-on-lan, push-grant-floor, push-incast-mib, push-reorder-lookahead]
+          enum: [read-recovery-wait, preferred-leader, control-on-lan, push-grant-floor, push-incast-mib, push-reorder-lookahead, small-file-mib, wal-checkpoint-secs]
     put:
       tags: [cluster]
       summary: Set a cluster setting
@@ -3733,7 +3733,7 @@ components:
       properties:
         name:
           type: string
-          enum: [read-recovery-wait, preferred-leader, control-on-lan, push-grant-floor, push-incast-mib, push-reorder-lookahead]
+          enum: [read-recovery-wait, preferred-leader, control-on-lan, push-grant-floor, push-incast-mib, push-reorder-lookahead, small-file-mib, wal-checkpoint-secs]
         value:
           type: integer
           description: In `unit`; for a host-valued setting a node id (0 - none).
@@ -3747,7 +3747,7 @@ components:
           description: Set explicitly (not the default).
         unit:
           type: string
-          examples: [ms, node]
+          examples: [ms, s, node]
         min:
           type: integer
         max:

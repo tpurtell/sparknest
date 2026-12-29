@@ -1,37 +1,63 @@
-//! WAL checkpointing on our own schedule (ADR-026).
+//! WAL checkpointing on our own schedule (ADR-026, ADR-123).
 //!
 //! Both databases run in WAL mode with `synchronous=NORMAL` and SQLite's
 //! automatic checkpoints off, so a commit costs no fsync. A checkpoint
 //! fsyncs the WAL before copying it into the database, so the interval
 //! between checkpoints is how much can be lost if every host loses power
 //! at once. One thread per database runs a passive checkpoint (it never
-//! blocks writers) about once a second when the WAL has grown. Writers set
-//! `journal_size_limit` (`WAL_LIMIT`) so the WAL file is cut back when it
-//! restarts.
+//! blocks writers) periodically on voters (default [`INTERVAL`] = 30 s,
+//! live-configurable via the ADR-056 `wal-checkpoint-secs` cluster setting)
+//! when the WAL has pending changes, backstopped by [`VOTER_WAL_BACKSTOP`]
+//! (measured via read-only `PRAGMA wal_checkpoint(NOOP)` active frames) so a
+//! metadata burst during a long interval never lets WAL grow unboundedly.
+//! Writers set `journal_size_limit` (`WAL_LIMIT`) so the WAL file is cut back
+//! when it restarts. On non-busy checkpoint errors, retries stay bounded by
+//! [`ERROR_RETRY_INTERVAL`] (1 s) so a failing disk still triggers fatal stop
+//! in ~[`MIN_FATAL_ERROR_DURATION`] (60 s) regardless of the normal periodic
+//! interval.
 //!
 //! Confirmed non-voting learners (#1460) keep `meta.sqlite` at
 //! `synchronous=NORMAL` and `journal_size_limit=WAL_LIMIT` (strictly below
 //! [`LEARNER_WAL_THRESHOLD`]), switching its checkpointer to threshold mode:
 //! checkpoints only run when active uncheckpointed WAL frames (inspected via
 //! read-only `PRAGMA wal_checkpoint(NOOP)`) reach [`LEARNER_WAL_THRESHOLD`],
-//! avoiding per-second checkpoint + WAL-restart fsync storms without ever
+//! avoiding periodic checkpoint + WAL-restart fsync storms without ever
 //! lowering SQLite's `synchronous` level.
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Default time between checkpoints while there are pending changes.
-pub const INTERVAL: Duration = Duration::from_secs(1);
+/// Default time between periodic voter checkpoints while there are pending
+/// changes (matches `Setting::WalCheckpointSecs::default_value()` = 30 s).
+pub const INTERVAL: Duration =
+    Duration::from_secs(nest_types::Setting::WalCheckpointSecs.default_value());
 /// Size the WAL file is cut back to when it restarts (`journal_size_limit`).
-/// Strictly below [`LEARNER_WAL_THRESHOLD`] so learner WAL files shrink back
-/// below the trigger after every WAL restart.
+/// Strictly below both [`VOTER_WAL_BACKSTOP`] and [`LEARNER_WAL_THRESHOLD`] so
+/// WAL files shrink back below both triggers after every WAL restart.
 pub const WAL_LIMIT: i64 = 8 << 20;
+/// Active WAL bytes backstop for a voter database during long periodic
+/// checkpoint intervals (8,192 frames at 4 KiB pages; strictly above
+/// [`WAL_LIMIT`]).
+pub const VOTER_WAL_BACKSTOP: u64 = 32 << 20;
 /// Active WAL bytes threshold for a non-voting learner's metadata database
 /// before a passive background checkpoint runs (16,384 frames at 4 KiB pages).
 pub const LEARNER_WAL_THRESHOLD: u64 = 64 << 20;
+/// Maximum retry interval while a consecutive non-busy checkpoint error streak
+/// is active, so a failing disk still reaches fatal stop in
+/// ~[`MIN_FATAL_ERROR_DURATION`] even under long voter checkpoint intervals.
+pub const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum polling cadence for checking the voter active-WAL size backstop.
+const BACKSTOP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum polling cadence for checking the learner active-WAL threshold.
+const LEARNER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Sleep quantum inside the checkpoint wait loop so shutdown, mode switches,
+/// and live interval updates take effect promptly.
+const WAKE_STEP: Duration = Duration::from_millis(50);
+/// Minimum accepted periodic interval to prevent zero-sleep spin loops.
+const MIN_INTERVAL: Duration = Duration::from_millis(1);
 /// Consecutive non-busy checkpoint errors after which (once sustained for at
 /// least [`MIN_FATAL_ERROR_DURATION`]) the node is asked to stop so a failing
 /// disk cannot leave the WAL growing unboundedly.
@@ -167,9 +193,16 @@ pub struct Checkpointer {
     token: Arc<()>,
     stopped: Arc<AtomicBool>,
     mode: Arc<AtomicU64>,
+    periodic_interval_ns: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    voter_wal_backstop: Arc<AtomicU64>,
     error_state: Arc<ErrorState>,
     #[cfg(any(test, feature = "test-hooks"))]
     wal_restart_pending: Arc<AtomicBool>,
+}
+
+fn duration_to_ns(d: Duration) -> u64 {
+    d.max(MIN_INTERVAL).as_nanos().min(u64::MAX as u128) as u64
 }
 
 impl Checkpointer {
@@ -185,7 +218,8 @@ impl Checkpointer {
         }
     }
 
-    /// Run a passive checkpoint every interval whenever the WAL grows (voters).
+    /// Run a passive checkpoint every periodic interval (and whenever active
+    /// WAL exceeds [`VOTER_WAL_BACKSTOP`]) on voters.
     pub fn set_periodic(&self) {
         self.set_mode(MODE_PERIODIC);
     }
@@ -199,6 +233,27 @@ impl Checkpointer {
     /// reach at least `bytes` (learner metadata database).
     pub fn set_threshold(&self, bytes: u64) {
         self.set_mode(bytes.max(2));
+    }
+
+    /// Update the voter periodic checkpoint interval live without altering the
+    /// active durability mode (paused/threshold learners stay untouched, and
+    /// already hold the latest interval if promoted to voter) or clearing an
+    /// active failing-disk error streak.
+    pub fn set_periodic_interval(&self, interval: Duration) {
+        self.periodic_interval_ns
+            .store(duration_to_ns(interval), Ordering::Release);
+    }
+
+    /// Current voter periodic checkpoint interval.
+    pub fn periodic_interval(&self) -> Duration {
+        Duration::from_nanos(self.periodic_interval_ns.load(Ordering::Acquire))
+    }
+
+    /// Test-only override of the voter active-WAL size backstop (`0` disables
+    /// the backstop).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_voter_wal_backstop(&self, bytes: u64) {
+        self.voter_wal_backstop.store(bytes, Ordering::Release);
     }
 
     /// Test-only override of the minimum error-streak duration before firing
@@ -229,18 +284,33 @@ impl Checkpointer {
     }
 }
 
-fn try_wal_len(db: &Path) -> std::io::Result<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalStat {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn try_wal_stat(db: &Path) -> std::io::Result<Option<WalStat>> {
     let mut wal = db.as_os_str().to_owned();
     wal.push("-wal");
     match std::fs::metadata(PathBuf::from(wal)) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Ok(m) if m.len() == 0 => Ok(None),
+        Ok(m) => Ok(Some(WalStat {
+            len: m.len(),
+            modified: m.modified().ok(),
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
+fn wal_stat(db: &Path) -> Option<WalStat> {
+    try_wal_stat(db).ok().flatten()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 fn wal_len(db: &Path) -> u64 {
-    try_wal_len(db).unwrap_or(0)
+    wal_stat(db).map_or(0, |s| s.len)
 }
 
 fn is_busy(e: &rusqlite::Error) -> bool {
@@ -281,6 +351,13 @@ pub fn start_with_fatal_after(
     let stopped_bg = stopped.clone();
     let mode = Arc::new(AtomicU64::new(MODE_PERIODIC));
     let mode_bg = mode.clone();
+    let periodic_interval_ns = Arc::new(AtomicU64::new(duration_to_ns(interval)));
+    let interval_ns_bg = periodic_interval_ns.clone();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let voter_wal_backstop = Arc::new(AtomicU64::new(VOTER_WAL_BACKSTOP));
+    #[cfg(any(test, feature = "test-hooks"))]
+    let backstop_bg = voter_wal_backstop.clone();
+    let learner_poll_interval = interval.max(MIN_INTERVAL).min(LEARNER_POLL_INTERVAL);
     let error_state = Arc::new(ErrorState::new(on_fatal, min_fatal_duration));
     let errors_bg = error_state.clone();
     #[cfg(any(test, feature = "test-hooks"))]
@@ -288,9 +365,9 @@ pub fn start_with_fatal_after(
     #[cfg(any(test, feature = "test-hooks"))]
     let pending_bg = wal_restart_pending.clone();
     let path = db.to_path_buf();
-    // Snapshot WAL length synchronously before returning so commits made
+    // Snapshot WAL state synchronously before returning so commits made
     // immediately after `start()` are never missed if thread startup lags.
-    let mut last = wal_len(&path);
+    let mut last = wal_stat(&path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -299,47 +376,119 @@ pub fn start_with_fatal_after(
         .name(format!("ckpt-{name}"))
         .spawn(move || {
             let mut prev_mode = MODE_PERIODIC;
-            let step = Duration::from_millis(50).min(interval.max(Duration::from_millis(5)));
+            let mut last_periodic_at = Instant::now();
+            let mut last_probe_at = last_periodic_at;
             'run: loop {
-                let mut waited = Duration::ZERO;
-                while waited < interval {
-                    std::thread::sleep(step);
-                    waited += step;
+                let (cur_mode, periodic_due, retry_due, backstop_bytes) = loop {
                     if weak.upgrade().is_none() || stopped_bg.load(Ordering::Acquire) {
                         break 'run;
                     }
-                }
-                let cur_mode = mode_bg.load(Ordering::Acquire);
-                if cur_mode != prev_mode {
-                    last = 0;
-                    prev_mode = cur_mode;
-                    errors_bg.reset();
-                }
-                if cur_mode == MODE_PAUSED {
-                    continue;
-                }
-                let len = match try_wal_len(&path) {
-                    Ok(len) => len,
+                    let cur_mode = mode_bg.load(Ordering::Acquire);
+                    if cur_mode != prev_mode {
+                        last = None;
+                        prev_mode = cur_mode;
+                        errors_bg.reset();
+                        let now = Instant::now();
+                        last_periodic_at = now;
+                        last_probe_at = now;
+                    }
+                    if cur_mode == MODE_PAUSED {
+                        std::thread::sleep(WAKE_STEP);
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if cur_mode == MODE_PERIODIC {
+                        let cur_interval =
+                            Duration::from_nanos(interval_ns_bg.load(Ordering::Acquire));
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        let backstop_bytes = backstop_bg.load(Ordering::Acquire);
+                        #[cfg(not(any(test, feature = "test-hooks")))]
+                        let backstop_bytes = VOTER_WAL_BACKSTOP;
+                        let in_error = errors_bg.consecutive() > 0;
+                        if in_error {
+                            let retry_wait = cur_interval.min(ERROR_RETRY_INTERVAL);
+                            if now.saturating_duration_since(last_probe_at) >= retry_wait {
+                                last_probe_at = now;
+                                break (cur_mode, false, true, backstop_bytes);
+                            }
+                            let step = WAKE_STEP.min(retry_wait.max(Duration::from_millis(5)));
+                            std::thread::sleep(step);
+                            continue;
+                        }
+                        let periodic_due =
+                            now.saturating_duration_since(last_periodic_at) >= cur_interval;
+                        let backstop_due = backstop_bytes > 0
+                            && now.saturating_duration_since(last_probe_at)
+                                >= cur_interval.min(BACKSTOP_POLL_INTERVAL);
+                        if periodic_due || backstop_due {
+                            last_probe_at = now;
+                            break (cur_mode, periodic_due, false, backstop_bytes);
+                        }
+                        let step = WAKE_STEP.min(cur_interval.max(Duration::from_millis(5)));
+                        std::thread::sleep(step);
+                    } else {
+                        if now.saturating_duration_since(last_probe_at) >= learner_poll_interval {
+                            last_probe_at = now;
+                            break (cur_mode, false, false, 0);
+                        }
+                        let step =
+                            WAKE_STEP.min(learner_poll_interval.max(Duration::from_millis(5)));
+                        std::thread::sleep(step);
+                    }
+                };
+
+                let stat = match try_wal_stat(&path) {
+                    Ok(stat) => stat,
                     Err(e) => {
                         errors_bg.record_error(&path, "checkpoint stat WAL", &e.to_string());
                         continue;
                     }
                 };
-                if cur_mode == MODE_PERIODIC {
-                    if len == 0 || len == last {
-                        continue;
+                let run_periodic = periodic_due || retry_due;
+                let Some(stat) = stat else {
+                    if cur_mode == MODE_PERIODIC {
+                        if periodic_due {
+                            last_periodic_at = Instant::now();
+                        }
+                        if run_periodic {
+                            last = None;
+                            errors_bg.reset();
+                        }
                     }
-                } else if len < cur_mode {
-                    // Active WAL bytes (log_frames * page_size) cannot exceed
+                    continue;
+                };
+
+                let active_threshold = if cur_mode == MODE_PERIODIC {
+                    if run_periodic {
+                        if !retry_due && Some(stat) == last {
+                            last_periodic_at = Instant::now();
+                            continue;
+                        }
+                        None
+                    } else if stat.len < backstop_bytes {
+                        // Active WAL bytes (log_frames * page_size) cannot exceed
+                        // the physical `-wal` file size, so skip without opening SQLite.
+                        continue;
+                    } else {
+                        Some(backstop_bytes)
+                    }
+                } else if stat.len < cur_mode {
+                    // Threshold mode (learner): active WAL bytes cannot exceed
                     // the physical `-wal` file size, so skip without opening SQLite.
                     continue;
-                }
+                } else {
+                    Some(cur_mode)
+                };
+
                 // Opened per checkpoint: holding a connection would pin the
                 // file after its owner closes it (and confuse SQLite if a
                 // wiped database is recreated in this process).
                 let c = match Connection::open(&path) {
                     Ok(c) => c,
                     Err(e) => {
+                        if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
+                            last_periodic_at = Instant::now();
+                        }
                         errors_bg.record_sqlite_error(&path, "checkpoint open", &e);
                         continue;
                     }
@@ -348,63 +497,75 @@ pub fn start_with_fatal_after(
                 // Always sync the WAL and main DB safely during checkpointing
                 // so a crash mid-checkpoint never corrupts the main database.
                 if let Err(e) = c.pragma_update(None, "synchronous", "NORMAL") {
+                    if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
+                        last_periodic_at = Instant::now();
+                    }
                     errors_bg.record_sqlite_error(&path, "checkpoint synchronous=NORMAL", &e);
                     continue;
                 }
-                let prev_ckpt = if cur_mode != MODE_PERIODIC {
-                    // Threshold mode: inspect active WAL frames via read-only
-                    // `PRAGMA wal_checkpoint(NOOP)` (no locks, writes, or fsyncs)
-                    // so a retained `-wal` file size after a WAL restart never
-                    // triggers checkpoints on subsequent small commits.
-                    let page_size: i64 = match c.pragma_query_value(None, "page_size", |r| r.get(0))
-                    {
-                        Ok(ps) if ps > 0 => ps,
-                        Ok(ps) => {
-                            errors_bg.record_error(
-                                &path,
-                                "checkpoint page_size query",
-                                &format!("invalid SQLite page_size {ps}"),
-                            );
-                            continue;
-                        }
+                // Inspect active WAL frames via read-only `PRAGMA wal_checkpoint(NOOP)`
+                // (no locks, writes, or fsyncs) so:
+                // - voter-backstop and learner-threshold checks measure active WAL
+                //   frames rather than retained physical `-wal` size after restart;
+                // - periodic checks skip `PASSIVE` if the WAL is already backfilled.
+                let (noop_log, noop_ckpt) =
+                    match c.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| {
+                        Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    }) {
+                        Ok(pair) => pair,
                         Err(e) => {
-                            errors_bg.record_sqlite_error(&path, "checkpoint page_size query", &e);
+                            if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
+                                last_periodic_at = Instant::now();
+                            }
+                            errors_bg.record_sqlite_error(&path, "WAL checkpoint(NOOP)", &e);
                             continue;
                         }
                     };
-                    let (noop_log, noop_ckpt) =
-                        match c.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| {
-                            Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                        }) {
-                            Ok(pair) => pair,
+                if noop_log < 0 || noop_ckpt < 0 {
+                    errors_bg.record_error(
+                        &path,
+                        "WAL checkpoint(NOOP)",
+                        &format!("unavailable WAL (log={noop_log}, checkpointed={noop_ckpt})"),
+                    );
+                    continue;
+                }
+                if noop_log <= noop_ckpt {
+                    errors_bg.reset();
+                    if cur_mode == MODE_PERIODIC {
+                        last = Some(stat);
+                        if run_periodic {
+                            last_periodic_at = Instant::now();
+                        }
+                    }
+                    continue;
+                }
+                if let Some(threshold_bytes) = active_threshold {
+                    let page_size: i64 =
+                        match c.pragma_query_value(None, "page_size", |r| r.get(0)) {
+                            Ok(ps) if ps > 0 => ps,
+                            Ok(ps) => {
+                                errors_bg.record_error(
+                                    &path,
+                                    "checkpoint page_size query",
+                                    &format!("invalid SQLite page_size {ps}"),
+                                );
+                                continue;
+                            }
                             Err(e) => {
-                                errors_bg.record_sqlite_error(&path, "WAL checkpoint(NOOP)", &e);
+                                errors_bg.record_sqlite_error(
+                                    &path,
+                                    "checkpoint page_size query",
+                                    &e,
+                                );
                                 continue;
                             }
                         };
-                    if noop_log < 0 || noop_ckpt < 0 {
-                        errors_bg.record_error(
-                            &path,
-                            "WAL checkpoint(NOOP)",
-                            &format!(
-                                "unavailable WAL (log={noop_log}, checkpointed={noop_ckpt})"
-                            ),
-                        );
-                        continue;
-                    }
-                    if noop_log <= noop_ckpt {
-                        errors_bg.reset();
-                        continue;
-                    }
                     let active_bytes = (noop_log as u64).saturating_mul(page_size as u64);
-                    if active_bytes < cur_mode {
+                    if active_bytes < threshold_bytes {
                         errors_bg.reset();
                         continue;
                     }
-                    noop_ckpt
-                } else {
-                    0
-                };
+                }
                 // Re-check mode right before PASSIVE so a concurrent transition
                 // out of periodic mode cannot run a stale periodic checkpoint.
                 if mode_bg.load(Ordering::Acquire) != cur_mode {
@@ -437,7 +598,7 @@ pub fn start_with_fatal_after(
                             errors_bg.reset();
                             #[cfg(any(test, feature = "test-hooks"))]
                             {
-                                if checkpointed > prev_ckpt {
+                                if checkpointed > noop_ckpt {
                                     crate::storage_hook::on_fsync(
                                         &path,
                                         crate::storage_hook::FsyncKind::Checkpoint,
@@ -447,15 +608,21 @@ pub fn start_with_fatal_after(
                                     pending_bg.store(true, Ordering::Release);
                                 }
                             }
-                            #[cfg(not(any(test, feature = "test-hooks")))]
-                            let _ = prev_ckpt;
-                            if busy == 0 {
-                                drop(c);
-                                last = wal_len(&path);
+                            if cur_mode == MODE_PERIODIC {
+                                if busy == 0 && checkpointed == log {
+                                    drop(c);
+                                    last = Some(stat);
+                                    last_periodic_at = Instant::now();
+                                } else if run_periodic {
+                                    last_periodic_at = Instant::now();
+                                }
                             }
                         }
                     }
                     Err(e) => {
+                        if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
+                            last_periodic_at = Instant::now();
+                        }
                         errors_bg.record_sqlite_error(&path, "WAL checkpoint(PASSIVE)", &e);
                     }
                 }
@@ -465,6 +632,9 @@ pub fn start_with_fatal_after(
         token,
         stopped,
         mode,
+        periodic_interval_ns,
+        #[cfg(any(test, feature = "test-hooks"))]
+        voter_wal_backstop,
         error_state,
         #[cfg(any(test, feature = "test-hooks"))]
         wal_restart_pending,
@@ -894,6 +1064,358 @@ mod tests {
         let (log, checkpointed) = noop_frames(&db);
         assert_eq!(log, checkpointed, "recovered checkpoint must backfill WAL");
         assert_eq!(fatal_calls.load(Ordering::Relaxed), 0);
+
+        drop(ckpt);
+        drop(w);
+    }
+
+    #[test]
+    fn default_interval_is_30s_and_constants_are_ordered() {
+        assert_eq!(INTERVAL, Duration::from_secs(30));
+        assert_eq!(
+            INTERVAL,
+            Duration::from_secs(nest_types::Setting::WalCheckpointSecs.default_value())
+        );
+        assert!(
+            (WAL_LIMIT as u64) < VOTER_WAL_BACKSTOP && VOTER_WAL_BACKSTOP < LEARNER_WAL_THRESHOLD,
+            "expected WAL_LIMIT ({WAL_LIMIT}) < VOTER_WAL_BACKSTOP ({VOTER_WAL_BACKSTOP}) < LEARNER_WAL_THRESHOLD ({LEARNER_WAL_THRESHOLD})"
+        );
+        assert_eq!(ERROR_RETRY_INTERVAL, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn live_periodic_interval_update_shortens_lengthens_and_skips_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let w = Connection::open(&db).unwrap();
+        w.pragma_update(None, "page_size", 4096).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        w.pragma_update(None, "journal_size_limit", WAL_LIMIT)
+            .unwrap();
+        w.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);")
+            .unwrap();
+        // Start from a fully checkpointed idle WAL.
+        w.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+
+        let hook = HookGuard::register(dir.path());
+        let ckpt = start(&db, INTERVAL);
+        assert_eq!(ckpt.periodic_interval(), Duration::from_secs(30));
+
+        // Shortening interval on an idle DB must NOT trigger an unnecessary fsync.
+        std::thread::sleep(Duration::from_millis(120));
+        ckpt.set_periodic_interval(Duration::from_millis(50));
+        assert_eq!(ckpt.periodic_interval(), Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(
+            hook.stats().checkpoint_fsyncs,
+            0,
+            "shortening interval on idle DB must not fsync"
+        );
+
+        // First commit checkpoints promptly at the shortened 50 ms interval.
+        w.execute("INSERT INTO t VALUES (1, 10)", []).unwrap();
+        wait_for("first shortened checkpoint", Duration::from_secs(2), || {
+            hook.stats().checkpoint_fsyncs == 1
+        });
+        let (log1, ckpt1) = noop_frames(&db);
+        assert_eq!(log1, ckpt1);
+
+        // Lengthen to 300 s, commit new data, and verify no periodic checkpoint fires.
+        ckpt.set_periodic_interval(Duration::from_secs(300));
+        w.execute("UPDATE t SET v = 20 WHERE id = 1", []).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            hook.stats().checkpoint_fsyncs,
+            1,
+            "lengthened 300 s interval must defer periodic checkpoint"
+        );
+
+        // Shortening below already-elapsed time wakes on the <=50 ms poll step
+        // and checkpoints the pending WAL promptly.
+        let t_shorten = Instant::now();
+        ckpt.set_periodic_interval(Duration::from_millis(50));
+        wait_for("prompt wake on shorten", Duration::from_secs(2), || {
+            hook.stats().checkpoint_fsyncs == 2
+        });
+        assert!(
+            t_shorten.elapsed() < Duration::from_millis(500),
+            "shortened interval should wake promptly, took {:?}",
+            t_shorten.elapsed()
+        );
+        let (log2, ckpt2) = noop_frames(&db);
+        assert_eq!(log2, ckpt2);
+
+        // Even when a subsequent small commit restarts the WAL inside the same
+        // physical `-wal` file size (< WAL_LIMIT), mtime change ensures the next
+        // periodic tick still checkpoints it.
+        std::thread::sleep(Duration::from_millis(20));
+        w.execute("UPDATE t SET v = 30 WHERE id = 1", []).unwrap();
+        wait_for(
+            "checkpoint after in-place WAL restart",
+            Duration::from_secs(2),
+            || hook.stats().checkpoint_fsyncs == 3,
+        );
+        let (log3, ckpt3) = noop_frames(&db);
+        assert_eq!(log3, ckpt3);
+        assert_eq!(ckpt.errors(), 0);
+
+        drop(ckpt);
+        drop(w);
+    }
+
+    /// Voter active-WAL size backstop triggers promptly during a long (300 s)
+    /// periodic interval, and uses read-only `PRAGMA wal_checkpoint(NOOP)` so
+    /// even when `journal_size_limit == backstop` a retained `-wal` file never
+    /// triggers one-shot checkpoint storms on subsequent small commits.
+    #[test]
+    fn voter_active_wal_backstop_triggers_during_long_interval_without_one_shot_storm() {
+        const BACKSTOP: u64 = 1 << 20; // 1 MiB (256 x 4 KiB pages)
+
+        for (label, journal_limit) in [
+            ("limit_equals_backstop", BACKSTOP as i64),
+            ("limit_below_backstop", (256 << 10) as i64),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("meta.sqlite");
+            let w = Connection::open(&db).unwrap();
+            w.pragma_update(None, "page_size", 4096).unwrap();
+            w.pragma_update(None, "journal_mode", "WAL").unwrap();
+            w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            w.pragma_update(None, "journal_size_limit", journal_limit)
+                .unwrap();
+            w.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+                 INSERT INTO t VALUES (1, 0);",
+            )
+            .unwrap();
+
+            let hook = HookGuard::register(dir.path());
+            let ckpt = start(&db, Duration::from_secs(300));
+            ckpt.set_voter_wal_backstop(BACKSTOP);
+
+            let mut n = 0i64;
+            let bump_until_backstop = |n: &mut i64| loop {
+                *n += 1;
+                w.execute("UPDATE t SET v = ?1 WHERE id = 1", [*n]).unwrap();
+                let (log_frames, _) = noop_frames(&db);
+                if (log_frames as u64) * 4096 >= BACKSTOP {
+                    break;
+                }
+            };
+
+            // Cycle 1: heavy burst crosses backstop during 300 s periodic interval.
+            bump_until_backstop(&mut n);
+            wait_for(
+                &format!("{label}: voter backstop cycle 1"),
+                Duration::from_secs(4),
+                || hook.stats().checkpoint_fsyncs == 1,
+            );
+            let (log1, ckpt1) = noop_frames(&db);
+            assert_eq!(log1, ckpt1, "{label}: backstop must backfill full WAL");
+
+            // WAL restart + small commits across two backstop poll intervals:
+            // ZERO extra checkpoints (no one-shot storm!).
+            for step in 0..2 {
+                n += 1;
+                w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+                if step == 0 && journal_limit < BACKSTOP as i64 {
+                    assert!(
+                        wal_len(&db) <= journal_limit as u64,
+                        "{label}: WAL file must shrink to journal_size_limit"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(1_150));
+                assert_eq!(
+                    hook.stats().checkpoint_fsyncs,
+                    1,
+                    "{label}: small commit step {step} after WAL restart must not re-trigger backstop"
+                );
+            }
+
+            // Cycle 2: second burst crosses backstop again -> checkpoint #2.
+            bump_until_backstop(&mut n);
+            wait_for(
+                &format!("{label}: voter backstop cycle 2"),
+                Duration::from_secs(4),
+                || hook.stats().checkpoint_fsyncs == 2,
+            );
+            assert_eq!(ckpt.errors(), 0, "{label}: unexpected errors");
+
+            drop(ckpt);
+            drop(w);
+        }
+    }
+
+    /// Even when the normal voter periodic interval is 300 s (5 min), non-busy
+    /// checkpoint errors retry on `ERROR_RETRY_INTERVAL` (1 s) so a failing
+    /// disk hits `CONSECUTIVE_ERROR_STOP_THRESHOLD` + `min_fatal_duration`
+    /// promptly instead of waiting 5 * 300 s = 1,500 s. Also verifies that
+    /// changing `periodic_interval` does NOT clear an active error streak.
+    #[cfg(unix)]
+    #[test]
+    fn error_retry_stays_fast_under_300s_interval_and_hits_fatal_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Case A: periodic failure starts, then operator raises interval to 300 s.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("meta.sqlite");
+            let w = Connection::open(&db).unwrap();
+            w.pragma_update(None, "journal_mode", "WAL").unwrap();
+            w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            w.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+                .unwrap();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+            let fatal_calls = Arc::new(AtomicU64::new(0));
+            let fc = fatal_calls.clone();
+            let ckpt = start_with_fatal_after(
+                &db,
+                Duration::from_millis(50),
+                Duration::from_millis(2_500),
+                Some(Arc::new(move |_| {
+                    fc.fetch_add(1, Ordering::Relaxed);
+                })),
+            );
+            w.execute("INSERT INTO t VALUES (2)", []).unwrap();
+            wait_for("first error", Duration::from_secs(2), || ckpt.errors() >= 1);
+            // Raise normal periodic interval to 300 s while error streak is active.
+            ckpt.set_periodic_interval(Duration::from_secs(300));
+            assert!(
+                ckpt.consecutive_errors() >= 1,
+                "changing periodic interval must not reset an active error streak"
+            );
+
+            let t0 = Instant::now();
+            wait_for(
+                "fast error retry fatal under 300 s interval (periodic)",
+                Duration::from_secs(8),
+                || fatal_calls.load(Ordering::Relaxed) >= 1,
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(8),
+                "fatal must fire via 1 s retries, not 300 s periodic interval"
+            );
+            assert!(ckpt.consecutive_errors() >= CONSECUTIVE_ERROR_STOP_THRESHOLD);
+            assert_eq!(fatal_calls.load(Ordering::Relaxed), 1);
+
+            drop(ckpt);
+            drop(w);
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Case B: normal interval is already 300 s when backstop triggers first error.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("meta.sqlite");
+            let w = Connection::open(&db).unwrap();
+            w.pragma_update(None, "page_size", 4096).unwrap();
+            w.pragma_update(None, "journal_mode", "WAL").unwrap();
+            w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            w.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+                .unwrap();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+            let fatal_calls = Arc::new(AtomicU64::new(0));
+            let fc = fatal_calls.clone();
+            let ckpt = start_with_fatal_after(
+                &db,
+                Duration::from_secs(300),
+                Duration::from_millis(2_500),
+                Some(Arc::new(move |_| {
+                    fc.fetch_add(1, Ordering::Relaxed);
+                })),
+            );
+            ckpt.set_voter_wal_backstop(4096);
+            w.execute("INSERT INTO t VALUES (2)", []).unwrap();
+
+            wait_for(
+                "fast error retry fatal under 300 s interval (backstop)",
+                Duration::from_secs(9),
+                || fatal_calls.load(Ordering::Relaxed) >= 1,
+            );
+            assert!(ckpt.consecutive_errors() >= CONSECUTIVE_ERROR_STOP_THRESHOLD);
+            assert_eq!(fatal_calls.load(Ordering::Relaxed), 1);
+
+            drop(ckpt);
+            drop(w);
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn learner_threshold_mode_unaffected_by_voter_interval_changes_and_applies_on_promotion() {
+        const THRESHOLD: u64 = 512 << 10; // 512 KiB
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let w = Connection::open(&db).unwrap();
+        w.pragma_update(None, "page_size", 4096).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        w.pragma_update(None, "journal_size_limit", 128 << 10)
+            .unwrap();
+        w.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+             INSERT INTO t VALUES (1, 0);",
+        )
+        .unwrap();
+
+        let hook = HookGuard::register(dir.path());
+        let ckpt = start(&db, Duration::from_millis(25));
+        ckpt.set_threshold(THRESHOLD);
+
+        // Updating voter periodic interval to 3600 s must NOT disturb learner threshold polling.
+        ckpt.set_periodic_interval(Duration::from_secs(3600));
+        assert_eq!(ckpt.periodic_interval(), Duration::from_secs(3600));
+
+        // Small write stays below learner threshold -> 0 checkpoints.
+        w.execute("UPDATE t SET v = 1 WHERE id = 1", []).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(hook.stats().checkpoint_fsyncs, 0);
+
+        // Growing active WAL >= 512 KiB still checkpoints quickly despite 3600 s voter interval.
+        let mut n = 1i64;
+        loop {
+            n += 1;
+            w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+            let (log_frames, _) = noop_frames(&db);
+            if (log_frames as u64) * 4096 >= THRESHOLD {
+                break;
+            }
+        }
+        wait_for(
+            "learner threshold unaffected by 3600 s voter setting",
+            Duration::from_secs(2),
+            || hook.stats().checkpoint_fsyncs == 1,
+        );
+
+        // Simulate learner -> voter promotion: switches to periodic mode and
+        // immediately honors the stored 3600 s interval (no immediate fsync on small commit).
+        ckpt.set_periodic();
+        n += 1;
+        w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(
+            hook.stats().checkpoint_fsyncs,
+            1,
+            "promoted voter must honor stored 3600 s periodic interval"
+        );
+
+        // Shortening voter interval to 50 ms then checkpoints promptly.
+        ckpt.set_periodic_interval(Duration::from_millis(50));
+        wait_for(
+            "promoted voter checkpoints after interval shortened",
+            Duration::from_secs(2),
+            || hook.stats().checkpoint_fsyncs == 2,
+        );
+        assert_eq!(ckpt.errors(), 0);
 
         drop(ckpt);
         drop(w);

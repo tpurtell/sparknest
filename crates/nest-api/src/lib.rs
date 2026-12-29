@@ -3128,6 +3128,23 @@ mod setting_tests {
             .map_err(|e| e.1),
             Ok(5000)
         );
+        assert_eq!(
+            host_value(
+                Setting::WalCheckpointSecs,
+                parse(serde_json::json!(30)),
+                &[]
+            )
+            .map_err(|e| e.1),
+            Ok(30)
+        );
+        assert!(
+            host_value(
+                Setting::WalCheckpointSecs,
+                parse(serde_json::json!("30s")),
+                &[]
+            )
+            .is_err()
+        );
     }
 }
 

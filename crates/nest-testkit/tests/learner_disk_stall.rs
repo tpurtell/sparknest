@@ -9,7 +9,7 @@
 //!   `meta.sqlite` cleanly (catching up via both log replay and snapshot
 //!   reinstall after leader compaction).
 //! - Learner -> voter promotion synchronously syncs `meta.sqlite` BEFORE
-//!   flushing and fsyncing `raft.sqlite` and switching back to strict 1 s
+//!   flushing and fsyncing `raft.sqlite` and switching back to strict periodic
 //!   checkpointing before committing; voter -> learner demotion cleanly
 //!   re-enters learner mode after commit/apply.
 
@@ -441,7 +441,7 @@ async fn learner_crash_recovery_reconciles_unflushed_memlog_and_stale_snapshot()
 
 /// Promoting a non-voting learner to a voter synchronously syncs `meta.sqlite`
 /// BEFORE flushing and fsyncing all buffered Raft log state and switching back
-/// to strict 1 s checkpointing BEFORE the membership promotion commits. The
+/// to strict periodic checkpointing BEFORE the membership promotion commits. The
 /// promoted voter then safely participates in quorum across a subsequent
 /// restart, and demoting it back to learner re-enters learner mode cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

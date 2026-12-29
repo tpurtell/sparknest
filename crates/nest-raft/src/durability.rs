@@ -1,11 +1,12 @@
 //! Non-voting learner durability coordinator (#1460).
 //!
-//! Voters keep strict ADR-026 durability (`raft.sqlite` WAL + `synchronous=NORMAL`
-//! + `save_vote` `synchronous=FULL` + 1 s checkpoints + `sync_wal`).
+//! Voters keep strict ADR-026 durability (`raft.sqlite` WAL, `synchronous=NORMAL`,
+//! `save_vote` `synchronous=FULL`, periodic checkpoints with active-WAL size
+//! backstop, and `sync_wal`).
 //!
 //! Confirmed non-voting learners cannot cast votes, never count toward quorum,
 //! and never seed a re-found (ADR-047). Keeping their Raft log in an in-memory
-//! overlay (`MemLog`) and switching `meta.sqlite` from 1 s periodic checkpoints
+//! overlay (`MemLog`) and switching `meta.sqlite` from periodic checkpoints
 //! to active-WAL threshold checkpoints (`LEARNER_WAL_THRESHOLD`, while keeping
 //! `PRAGMA synchronous = NORMAL` and `journal_size_limit = WAL_LIMIT` strictly
 //! below the threshold) prevents busy local disks (e.g. btrfs D-state under
@@ -19,7 +20,7 @@
 //!   on learner -> voter promotion (or any incoming non-committed vote) BEFORE
 //!   acknowledging the Raft RPC.
 
-use crate::checkpoint::{Checkpointer, LEARNER_WAL_THRESHOLD, sync_wal};
+use crate::checkpoint::{Checkpointer, INTERVAL, LEARNER_WAL_THRESHOLD, sync_wal};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::storage_hook::{self, FsyncKind};
 use crate::{Entry, LogId, Vote};
@@ -30,9 +31,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-#[cfg(any(test, feature = "test-hooks"))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// Durability policy currently active on this node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,9 +106,27 @@ pub(crate) struct RoleState {
     /// transitions and full flushes.
     pub(crate) transition: tokio::sync::RwLock<()>,
     track: Mutex<RoleTrack>,
+    /// Base periodic voter checkpoint interval used when the cluster setting
+    /// `wal-checkpoint-secs` is unset (production default: [`INTERVAL`] = 30 s;
+    /// tests may override via `MetaNodeConfig::checkpoint_interval`).
+    default_voter_interval: Duration,
+    /// Active voter periodic checkpoint interval (nanoseconds) propagated live
+    /// to both `raft.sqlite` and `meta.sqlite` checkpointers.
+    voter_interval_ns: AtomicU64,
     log: OnceLock<LogDb>,
     meta: OnceLock<MetaDb>,
     fatal_tx: tokio::sync::watch::Sender<Option<String>>,
+}
+
+fn clamp_voter_checkpoint_secs(secs: u64) -> Duration {
+    let (min, max) = nest_types::Setting::WalCheckpointSecs.range();
+    Duration::from_secs(secs.clamp(min, max))
+}
+
+fn interval_ns(d: Duration) -> u64 {
+    d.max(Duration::from_millis(1))
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
 }
 
 fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
@@ -172,6 +191,13 @@ struct MemSnapshot {
 
 impl RoleState {
     pub(crate) fn new(node: nest_types::NodeId) -> Arc<Self> {
+        Self::new_with_interval(node, INTERVAL)
+    }
+
+    pub(crate) fn new_with_interval(
+        node: nest_types::NodeId,
+        default_voter_interval: Duration,
+    ) -> Arc<Self> {
         let (fatal_tx, _) = tokio::sync::watch::channel(None);
         Arc::new(RoleState {
             node,
@@ -180,10 +206,60 @@ impl RoleState {
                 mode: Mode::Strict,
                 highest_voter_idx: None,
             }),
+            default_voter_interval,
+            voter_interval_ns: AtomicU64::new(interval_ns(default_voter_interval)),
             log: OnceLock::new(),
             meta: OnceLock::new(),
             fatal_tx,
         })
+    }
+
+    /// Propagate the cluster's `wal-checkpoint-secs` setting live into both
+    /// `raft.sqlite` and `meta.sqlite` checkpointers without altering learner
+    /// mode. When unset (`None`), restores `default_voter_interval` (30 s in
+    /// production, or the configured test override).
+    pub(crate) fn apply_wal_checkpoint_setting(&self, secs: Option<u64>) {
+        let effective = secs
+            .map(clamp_voter_checkpoint_secs)
+            .unwrap_or(self.default_voter_interval);
+        let ns = interval_ns(effective);
+        let prev = self.voter_interval_ns.swap(ns, Ordering::AcqRel);
+        if let Some(log) = self.log.get() {
+            log.ckpt.set_periodic_interval(effective);
+        }
+        if let Some(meta) = self.meta.get() {
+            meta.ckpt.set_periodic_interval(effective);
+        }
+        if prev != ns {
+            tracing::info!(
+                node = self.node.0,
+                interval_secs = effective.as_secs_f64(),
+                explicit = secs.is_some(),
+                "updated voter SQLite WAL checkpoint interval"
+            );
+        }
+    }
+
+    pub(crate) fn voter_checkpoint_interval(&self) -> Duration {
+        Duration::from_nanos(self.voter_interval_ns.load(Ordering::Acquire))
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_voter_wal_backstop(&self, bytes: u64) {
+        if let Some(log) = self.log.get() {
+            log.ckpt.set_voter_wal_backstop(bytes);
+        }
+        if let Some(meta) = self.meta.get() {
+            meta.ckpt.set_voter_wal_backstop(bytes);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn checkpointer_intervals(&self) -> (Option<Duration>, Option<Duration>) {
+        (
+            self.log.get().map(|l| l.ckpt.periodic_interval()),
+            self.meta.get().map(|m| m.ckpt.periodic_interval()),
+        )
     }
 
     pub(crate) fn fatal_callback(&self) -> crate::checkpoint::FatalCallback {
@@ -235,10 +311,14 @@ impl RoleState {
     }
 
     pub(crate) fn attach_log(&self, db: LogDb) {
+        db.ckpt
+            .set_periodic_interval(self.voter_checkpoint_interval());
         let _ = self.log.set(db);
     }
 
     pub(crate) fn attach_meta(&self, db: MetaDb) {
+        db.ckpt
+            .set_periodic_interval(self.voter_checkpoint_interval());
         let _ = self.meta.set(db);
     }
 
@@ -374,7 +454,8 @@ impl RoleState {
     /// `raft.sqlite` on a power cut mid-promotion), then flushes all buffered
     /// `MemLog` state plus any `incoming_entries` and `incoming_vote` to
     /// `raft.sqlite` with `synchronous=FULL` + `sync_db_and_wal`, and resumes
-    /// both 1 s periodic checkpointers BEFORE returning.
+    /// both periodic voter checkpointers (at the current cluster setting
+    /// interval) BEFORE returning.
     pub(crate) async fn promote_to_voter(
         &self,
         incoming_entries: Option<Vec<Entry>>,

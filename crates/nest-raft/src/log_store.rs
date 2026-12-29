@@ -2,7 +2,8 @@
 //!
 //! Voters run WAL mode with `synchronous=NORMAL`: an append is readable and
 //! reported complete as soon as its transaction commits, without an fsync.
-//! Durability comes from our checkpoint thread (about once a second), from
+//! Durability comes from our checkpoint thread (30 s by default, configurable
+//! live via `wal-checkpoint-secs`, with an active-WAL size backstop), from
 //! [`LogStore::sync`] (the barrier behind an application's fsync), and from
 //! votes, which are always fsynced: a host that forgot a vote could vote
 //! twice in one term. The commit index is stored with the same relaxed

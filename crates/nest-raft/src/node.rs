@@ -262,7 +262,7 @@ impl MetaNode {
     ) -> anyhow::Result<Arc<MetaNode>> {
         std::fs::create_dir_all(&cfg.dir)
             .with_context(|| format!("creating {}", cfg.dir.display()))?;
-        let role = RoleState::new(cfg.node);
+        let role = RoleState::new_with_interval(cfg.node, cfg.checkpoint_interval);
         let log = LogStore::open_with_role(
             &cfg.dir.join("raft.sqlite"),
             cfg.node,
@@ -435,11 +435,31 @@ impl MetaNode {
         self.role.is_learner()
     }
 
+    /// Current voter periodic SQLite WAL checkpoint interval active on this
+    /// node (reflecting live `wal-checkpoint-secs` cluster setting updates).
+    pub fn voter_checkpoint_interval(&self) -> Duration {
+        self.role.voter_checkpoint_interval()
+    }
+
     /// Test-only inspection of the live `meta.sqlite` writer connection's
     /// `(synchronous, journal_size_limit)` pragmas.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn meta_writer_pragmas(&self) -> Option<(i64, i64)> {
         self.role.meta_pragmas()
+    }
+
+    /// Test-only inspection of the `(raft.sqlite, meta.sqlite)` checkpointers'
+    /// current periodic intervals.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn checkpointer_intervals(&self) -> (Option<Duration>, Option<Duration>) {
+        self.role.checkpointer_intervals()
+    }
+
+    /// Test-only override of the voter active-WAL size backstop on both
+    /// `raft.sqlite` and `meta.sqlite` checkpointers.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_voter_wal_backstop(&self, bytes: u64) {
+        self.role.set_voter_wal_backstop(bytes);
     }
 
     /// Test-only override of the learner metadata checkpoint threshold.

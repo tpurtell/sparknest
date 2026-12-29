@@ -722,6 +722,15 @@ pub fn settings(c: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     rows.collect()
 }
 
+/// One cluster-wide setting's stored override, or `None` when it uses its
+/// default (ADR-056).
+pub fn setting(c: &Connection, s: nest_types::Setting) -> rusqlite::Result<Option<u64>> {
+    let key = format!("setting:{}", s.name());
+    c.prepare_cached("SELECT v FROM kv WHERE k = ?1")?
+        .query_row(params![key], |r| Ok(r.get::<_, i64>(0)? as u64))
+        .optional()
+}
+
 /// A settled, non-empty file and the stores holding a live copy of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldFile {

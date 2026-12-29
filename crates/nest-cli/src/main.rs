@@ -693,15 +693,15 @@ enum ConfigCmd {
     Ls,
     /// Print one setting's value.
     Get { name: String },
-    /// Set a value for the whole cluster ("5s", "500ms", or a number in the
-    /// setting's unit; a host name or node id for preferred-leader). Every
-    /// host must run this version or later.
+    /// Set a value for the whole cluster ("30s", "5m", "1h", "500ms", or a
+    /// number in the setting's unit; a host name or node id for
+    /// preferred-leader). Every host must run this version or later.
     Set { name: String, value: String },
     /// Return a setting to its default.
     Reset { name: String },
 }
 
-/// A setting value in milliseconds from "5s", "500ms", "2m" or a bare
+/// A setting value in milliseconds from "5s", "500ms", "2m", "1h" or a bare
 /// number (already milliseconds).
 fn parse_ms(s: &str) -> Result<u64> {
     let s = s.trim().to_ascii_lowercase();
@@ -710,13 +710,82 @@ fn parse_ms(s: &str) -> Result<u64> {
         .unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let n: f64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
+    if !n.is_finite() || n < 0.0 {
+        bail!("bad duration {s:?}");
+    }
     let scale = match unit {
         "" | "ms" => 1.0,
         "s" | "sec" | "secs" => 1_000.0,
         "m" | "min" | "mins" => 60_000.0,
-        other => bail!("unknown duration unit {other:?} (use ms, s or m)"),
+        "h" | "hr" | "hrs" => 3_600_000.0,
+        other => bail!("unknown duration unit {other:?} (use ms, s, m or h)"),
     };
-    Ok((n * scale).round() as u64)
+    let scaled = n * scale;
+    if !scaled.is_finite() || scaled > u64::MAX as f64 {
+        bail!("duration out of range: {s:?}");
+    }
+    Ok(scaled.round() as u64)
+}
+
+/// A setting value in whole seconds from "30s", "5m", "1h", "1000ms" or a bare
+/// number (already seconds). Rejects fractional seconds so sub-second typos
+/// (such as "500ms" or "1.5s") never silently round.
+fn parse_secs(s: &str) -> Result<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    if !num.contains('.') && unit != "ms" {
+        let n: u64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
+        let mult = match unit {
+            "" | "s" | "sec" | "secs" => 1u64,
+            "m" | "min" | "mins" => 60u64,
+            "h" | "hr" | "hrs" => 3_600u64,
+            other => bail!("unknown duration unit {other:?} (use s, m or h)"),
+        };
+        return n
+            .checked_mul(mult)
+            .with_context(|| format!("duration out of range: {s:?}"));
+    }
+    let n: f64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
+    if !n.is_finite() || n < 0.0 {
+        bail!("bad duration {s:?}");
+    }
+    let secs = match unit {
+        "" | "s" | "sec" | "secs" => n,
+        "m" | "min" | "mins" => n * 60.0,
+        "h" | "hr" | "hrs" => n * 3_600.0,
+        "ms" => n / 1_000.0,
+        other => bail!("unknown duration unit {other:?} (use s, m or h)"),
+    };
+    if !secs.is_finite() || secs > u64::MAX as f64 {
+        bail!("duration out of range: {s:?}");
+    }
+    let rounded = secs.round();
+    if (secs - rounded).abs() > 1e-9 {
+        bail!("duration {s:?} must be a whole number of seconds");
+    }
+    Ok(rounded as u64)
+}
+
+/// Parse a `nest config set` value according to the setting's unit.
+fn parse_setting_cli_value(unit: Option<&str>, value: &str) -> Result<Value> {
+    match unit {
+        // A host setting takes a name or a node id; the daemon resolves names.
+        Some("node") => match value.trim().parse::<u64>() {
+            Ok(n) => Ok(json!(n)),
+            Err(_) => Ok(json!(value)),
+        },
+        Some("s") => Ok(json!(parse_secs(value)?)),
+        Some("ms") | None => Ok(json!(parse_ms(value)?)),
+        Some(other) => {
+            let n: u64 = value.trim().parse().with_context(|| {
+                format!("expected a non-negative integer ({other}), got {value:?}")
+            })?;
+            Ok(json!(n))
+        }
+    }
 }
 
 fn print_setting(s: &Value) {
@@ -2001,17 +2070,8 @@ async fn main() -> Result<()> {
                         .flatten()
                         .find(|s| s["name"] == name.as_str())
                         .and_then(|s| s["unit"].as_str())
-                        .unwrap_or("ms")
-                        .to_string();
-                    // A host setting takes a name or a node id; the
-                    // daemon resolves names.
-                    let v = match unit.as_str() {
-                        "node" => match value.parse::<u64>() {
-                            Ok(n) => json!(n),
-                            Err(_) => json!(value),
-                        },
-                        _ => json!(parse_ms(value)?),
-                    };
+                        .map(str::to_string);
+                    let v = parse_setting_cli_value(unit.as_deref(), value)?;
                     c.call(
                         Method::PUT,
                         &format!("/v1/settings/{}", enc(name)),
@@ -3704,5 +3764,53 @@ mod tests {
         let (out, warn) = format_cluster_remove(&clean);
         assert!(out.contains("removed kakapo (forgot 4 copies)"), "{out}");
         assert_eq!(warn, None);
+    }
+
+    #[test]
+    fn parse_setting_cli_values_across_units() {
+        assert_eq!(parse_secs("30").unwrap(), 30);
+        assert_eq!(parse_secs("30s").unwrap(), 30);
+        assert_eq!(parse_secs("30secs").unwrap(), 30);
+        assert_eq!(parse_secs("5m").unwrap(), 300);
+        assert_eq!(parse_secs("1.5m").unwrap(), 90);
+        assert_eq!(parse_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_secs("0.5h").unwrap(), 1800);
+        assert_eq!(parse_secs("1000ms").unwrap(), 1);
+        assert_eq!(parse_secs("0").unwrap(), 0);
+        assert!(parse_secs("500ms").is_err());
+        assert!(parse_secs("1.5s").is_err());
+        assert!(parse_secs("-5").is_err());
+        assert!(parse_secs("2d").is_err());
+        assert!(parse_secs("abc").is_err());
+
+        assert_eq!(parse_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_ms("5s").unwrap(), 5_000);
+        assert_eq!(parse_ms("1h").unwrap(), 3_600_000);
+
+        assert_eq!(
+            parse_setting_cli_value(Some("s"), "45s").unwrap(),
+            json!(45)
+        );
+        assert_eq!(
+            parse_setting_cli_value(Some("s"), "5m").unwrap(),
+            json!(300)
+        );
+        assert_eq!(
+            parse_setting_cli_value(Some("ms"), "5s").unwrap(),
+            json!(5_000)
+        );
+        assert_eq!(
+            parse_setting_cli_value(Some("node"), "raptor").unwrap(),
+            json!("raptor")
+        );
+        assert_eq!(
+            parse_setting_cli_value(Some("node"), "4").unwrap(),
+            json!(4)
+        );
+        assert_eq!(
+            parse_setting_cli_value(Some("MiB"), "32").unwrap(),
+            json!(32)
+        );
+        assert!(parse_setting_cli_value(Some("MiB"), "32s").is_err());
     }
 }

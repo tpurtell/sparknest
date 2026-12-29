@@ -4644,3 +4644,57 @@ host refuses; the API adds them to a load's JSON as `source_times`.
 **Not done.** Copying on several tasks was built and measured: no gain
 where copying was the limit, and more processor time (M18). The grants a
 source holds were not changed: `push-incast-mib` stays at 8 (ADR-086).
+
+## ADR-123 — Voter SQLite WAL checkpoint interval defaults to 30 s and is a live cluster setting (2026-12-29; amends ADR-026)
+
+**Context.** ADR-026 checkpointed every voter's `raft.sqlite` and
+`meta.sqlite` WAL once per second whenever commits landed (every host renews
+its session every few seconds, so both WALs stayed perpetually dirty). Each
+periodic passive checkpoint fsyncs the WAL and main database, and SQLite's
+next writer commit restarts the WAL with another fsync. Under busy local
+disk writes (such as NVMe/btrfs model writes), per-second checkpoint +
+WAL-restart fsyncs added unnecessary I/O stalls on voters while full-cluster
+simultaneous power outages remain rare.
+
+**Decision.**
+1. **Default voter interval raised from 1 s to 30 s**
+   (`nest_raft::checkpoint::INTERVAL`). Both `raft.sqlite` and `meta.sqlite`
+   keep `PRAGMA synchronous = NORMAL`, `wal_autocheckpoint = 0`, and
+   `journal_size_limit = WAL_LIMIT` (8 MiB). Votes (`save_vote`), file data
+   `fdatasync`, explicit `fsync`/`fsyncdir` majority barriers (`sync_wal`),
+   and clean-shutdown flushes remain unchanged.
+2. **Live ADR-056 cluster setting `wal-checkpoint-secs`** (`Setting::WalCheckpointSecs`,
+   unit `s`, default `30`, inclusive bounds `1..=3600`). Exposed through
+   `GET /v1/settings`, `PUT /v1/settings/wal-checkpoint-secs`,
+   `DELETE /v1/settings/wal-checkpoint-secs`, and
+   `nest config ls|get|set|reset` (which accepts seconds or duration suffixes
+   `s`, `m`, `h`, and whole-second `ms`). Applied live with zero restart inside
+   `nest-raft` (`StateMachine::apply`, `StateMachine::install_snapshot`, and
+   startup open) to both `raft.sqlite` and `meta.sqlite` checkpointers;
+   learners keep their `#1460` mode (`raft.sqlite` paused in `MemLog`,
+   `meta.sqlite` on `LEARNER_WAL_THRESHOLD = 64 MiB`) and pick up the current
+   cluster setting automatically if promoted to voter.
+3. **Voter active-WAL size backstop (`VOTER_WAL_BACKSTOP = 32 MiB`).** Even
+   during a long periodic interval (for example 30 s or 300 s), a voter checks
+   every second whether active uncheckpointed WAL frames (via read-only
+   `PRAGMA wal_checkpoint(NOOP)`, strictly above `WAL_LIMIT = 8 MiB` so a
+   retained `-wal` file after WAL restart never causes one-shot checkpoint
+   storms) have reached 32 MiB, and runs a passive checkpoint promptly if so.
+4. **Bounded error retry cadence (`ERROR_RETRY_INTERVAL = 1 s`).** Once a
+   non-busy checkpoint error occurs, retries stay capped at `min(interval, 1 s)`
+   so a failing disk still satisfies `CONSECUTIVE_ERROR_STOP_THRESHOLD = 5`
+   and `MIN_FATAL_ERROR_DURATION = 60 s` in ~60 s even when
+   `wal-checkpoint-secs` is set to 300 s or 3600 s.
+
+**Alternatives.** Leaving the interval compiled in at 30 s (no live escape
+hatch when an operator wants tighter 1–5 s loss windows or quieter 5 m runs
+during bulk writes); making it a per-host `node.toml` knob (drifts across
+hosts and requires rolling restarts); weakening `synchronous` to `OFF`
+(rejected: risks database corruption on a single-host crash).
+
+**Consequences.** Worst-case metadata loss window on a simultaneous power
+outage of every voter rises from ~1 s to 30 s by default (unless an
+application calls `fsync`, which still takes the majority `sync_wal`
+barrier), while steady-state voter checkpoint fsyncs drop ~30×. Fully
+backward-compatible on the wire and on disk (reuses `Command::SetSetting`;
+no Raft format or SQLite schema changes).

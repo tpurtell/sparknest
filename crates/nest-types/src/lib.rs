@@ -348,6 +348,10 @@ pub enum Setting {
     /// Files of the Hugging Face hub up to this size are kept on every
     /// fabric host (ADR-103), in MiB; 0 turns that off.
     SmallFileMib,
+    /// Seconds between periodic SQLite WAL checkpoints on voters (ADR-026,
+    /// ADR-123). Active WAL size backstop still applies during long intervals;
+    /// non-voting learners keep threshold-triggered checkpointing (#1460).
+    WalCheckpointSecs,
 }
 
 impl Setting {
@@ -359,9 +363,10 @@ impl Setting {
         Setting::PushIncastMib,
         Setting::PushReorderLookahead,
         Setting::SmallFileMib,
+        Setting::WalCheckpointSecs,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Setting::ReadRecoveryWait => "read-recovery-wait",
             Setting::PreferredLeader => "preferred-leader",
@@ -370,6 +375,7 @@ impl Setting {
             Setting::PushIncastMib => "push-incast-mib",
             Setting::PushReorderLookahead => "push-reorder-lookahead",
             Setting::SmallFileMib => "small-file-mib",
+            Setting::WalCheckpointSecs => "wal-checkpoint-secs",
         }
     }
 
@@ -377,7 +383,7 @@ impl Setting {
         Self::ALL.iter().copied().find(|s| s.name() == name)
     }
 
-    pub fn default_value(self) -> u64 {
+    pub const fn default_value(self) -> u64 {
         match self {
             Setting::ReadRecoveryWait => 5_000,
             Setting::PreferredLeader => 0,
@@ -386,10 +392,11 @@ impl Setting {
             Setting::PushIncastMib => 8,
             Setting::PushReorderLookahead => 0,
             Setting::SmallFileMib => 32,
+            Setting::WalCheckpointSecs => 30,
         }
     }
 
-    pub fn unit(self) -> &'static str {
+    pub const fn unit(self) -> &'static str {
         match self {
             Setting::ReadRecoveryWait => "ms",
             Setting::PreferredLeader => "node",
@@ -398,10 +405,11 @@ impl Setting {
             Setting::PushIncastMib => "MiB",
             Setting::PushReorderLookahead => "files",
             Setting::SmallFileMib => "MiB",
+            Setting::WalCheckpointSecs => "s",
         }
     }
 
-    pub fn about(self) -> &'static str {
+    pub const fn about(self) -> &'static str {
         match self {
             Setting::ReadRecoveryWait => {
                 "how long reads retry through a leader change or lost quorum before EIO"
@@ -424,11 +432,14 @@ impl Setting {
             Setting::SmallFileMib => {
                 "hub files up to this size are kept on every fabric host (0: off)"
             }
+            Setting::WalCheckpointSecs => {
+                "voter SQLite WAL checkpoint interval (active WAL size backstop applies; learners stay threshold-based)"
+            }
         }
     }
 
     /// Accepted range, so a typo cannot stall every read for an hour.
-    pub fn range(self) -> (u64, u64) {
+    pub const fn range(self) -> (u64, u64) {
         match self {
             Setting::ReadRecoveryWait => (0, 120_000),
             Setting::PreferredLeader => (0, u32::MAX as u64),
@@ -437,6 +448,7 @@ impl Setting {
             Setting::PushIncastMib => (0, 4096),
             Setting::PushReorderLookahead => (0, 1024),
             Setting::SmallFileMib => (0, 1024),
+            Setting::WalCheckpointSecs => (1, 3_600),
         }
     }
 
@@ -611,4 +623,35 @@ pub struct NetReport {
     /// The NIC's loss and congestion counters per RDMA port, cumulative
     /// since the driver loaded, as `name=value` pairs (absent ones left out).
     pub nic: Vec<(String, Vec<(String, u64)>)>,
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::Setting;
+    use std::collections::HashSet;
+
+    #[test]
+    fn settings_have_unique_names_and_valid_defaults() {
+        let mut names = HashSet::new();
+        for &s in Setting::ALL {
+            assert!(
+                names.insert(s.name()),
+                "duplicate setting name {}",
+                s.name()
+            );
+            assert_eq!(Setting::parse(s.name()), Some(s));
+            let (min, max) = s.range();
+            let def = s.default_value();
+            assert!(
+                (min..=max).contains(&def),
+                "setting {} default {def} outside {min}..={max}",
+                s.name()
+            );
+        }
+        assert_eq!(Setting::WalCheckpointSecs.name(), "wal-checkpoint-secs");
+        assert_eq!(Setting::WalCheckpointSecs.default_value(), 30);
+        assert_eq!(Setting::WalCheckpointSecs.unit(), "s");
+        assert_eq!(Setting::WalCheckpointSecs.range(), (1, 3_600));
+        assert!(!Setting::WalCheckpointSecs.is_host());
+    }
 }
