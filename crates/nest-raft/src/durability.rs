@@ -113,6 +113,16 @@ pub(crate) struct RoleState {
     /// Active voter periodic checkpoint interval (nanoseconds) propagated live
     /// to both `raft.sqlite` and `meta.sqlite` checkpointers.
     voter_interval_ns: AtomicU64,
+    /// Highest Raft log index committed to local `meta.sqlite` (WAL or main DB).
+    meta_applied: Arc<AtomicU64>,
+    /// Highest Raft log index durably persisted to local `meta.sqlite` (via
+    /// full WAL checkpoint, `sync_db_and_wal`, snapshot restore, or startup).
+    local_durable_meta: Arc<AtomicU64>,
+    local_durable_tx: tokio::sync::watch::Sender<u64>,
+    /// Highest Raft log index proven durably persisted in `meta.sqlite` on a
+    /// majority of voters (via `sync_barrier` or voter durability queries).
+    cluster_durable_meta: AtomicU64,
+    cluster_durable_tx: tokio::sync::watch::Sender<u64>,
     log: OnceLock<LogDb>,
     meta: OnceLock<MetaDb>,
     fatal_tx: tokio::sync::watch::Sender<Option<String>>,
@@ -207,6 +217,8 @@ impl RoleState {
         default_voter_interval: Duration,
     ) -> Arc<Self> {
         let (fatal_tx, _) = tokio::sync::watch::channel(None);
+        let (local_durable_tx, _) = tokio::sync::watch::channel(0);
+        let (cluster_durable_tx, _) = tokio::sync::watch::channel(0);
         Arc::new(RoleState {
             node,
             transition: tokio::sync::RwLock::new(()),
@@ -216,10 +228,93 @@ impl RoleState {
             }),
             default_voter_interval,
             voter_interval_ns: AtomicU64::new(interval_ns(default_voter_interval)),
+            meta_applied: Arc::new(AtomicU64::new(0)),
+            local_durable_meta: Arc::new(AtomicU64::new(0)),
+            local_durable_tx,
+            cluster_durable_meta: AtomicU64::new(0),
+            cluster_durable_tx,
             log: OnceLock::new(),
             meta: OnceLock::new(),
             fatal_tx,
         })
+    }
+
+    /// Initialize applied and local-durable metadata indices from the
+    /// persisted `meta.sqlite` opened at startup.
+    pub(crate) fn init_meta_indices(&self, startup_applied: u64) {
+        self.record_meta_applied(startup_applied);
+        self.advance_local_durable_meta(startup_applied);
+    }
+
+    /// Record that `index` has been committed into local `meta.sqlite`.
+    pub(crate) fn record_meta_applied(&self, index: u64) {
+        self.meta_applied.fetch_max(index, Ordering::Release);
+    }
+
+    pub(crate) fn meta_applied(&self) -> u64 {
+        self.meta_applied.load(Ordering::Acquire)
+    }
+
+    /// Advance the highest Raft log index known to be durably persisted in
+    /// this node's `meta.sqlite`.
+    pub(crate) fn advance_local_durable_meta(&self, index: u64) {
+        let prev = self.local_durable_meta.fetch_max(index, Ordering::AcqRel);
+        if index > prev {
+            self.local_durable_tx.send_if_modified(|cur| {
+                if index > *cur {
+                    *cur = index;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    pub(crate) fn local_durable_meta_index(&self) -> u64 {
+        self.local_durable_meta.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_local_durable_meta(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.local_durable_tx.subscribe()
+    }
+
+    /// Advance the highest Raft log index proven durably persisted in
+    /// `meta.sqlite` on a majority of voters.
+    pub(crate) fn advance_cluster_durable_meta(&self, index: u64) {
+        let prev = self.cluster_durable_meta.fetch_max(index, Ordering::AcqRel);
+        if index > prev {
+            self.cluster_durable_tx.send_if_modified(|cur| {
+                if index > *cur {
+                    *cur = index;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    pub(crate) fn cluster_durable_meta_index(&self) -> u64 {
+        self.cluster_durable_meta.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_cluster_durable_meta(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.cluster_durable_tx.subscribe()
+    }
+
+    /// Build the durable-index tracker handed to `meta.sqlite`'s checkpointer.
+    pub(crate) fn meta_durable_tracker(self: &Arc<Self>) -> crate::checkpoint::DurableTracker {
+        let weak = Arc::downgrade(self);
+        crate::checkpoint::DurableTracker::new(
+            self.meta_applied.clone(),
+            self.local_durable_meta.clone(),
+            Arc::new(move |idx| {
+                if let Some(role) = weak.upgrade() {
+                    role.advance_local_durable_meta(idx);
+                }
+            }),
+        )
     }
 
     /// Propagate the cluster's `wal-checkpoint-secs` setting live into both
@@ -486,12 +581,14 @@ impl RoleState {
         // 1. Sync meta.sqlite BEFORE raft.sqlite so a power cut during
         //    promotion never leaves raft.sqlite ahead of durable meta.sqlite.
         if let Some(meta2) = meta.clone() {
+            let applied_before = self.meta_applied();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _c = meta2.db.lock();
                 sync_db_and_wal(&meta2.path)
             })
             .await
             .map_err(io::Error::other)??;
+            self.advance_local_durable_meta(applied_before);
         }
 
         // 2. Flush buffered MemLog + incoming entries/vote to raft.sqlite
@@ -633,7 +730,8 @@ impl RoleState {
             if !mem_active {
                 let meta_path = meta.as_ref().map(|m| m.path.clone());
                 let log_path = log.as_ref().map(|l| l.path.clone());
-                return tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let applied_before = self.meta_applied();
+                tokio::task::spawn_blocking(move || -> io::Result<()> {
                     if let Some(p) = meta_path {
                         sync_db_and_wal(&p)?;
                     }
@@ -643,15 +741,21 @@ impl RoleState {
                     Ok(())
                 })
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(io::Error::other)??;
+                if meta.is_some() {
+                    self.advance_local_durable_meta(applied_before);
+                }
+                return Ok(());
             }
         }
         let _guard = self.transition.write().await;
         if let Some(meta) = meta {
             let path = meta.path.clone();
+            let applied_before = self.meta_applied();
             tokio::task::spawn_blocking(move || sync_db_and_wal(&path))
                 .await
                 .map_err(io::Error::other)??;
+            self.advance_local_durable_meta(applied_before);
         }
         let Some(log) = log else {
             return Ok(());
@@ -747,12 +851,14 @@ impl RoleState {
     pub(crate) async fn flush_on_shutdown(&self) -> io::Result<()> {
         let _guard = self.transition.write().await;
         if let Some(meta) = self.meta.get().cloned() {
+            let applied_before = self.meta_applied();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _c = meta.db.lock();
                 sync_db_and_wal(&meta.path)
             })
             .await
             .map_err(io::Error::other)??;
+            self.advance_local_durable_meta(applied_before);
         }
         if let Some(log) = self.log.get().cloned() {
             self.flush_log_locked(&log).await?;

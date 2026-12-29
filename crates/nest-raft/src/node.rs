@@ -84,6 +84,9 @@ enum MetaReq {
     /// Make the log durable up to this entry (once it is here).
     Sync(crate::LogId),
     ListingSupport,
+    /// Query the highest applied index durably persisted in this voter's
+    /// local `meta.sqlite` (read-only, zero disk I/O).
+    DurableMeta,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +102,7 @@ enum MetaResp {
     Failed(String),
     Synced,
     ListingSupport,
+    DurableMeta(u64),
 }
 
 pub struct MetaNode {
@@ -124,6 +128,7 @@ pub struct MetaNode {
 struct MetaService {
     raft: Raft,
     log: LogStore,
+    role: Arc<RoleState>,
     /// How long a Sync waits for the entry to arrive.
     sync_wait: Duration,
     /// A leader that has not heard from a quorum for this long refuses new
@@ -138,6 +143,7 @@ impl Handler for MetaService {
         let raft = self.raft.clone();
         let lease_ms = self.lease_ms;
         let log = self.log.clone();
+        let role = self.role.clone();
         let sync_wait = self.sync_wait;
         let founding = self.founding.load(Ordering::SeqCst);
         async move {
@@ -159,6 +165,7 @@ impl Handler for MetaService {
             };
             let resp = match req {
                 MetaReq::ListingSupport => MetaResp::ListingSupport,
+                MetaReq::DurableMeta => MetaResp::DurableMeta(role.local_durable_meta_index()),
                 _ if founding => MetaResp::NoQuorum,
                 MetaReq::Propose(_) if stale_leader => MetaResp::NoQuorum,
                 MetaReq::Propose(r) => match raft.client_write(r).await {
@@ -392,6 +399,7 @@ impl MetaNode {
             Arc::new(MetaService {
                 raft: raft.clone(),
                 log: log_handle,
+                role: role.clone(),
                 sync_wait: cfg.propose_deadline,
                 lease_ms: cfg.election_max_ms,
                 founding: founding.clone(),
@@ -466,6 +474,112 @@ impl MetaNode {
     /// node (reflecting live `wal-checkpoint-secs` cluster setting updates).
     pub fn voter_checkpoint_interval(&self) -> Duration {
         self.role.voter_checkpoint_interval()
+    }
+
+    /// Highest Raft log index known to be durably persisted in this node's
+    /// local `meta.sqlite`.
+    pub fn local_durable_meta_index(&self) -> u64 {
+        self.role.local_durable_meta_index()
+    }
+
+    /// Highest Raft log index proven durably persisted in `meta.sqlite` on a
+    /// majority of voters.
+    pub fn cluster_durable_meta_index(&self) -> u64 {
+        self.role.cluster_durable_meta_index()
+    }
+
+    /// Watch receiver notified whenever this node's local `meta.sqlite`
+    /// durable index advances.
+    pub fn subscribe_local_durable_meta(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.role.subscribe_local_durable_meta()
+    }
+
+    /// Watch receiver notified whenever the cluster majority-durable
+    /// `meta.sqlite` index advances.
+    pub fn subscribe_cluster_durable_meta(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.role.subscribe_cluster_durable_meta()
+    }
+
+    /// Poll voters' local `meta.sqlite` durable indices (read-only atomic
+    /// reads, zero disk I/O / zero fsyncs) and advance
+    /// [`Self::cluster_durable_meta_index`] to the highest index proven durable
+    /// across a quorum of every joint voter configuration.
+    ///
+    /// Returns early as soon as the proven quorum index reaches `want`, or as
+    /// soon as remaining unanswered voters cannot mathematically reach `want`.
+    pub async fn refresh_cluster_durable_meta(&self, want: u64) -> u64 {
+        let already = self.role.cluster_durable_meta_index();
+        if already >= want {
+            return already;
+        }
+        let m = self.metrics();
+        let membership = m.membership_config.membership().clone();
+        let voters: Vec<u64> = membership.voter_ids().collect();
+        let joint: Vec<BTreeSet<u64>> = membership.get_joint_config().to_vec();
+        if voters.is_empty() || joint.is_empty() {
+            return already;
+        }
+        let me = self.cfg.node.0;
+        let mut reported: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut pending: BTreeSet<u64> = voters.iter().copied().collect();
+        let mut legacy_voters = BTreeSet::new();
+        if pending.remove(&me) {
+            reported.insert(me, self.role.local_durable_meta_index());
+        }
+        let best = quorum_durable_bound(&joint, &reported, &BTreeSet::new());
+        if best >= want || quorum_durable_bound(&joint, &reported, &pending) < want {
+            self.role.advance_cluster_durable_meta(best);
+            return self.role.cluster_durable_meta_index();
+        }
+        let Ok(body_vec) = nest_rpc::encode(&MetaReq::DurableMeta) else {
+            return self.role.cluster_durable_meta_index();
+        };
+        let body: Bytes = body_vec.into();
+        let mut calls = futures::stream::FuturesUnordered::new();
+        for v in pending.iter().copied() {
+            let (rpc, body) = (self.rpc.clone(), body.clone());
+            self.learn_addr(NodeId(v));
+            calls.push(async move {
+                let res = rpc
+                    .call(NodeId(v), service::META, body, Duration::from_secs(2))
+                    .await;
+                (v, res)
+            });
+        }
+        use futures::StreamExt;
+        while let Some((v, res)) = calls.next().await {
+            pending.remove(&v);
+            match res {
+                Ok(b) => {
+                    if let Ok(MetaResp::DurableMeta(idx)) = nest_rpc::decode::<MetaResp>(&b) {
+                        reported.insert(v, idx);
+                    }
+                }
+                Err(nest_rpc::RpcError::Remote(_)) => {
+                    // Pre-0.11.5 voter cannot decode `MetaReq::DurableMeta`.
+                    legacy_voters.insert(v);
+                }
+                Err(_) => {}
+            }
+            let lower = quorum_durable_bound(&joint, &reported, &BTreeSet::new());
+            if lower >= want {
+                self.role.advance_cluster_durable_meta(lower);
+                return self.role.cluster_durable_meta_index();
+            }
+            let upper = quorum_durable_bound(&joint, &reported, &pending);
+            if upper < want {
+                break;
+            }
+        }
+        let mut best = quorum_durable_bound(&joint, &reported, &BTreeSet::new());
+        // Rolling-upgrade fallback: if pre-0.11.5 voters prevent forming a
+        // majority of `DurableMeta` replies, a 0.11.5 voter still respects its
+        // own local durable `meta.sqlite` index.
+        if best < want && !legacy_voters.is_empty() && voters.contains(&me) {
+            best = best.max(self.role.local_durable_meta_index());
+        }
+        self.role.advance_cluster_durable_meta(best);
+        self.role.cluster_durable_meta_index()
     }
 
     /// Test-only inspection of the live `meta.sqlite` writer connection's
@@ -996,6 +1110,7 @@ impl MetaNode {
                         hits > cfg.len() / 2
                     });
                 if quorum {
+                    self.role.advance_cluster_durable_meta(want.index());
                     return Ok(());
                 }
             }
@@ -1250,6 +1365,41 @@ pub fn committed_voters_from_metrics(m: &Metrics) -> Result<Vec<(u64, String)>, 
     Ok(out)
 }
 
+/// Compute the highest index guaranteed to be held by a strict majority in
+/// every voter configuration of `joint`. Any voter in `pending_max` is treated
+/// as `u64::MAX` (for upper-bound early exit); any other missing voter is `0`.
+fn quorum_durable_bound(
+    joint: &[BTreeSet<u64>],
+    reported: &BTreeMap<u64, u64>,
+    pending_max: &BTreeSet<u64>,
+) -> u64 {
+    if joint.is_empty() {
+        return 0;
+    }
+    let mut min_quorum = u64::MAX;
+    for cfg in joint {
+        if cfg.is_empty() {
+            return 0;
+        }
+        let mut vals: Vec<u64> = cfg
+            .iter()
+            .map(|id| {
+                if pending_max.contains(id) {
+                    u64::MAX
+                } else {
+                    reported.get(id).copied().unwrap_or(0)
+                }
+            })
+            .collect();
+        vals.sort_unstable_by(|a, b| b.cmp(a));
+        // Index `len / 2` (0-based) is the `(floor(len/2) + 1)`-th highest
+        // value, so at least a strict majority of `cfg` is >= this value.
+        let quorum_val = vals[vals.len() / 2];
+        min_quorum = min_quorum.min(quorum_val);
+    }
+    min_quorum
+}
+
 #[allow(dead_code)]
 fn _assert_send(n: &MetaNode) -> impl Send + '_ {
     n.propose(Command::Batch(vec![]))
@@ -1393,5 +1543,63 @@ mod committed_voters_tests {
         empty.last_applied = Some(log_id(1, 1, 1));
         let err = committed_voters_from_metrics(&empty).unwrap_err();
         assert!(matches!(err, NestError::Unavailable(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn quorum_durable_bound_handles_quorums_joint_configs_and_pending_upper_bounds() {
+        let single = vec![BTreeSet::from([1])];
+        assert_eq!(
+            quorum_durable_bound(&single, &BTreeMap::from([(1, 42)]), &BTreeSet::new()),
+            42
+        );
+        assert_eq!(
+            quorum_durable_bound(&single, &BTreeMap::new(), &BTreeSet::from([1])),
+            u64::MAX
+        );
+
+        // 3-voter quorum: 2 of 3 required.
+        let three = vec![BTreeSet::from([1, 2, 3])];
+        // Self=0, peers 1 & 3 pending => upper bound MUST be u64::MAX so RPCs run.
+        assert_eq!(
+            quorum_durable_bound(&three, &BTreeMap::from([(2, 0)]), &BTreeSet::from([1, 3])),
+            u64::MAX
+        );
+        // Two voters at 40, one pending => upper bound is 40 (cannot exceed 40).
+        assert_eq!(
+            quorum_durable_bound(
+                &three,
+                &BTreeMap::from([(1, 40), (2, 40)]),
+                &BTreeSet::from([3]),
+            ),
+            40
+        );
+        // Two voters at 50, one at 10 => lower bound is 50.
+        assert_eq!(
+            quorum_durable_bound(
+                &three,
+                &BTreeMap::from([(1, 50), (2, 10), (3, 50)]),
+                &BTreeSet::new(),
+            ),
+            50
+        );
+
+        // Joint config: must satisfy majority in BOTH configurations.
+        let joint = vec![BTreeSet::from([1, 2, 3]), BTreeSet::from([2, 3, 4])];
+        assert_eq!(
+            quorum_durable_bound(
+                &joint,
+                &BTreeMap::from([(1, 60), (2, 60), (3, 30), (4, 30)]),
+                &BTreeSet::new(),
+            ),
+            30
+        );
+        assert_eq!(
+            quorum_durable_bound(
+                &joint,
+                &BTreeMap::from([(1, 60), (2, 60), (3, 55), (4, 30)]),
+                &BTreeSet::new(),
+            ),
+            55
+        );
     }
 }

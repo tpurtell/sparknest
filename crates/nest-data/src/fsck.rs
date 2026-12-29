@@ -487,6 +487,38 @@ impl Vfs {
                     }
                 }
             }
+            // Crash between durable AcquireOwner and Prepare's rekey: recover
+            // the working object from the immediately preceding generation on
+            // the primary store if it is still on disk and not listed.
+            let mut recovered_prev = None;
+            if found.is_none() && a.generation.0 > 1 {
+                let prev = ObjectKey::new(a.id, Generation(a.generation.0 - 1));
+                if !expected.contains(&prev) && disk.contains_key(&prev) {
+                    if opts.repair {
+                        let st = store.clone();
+                        let target_size = a.size;
+                        let stat = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                            st.rekey(prev, key)?;
+                            let _ = st.isolate_if_shared(key)?;
+                            st.open_write(key)?.set_len(target_size)?;
+                            st.sync_object_and_dir(key)?;
+                            st.stat(key)
+                        })
+                        .await
+                        .map_err(|e| NestError::Io(e.to_string()))?
+                        .map_err(io)?;
+                        working.insert(key, live);
+                        found = Some(stat);
+                        recovered_prev = Some(prev);
+                    } else if let Ok(stat) = store.stat(prev) {
+                        found = Some(stat);
+                    }
+                }
+            }
+            if let Some(prev) = recovered_prev {
+                // Already rekeyed to `key`; avoid treating `prev` as an orphan.
+                working.insert(prev, live);
+            }
             let size = found.map_or(0, |(size, _)| size);
             let lost = found.is_none() && a.size > 0;
             let issue = Issue::Unfinished {

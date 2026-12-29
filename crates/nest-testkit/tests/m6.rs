@@ -112,10 +112,12 @@ async fn offload_read_through_gateway_recall_and_invalidate() {
     s.sort();
     assert_eq!(s, vec![3, scratch_id]);
 
-    // Writing it invalidates the archive copy; the gateway deletes it.
+    // Writing it invalidates the archive copy; the gateway deletes it once
+    // durable metadata covers the rewrite (#1603).
     let (wfh, _) = v3.open(a.id, oflags::RDWR).await.unwrap();
     v3.write(wfh, 0, b"new".to_vec()).await.unwrap();
     v3.release(wfh, None).await;
+    v3.sync_metadata().await.unwrap();
     let archived = scratch
         .join("objects")
         .join(format!("{:02x}", a.id.0 & 0xff))

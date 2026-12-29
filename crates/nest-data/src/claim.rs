@@ -270,6 +270,14 @@ impl DataNode {
         }
         let path = c.dest.path(c.key);
         if c.sole && clear {
+            // Never unlink an object whose invalidating commit is still held
+            // waiting for durable metadata (#1603): make metadata durable first.
+            if self.is_delete_held(c.store, c.key) {
+                self.flush_held_deletes().await;
+                if self.is_delete_held(c.store, c.key) {
+                    return Err(NestError::NoQuorum);
+                }
+            }
             // The thread holds the claim until it is done: whoever asked
             // may be gone by then, and the key somebody else's.
             let c = c.clone();
@@ -447,7 +455,14 @@ impl DataNode {
     fn remove_claimed(&self, c: &Claim) -> io::Result<Removal> {
         let (store, key, dest) = (c.store, c.key, &c.dest);
         // Looked up under the claim: nobody publishes it from here on.
-        if c.unanswered() || self.lists(store, key).unwrap_or(true) || self.writing(key) {
+        // Also keep any object still held for durable metadata (#1603) so
+        // reconciliation cannot delete it before a checkpoint/sync covers its
+        // invalidating commit.
+        if c.unanswered()
+            || self.is_delete_held(store, key)
+            || self.lists(store, key).unwrap_or(true)
+            || self.writing(key)
+        {
             return Ok(Removal::Kept);
         }
         dest.delete(key)?;

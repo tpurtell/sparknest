@@ -311,6 +311,14 @@ pub(crate) enum AdminReq {
     /// load (ADR-122): beside `PushLoads`, whose records keep the layout
     /// older hosts read. Answers `PushTimes`; older hosts with an error.
     PushTimes,
+    /// Run on the holder of disk `store`: mark `store` retiring on this holder
+    /// across all batches so concurrent `ProbeReplica` / `confirm_other` calls
+    /// see the retiring state immediately (#52724), then retire every copy
+    /// recorded on `store` (never refusing `NotFound`, never retiring a file's
+    /// last live copy). Answers `DiskCopiesForgotten`.
+    ForgetDiskCopies {
+        store: StoreId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -362,6 +370,8 @@ pub(crate) enum AdminResp {
     Released(nest_data::ReleaseReport),
     /// Per load (its group): each source's times (`PushTimes`).
     PushTimes(Vec<(u64, Vec<nest_data::push_record::SourceTimes>)>),
+    /// Outcome of `ForgetDiskCopies` executed on the disk's holder (#52724).
+    DiskCopiesForgotten(Result<u64, NestError>),
 }
 
 /// Installed by `sparknest-drop-page-cache --install` (root, setuid, mode
@@ -1260,6 +1270,34 @@ impl Admin {
         }
         AdminResp::Evicted { removed, refused }
     }
+
+    /// Retire every copy recorded on `store` while holding a whole-store
+    /// retiring mark on this holder so concurrent `ProbeReplica` /
+    /// `confirm_other` requests see the retiring state immediately (#52724).
+    pub(crate) async fn forget_disk_copies(&self, store: StoreId) -> NestResult<u64> {
+        let _retiring = self.vfs.begin_retire_store(store);
+        self.vfs.data().meta().barrier().await?;
+        let copies = self
+            .vfs
+            .data()
+            .walk(move |c| {
+                nest_meta::query::store_inventory(c, store)
+                    .map_err(|e| NestError::Io(format!("metadata: {e}")))
+            })
+            .await?;
+        let mut forgot = 0;
+        for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
+            let items: Vec<_> = chunk.iter().map(|&(f, g)| (f, g, store)).collect();
+            for r in self.vfs.evict_generations_batch(&items).await {
+                match r {
+                    Ok(()) => forgot += 1,
+                    Err(NestError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(forgot)
+    }
 }
 
 struct AdminService(std::sync::Weak<Admin>);
@@ -1471,6 +1509,9 @@ impl Handler for AdminService {
                         }
                     }
                     AdminResp::Evicted { removed, refused }
+                }
+                AdminReq::ForgetDiskCopies { store } => {
+                    AdminResp::DiskCopiesForgotten(a.forget_disk_copies(store).await)
                 }
                 AdminReq::BackupCreate {
                     job,

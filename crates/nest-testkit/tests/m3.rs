@@ -149,6 +149,8 @@ async fn truncating_open_takes_ownership_locally() {
     wait_stable(&c, f).await;
     assert_eq!(stores(&c, 1, f), vec![2]);
     assert_eq!(read_all(&c, 1, f).await, b"new");
+    assert!(!c.node(1).data.servable(old));
+    v2.sync_metadata().await.unwrap();
     c.eventually("old copy deleted on node 1", Duration::from_secs(2), |c| {
         !c.node(1).data.store().exists(old)
     })

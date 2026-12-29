@@ -199,6 +199,8 @@ impl StateMachine {
         let persisted_wal_ckpt =
             nest_meta::query::setting(&c, nest_types::Setting::WalCheckpointSecs)?;
         role.apply_wal_checkpoint_setting(persisted_wal_ckpt);
+        let startup_applied = last_applied(&c)?.map_or(0, |l| l.index());
+        role.init_meta_indices(startup_applied);
         // Pick up the newest local snapshot so it can be served to lagging peers.
         let mut current = None;
         if let Ok(rd) = std::fs::read_dir(&snap_dir) {
@@ -222,8 +224,12 @@ impl StateMachine {
                 let _ = std::fs::remove_file(p);
             }
         }
-        let ckpt =
-            crate::checkpoint::start_with_fatal(&meta_path, interval, Some(role.fatal_callback()));
+        let ckpt = crate::checkpoint::start_with_durable(
+            &meta_path,
+            interval,
+            Some(role.fatal_callback()),
+            role.meta_durable_tracker(),
+        );
         let db = Arc::new(Mutex::new(c));
         role.attach_meta(MetaDb {
             db: db.clone(),
@@ -481,6 +487,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         if let Some(wal_setting) = updated_wal_setting {
             self.role.apply_wal_checkpoint_setting(wal_setting);
         }
+        self.role.record_meta_applied(index);
         self.handler.on_event(&SmEvent::Applied { index, effects });
         if let Some((m_idx, m)) = last_membership {
             if is_non_voting_learner_in(&m, self.node) {
@@ -570,13 +577,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let _ = std::fs::remove_file(old.path);
         }
         let index = meta.last_log_id.map(|l| l.index()).unwrap_or(0);
-        self.handler.on_event(&SmEvent::Resync { index });
+        self.role.record_meta_applied(index);
         if is_voter {
             let path = self.meta_path.clone();
             tokio::task::spawn_blocking(move || crate::durability::sync_db_and_wal(&path))
                 .await
                 .map_err(io::Error::other)??;
-        } else if is_learner {
+            self.role.advance_local_durable_meta(index);
+        }
+        self.handler.on_event(&SmEvent::Resync { index });
+        if is_learner {
             let m_idx = meta
                 .last_membership
                 .log_id()

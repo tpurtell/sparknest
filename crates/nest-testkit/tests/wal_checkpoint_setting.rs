@@ -710,20 +710,22 @@ async fn evict_generation_survives_all_host_power_cut_without_data_loss() {
         );
         assert_meta_sync_before_raft_sync(&h.events(), &format!("voter {id} evict barrier"));
     }
-    // Verify evict_generation ran the Sync barrier BEFORE proposing RetireReplica
-    // (a meta SyncWal precedes the final RetireReplica disk write on voter 1).
+    // Verify evict_generation synced meta.sqlite covering RetireReplica itself
+    // (checkpoint-gated deletes hold n1's unlink until this Sync completes, so
+    // both PublishReplica on n2 and RetireReplica on n1 are durable before n1
+    // unlinks the object).
     let ev1 = h1.events();
-    let first_meta_sync = ev1
+    let last_meta_sync = ev1
         .iter()
-        .position(|e| e.db == DbKind::Meta && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+        .rposition(|e| e.db == DbKind::Meta && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
         .unwrap();
     let last_meta_write = ev1
         .iter()
         .rposition(|e| e.db == DbKind::Meta && e.kind == EventKind::DiskWrite)
         .unwrap();
     assert!(
-        first_meta_sync < last_meta_write,
-        "evict_generation must sync meta.sqlite BEFORE applying RetireReplica (sync={first_meta_sync}, last_write={last_meta_write})"
+        last_meta_sync > last_meta_write,
+        "evict_generation must sync meta.sqlite covering RetireReplica before unlinking (sync={last_meta_sync}, last_write={last_meta_write})"
     );
 
     // 3. Cut power to ALL 3 hosts right after n1's object was deleted.
@@ -2597,6 +2599,7 @@ async fn drain_ops_waits_for_eviction_unlink_of_hard_linked_source() {
     // Replicate to n2, inject a 60ms delay into n1's `before_delete` hook so
     // the background `ObjOp::Delete` unlink lags behind `evict_from_batch`, and
     // verify `drain_ops()` waits until the hard-linked store object is unlinked.
+    c.converge().await;
     assert!(c.node(2).vfs.replicate_here(fid).await.unwrap() > 0);
     let store1 = c.node(1).data.store().clone();
     *store1.before_delete.0.lock().unwrap() = Some(Box::new(|| {
@@ -2627,6 +2630,810 @@ async fn drain_ops_waits_for_eviction_unlink_of_hard_linked_source() {
 /// Zero-FUSE local NVMe benchmark for 5,000 clean 4 KiB files (`--move` and
 /// non-`--move`, comparing sealed hard-link and unsealed reflink):
 /// `cargo test -p nest-testkit --test wal_checkpoint_setting bench_import_5000_clean_4k_files -- --ignored --nocapture`
+/// Regression test for #1603 (Part 1, #52611):
+/// Checkpoint-gated delete holding keeps old replicas on disk across
+/// truncating rewrite, non-truncating rewrite, rename-over, unlink, and
+/// `ReplicaInvalidated` (on both voters and non-voting learners) with ZERO
+/// synchronous fsyncs while `meta.sqlite` has not yet checkpointed the
+/// invalidating commit; then releases and unlinks every held replica promptly
+/// once periodic checkpointing advances (zero leaked orphans).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn checkpoint_gated_deletes_hold_rewrite_rename_over_unlink_and_invalidation_until_checkpoint()
+ {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    c.add_offgrid_at(4).await;
+    c.eventually(
+        "learner serving in learner mode",
+        Duration::from_secs(10),
+        |c| {
+            c.node(4).data.caught_up()
+                && c.node(4).data.lease_valid()
+                && c.node(4).meta.is_learner_durability()
+        },
+    )
+    .await;
+
+    // Create baseline files and replicate `rw-trunc.bin` to voter 2 + learner 4.
+    let f_trunc = write_stable_file(&c, 1, "rw-trunc.bin", b"old-trunc-bytes").await;
+    let f_inplace = write_stable_file(&c, 1, "rw-inplace.bin", b"old-inplace-bytes").await;
+    let f_target = write_stable_file(&c, 1, "rename-target.bin", b"old-target-bytes").await;
+    let _f_src = write_stable_file(&c, 1, "rename-src.bin", b"new-src-bytes").await;
+    let f_unlink = write_stable_file(&c, 1, "unlink-me.bin", b"old-unlink-bytes").await;
+    c.converge().await;
+    assert!(c.node(2).vfs.replicate_here(f_trunc).await.unwrap() > 0);
+    assert!(c.node(4).vfs.replicate_here(f_trunc).await.unwrap() > 0);
+    c.converge().await;
+
+    let k_trunc = ObjectKey::new(f_trunc, c.attr(1, f_trunc).unwrap().generation);
+    let k_inplace = ObjectKey::new(f_inplace, c.attr(1, f_inplace).unwrap().generation);
+    let k_target = ObjectKey::new(f_target, c.attr(1, f_target).unwrap().generation);
+    let k_unlink = ObjectKey::new(f_unlink, c.attr(1, f_unlink).unwrap().generation);
+
+    // Sync baseline so all pre-mutation files are durable, then reset hooks.
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    let hooks: Vec<_> = (1..=3)
+        .map(|id| HookGuard::register(c.state_dir(id)))
+        .collect();
+    for h in &hooks {
+        h.reset_stats();
+    }
+
+    // 1. Truncating rewrite of `rw-trunc.bin` from node 2 (invalidates n1, n2, learner n4).
+    let (fh, _) = c
+        .node(2)
+        .vfs
+        .open(f_trunc, oflags::WRONLY | oflags::TRUNC)
+        .await
+        .unwrap();
+    c.node(2)
+        .vfs
+        .write(fh, 0, b"new-trunc".to_vec())
+        .await
+        .unwrap();
+    c.node(2).vfs.release(fh, None).await;
+    c.eventually("rw-trunc stable", Duration::from_secs(5), |c| {
+        c.attr(1, f_trunc)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > k_trunc.generation)
+    })
+    .await;
+
+    // 2. Non-truncating partial rewrite of `rw-inplace.bin` on sole holder n1.
+    let (fh, _) = c.node(1).vfs.open(f_inplace, oflags::WRONLY).await.unwrap();
+    c.node(1).vfs.write(fh, 0, b"NEW".to_vec()).await.unwrap();
+    c.node(1).vfs.release(fh, None).await;
+    c.eventually("rw-inplace stable", Duration::from_secs(5), |c| {
+        c.attr(1, f_inplace)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > k_inplace.generation)
+    })
+    .await;
+
+    // 3. Rename-over `rename-src.bin` -> `rename-target.bin`.
+    c.node(1)
+        .vfs
+        .rename(
+            FileId::ROOT,
+            b"rename-src.bin",
+            FileId::ROOT,
+            b"rename-target.bin",
+            nest_meta::RenameFlags::default(),
+        )
+        .await
+        .unwrap();
+
+    // 4. Unlink `unlink-me.bin`.
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"unlink-me.bin")
+        .await
+        .unwrap();
+    c.converge().await;
+
+    // Wait until orphans finish releasing in metadata (`FileDeleted` applied).
+    c.eventually(
+        "unlinked and overwritten files deleted in metadata",
+        Duration::from_secs(5),
+        |c| c.attr(1, f_target).is_none() && c.attr(1, f_unlink).is_none(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Steady-state throughput: ZERO synchronous fsyncs on any voter!
+    for (idx, h) in hooks.iter().enumerate() {
+        let st = h.stats();
+        assert_eq!(
+            st.total_fsyncs(),
+            0,
+            "voter {}: rewrite/rename-over/unlink must NOT synchronously fsync: {st:?}",
+            idx + 1
+        );
+    }
+
+    // Every invalidated old replica is IMMEDIATELY fenced (never servable) yet
+    // STILL INTACT on disk across voters n1, n2 AND learner n4!
+    assert!(!c.node(1).data.servable(k_trunc));
+    assert!(!c.node(2).data.servable(k_trunc));
+    assert!(!c.node(4).data.servable(k_trunc));
+    assert!(!c.node(1).data.servable(k_inplace));
+    assert!(!c.node(1).data.servable(k_target));
+    assert!(!c.node(1).data.servable(k_unlink));
+
+    assert!(c.node(1).data.store().exists(k_trunc));
+    assert!(c.node(2).data.store().exists(k_trunc));
+    assert!(c.node(4).data.store().exists(k_trunc));
+    assert!(c.node(1).data.store().exists(k_inplace));
+    assert!(c.node(1).data.store().exists(k_target));
+    assert!(c.node(1).data.store().exists(k_unlink));
+    assert_eq!(
+        std::fs::read(c.node(1).data.store().path(k_inplace)).unwrap(),
+        b"old-inplace-bytes",
+        "non-truncating rewrite must keep old generation bytes unmodified before checkpoint"
+    );
+    assert!(c.node(1).data.held_delete_count() >= 4);
+    assert!(c.node(2).data.held_delete_count() >= 1);
+    assert!(c.node(4).data.held_delete_count() >= 1);
+
+    // Trigger natural periodic checkpointing by setting `wal-checkpoint-secs = 1`
+    // live (NO manual `sync_metadata()`!).
+    c.node(1)
+        .meta
+        .propose(Command::SetSetting {
+            name: Setting::WalCheckpointSecs.name().into(),
+            value: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // After voters' periodic checkpoints advance past the deleting commits,
+    // EVERY held replica on voters AND learner n4 is promptly unlinked (zero orphans!).
+    c.eventually(
+        "all held replicas unlinked after periodic checkpoint",
+        Duration::from_secs(10),
+        |c| {
+            !c.node(1).data.store().exists(k_trunc)
+                && !c.node(2).data.store().exists(k_trunc)
+                && !c.node(4).data.store().exists(k_trunc)
+                && !c.node(1).data.store().exists(k_inplace)
+                && !c.node(1).data.store().exists(k_target)
+                && !c.node(1).data.store().exists(k_unlink)
+                && c.node(1).data.held_delete_count() == 0
+                && c.node(2).data.held_delete_count() == 0
+                && c.node(4).data.held_delete_count() == 0
+        },
+    )
+    .await;
+
+    // Live files keep their new contents intact.
+    assert_eq!(read_all_file(&c, 1, f_trunc).await, b"new-trunc");
+    assert_eq!(read_all_file(&c, 1, f_inplace).await, b"NEW-inplace-bytes");
+    let renamed = c.lookup(1, FileId::ROOT, "rename-target.bin").unwrap();
+    assert_eq!(read_all_file(&c, 1, renamed).await, b"new-src-bytes");
+}
+
+/// Regression test for #1603 (Part 1, #52611):
+/// Simultaneous all-host power cut BEFORE `meta.sqlite` checkpoints a
+/// truncating rewrite, non-truncating partial rewrite, rename-over, unlink,
+/// and raw `ReplicaInvalidated` (`RetireReplica` / `RetireListing`):
+/// every live replica referenced by the recovered pre-checkpoint metadata stays
+/// 100% intact on disk with `rep.lost() == 0` and exact original bytes!
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn all_host_power_cut_before_checkpoint_preserves_rewrite_rename_over_unlink_and_invalidation_replicas()
+ {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    // Build a durable baseline across all 3 hosts.
+    let f_trunc = write_stable_file(&c, 1, "rw-trunc.bin", b"OLD-TRUNC-PAYLOAD").await;
+    let f_inplace = write_stable_file(&c, 1, "rw-inplace.bin", b"OLD-INPLACE-PAYLOAD").await;
+    let f_target = write_stable_file(&c, 1, "target.bin", b"OLD-TARGET-PAYLOAD").await;
+    let _f_src = write_stable_file(&c, 1, "src.bin", b"NEW-SRC-PAYLOAD").await;
+    let f_unlink = write_stable_file(&c, 1, "unlinked.bin", b"OLD-UNLINKED-PAYLOAD").await;
+    let f_retire = write_stable_file(&c, 1, "retired.bin", b"OLD-RETIRED-PAYLOAD").await;
+    c.converge().await;
+    assert!(c.node(2).vfs.replicate_here(f_trunc).await.unwrap() > 0);
+    assert!(c.node(2).vfs.replicate_here(f_retire).await.unwrap() > 0);
+    c.converge().await;
+
+    let k_trunc = ObjectKey::new(f_trunc, c.attr(1, f_trunc).unwrap().generation);
+    let k_inplace = ObjectKey::new(f_inplace, c.attr(1, f_inplace).unwrap().generation);
+    let k_target = ObjectKey::new(f_target, c.attr(1, f_target).unwrap().generation);
+    let k_unlink = ObjectKey::new(f_unlink, c.attr(1, f_unlink).unwrap().generation);
+    let k_retire = ObjectKey::new(f_retire, c.attr(1, f_retire).unwrap().generation);
+
+    // Orderly stop + save + restart so baseline metadata is checkpointed/durable
+    // in `meta.sqlite` on all 3 voters and subsequent WAL frames are cleanly unsynced.
+    for id in 1..=3 {
+        c.stop(id).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.eventually("voters back", Duration::from_secs(15), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    // Checkpoint once at baseline so main `meta.sqlite` holds every baseline file,
+    // then reset to 3600 s so no subsequent mutation is checkpointed.
+    c.node(1)
+        .meta
+        .propose(Command::SetSetting {
+            name: Setting::WalCheckpointSecs.name().into(),
+            value: Some(1),
+        })
+        .await
+        .unwrap();
+    c.converge().await;
+    let base_idx = c.node(1).meta.applied_index();
+    c.eventually(
+        "all voters checkpointed baseline",
+        Duration::from_secs(5),
+        |c| (1..=3).all(|id| c.node(id).meta.local_durable_meta_index() >= base_idx),
+    )
+    .await;
+    c.node(1)
+        .meta
+        .propose(Command::SetSetting {
+            name: Setting::WalCheckpointSecs.name().into(),
+            value: Some(3600),
+        })
+        .await
+        .unwrap();
+    c.converge().await;
+
+    let hooks: Vec<_> = (1..=3)
+        .map(|id| HookGuard::register(c.state_dir(id)))
+        .collect();
+    for h in &hooks {
+        h.reset_stats();
+    }
+
+    // Perform ALL 5 destructive metadata operations WITHOUT any fsync / sync_metadata:
+    // 1. Truncating rewrite of `rw-trunc.bin` on n2.
+    let (fh, _) = c
+        .node(2)
+        .vfs
+        .open(f_trunc, oflags::WRONLY | oflags::TRUNC)
+        .await
+        .unwrap();
+    c.node(2)
+        .vfs
+        .write(fh, 0, b"NEW-TRUNC".to_vec())
+        .await
+        .unwrap();
+    c.node(2).vfs.release(fh, None).await;
+    c.eventually("rw-trunc stable", Duration::from_secs(5), |c| {
+        c.attr(1, f_trunc)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > k_trunc.generation)
+    })
+    .await;
+
+    // 2. Non-truncating partial rewrite of `rw-inplace.bin` on sole holder n1.
+    let (fh, _) = c.node(1).vfs.open(f_inplace, oflags::WRONLY).await.unwrap();
+    c.node(1).vfs.write(fh, 0, b"NEW".to_vec()).await.unwrap();
+    c.node(1).vfs.release(fh, None).await;
+    c.eventually("rw-inplace stable", Duration::from_secs(5), |c| {
+        c.attr(1, f_inplace)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > k_inplace.generation)
+    })
+    .await;
+
+    // 3. Rename-over `src.bin` -> `target.bin`.
+    c.node(1)
+        .vfs
+        .rename(
+            FileId::ROOT,
+            b"src.bin",
+            FileId::ROOT,
+            b"target.bin",
+            nest_meta::RenameFlags::default(),
+        )
+        .await
+        .unwrap();
+
+    // 4. Unlink `unlinked.bin`.
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"unlinked.bin")
+        .await
+        .unwrap();
+
+    // 5. Raw `ReplicaInvalidated` via direct retirement command (no evict barrier).
+    let retire_cmd = {
+        let r = c.node(1).meta.open_reader().unwrap();
+        nest_meta::query::retirement(
+            &r,
+            f_retire,
+            k_retire.generation,
+            NodeId(1).live_store(),
+            false,
+        )
+        .unwrap()
+    };
+    c.node(1).meta.propose(retire_cmd).await.unwrap();
+    c.converge().await;
+    c.eventually("orphans released", Duration::from_secs(5), |c| {
+        c.attr(1, f_target).is_none() && c.attr(1, f_unlink).is_none()
+    })
+    .await;
+
+    // Confirm ZERO checkpoints/syncs ran and ALL old objects are still on disk.
+    for (idx, h) in hooks.iter().enumerate() {
+        let st = h.stats();
+        assert_eq!(
+            st.total_fsyncs(),
+            0,
+            "voter {}: unexpected fsync before power cut: {st:?}",
+            idx + 1
+        );
+    }
+    assert!(c.node(1).data.store().exists(k_trunc));
+    assert!(c.node(2).data.store().exists(k_trunc));
+    assert!(c.node(1).data.store().exists(k_inplace));
+    assert!(c.node(1).data.store().exists(k_target));
+    assert!(c.node(1).data.store().exists(k_unlink));
+    assert!(c.node(1).data.store().exists(k_retire));
+
+    // Simulate simultaneous all-host power cut BEFORE checkpoint: drop EVERY
+    // unsynced `-wal` and `-shm` while preserving the live `objects/` on disk.
+    let snaps_dir = tempfile::tempdir().unwrap();
+    let mut snaps = Vec::new();
+    for id in 1..=3u64 {
+        let snap = snaps_dir.path().join(format!("n{id}"));
+        copy_durable_state_no_shm(&c.state_dir(id), &snap, false, false);
+        snaps.push(snap);
+    }
+    for id in 1..=3u64 {
+        c.power_loss(id, Some(&snaps[(id - 1) as usize])).await;
+    }
+
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.converge().await;
+
+    // Recovery MUST find every pre-checkpoint live replica intact on disk:
+    // ZERO data loss (`rep.lost() == 0`) and exact original bytes on all 5 files!
+    for id in 1..=3u64 {
+        let rep = c.node(id).recovery.as_ref().expect("recovery fsck ran");
+        assert_eq!(
+            rep.lost(),
+            0,
+            "voter {id}: power cut before checkpoint lost data: {rep:?}"
+        );
+    }
+    assert_eq!(read_all_file(&c, 1, f_trunc).await, b"OLD-TRUNC-PAYLOAD");
+    assert_eq!(
+        read_all_file(&c, 1, f_inplace).await,
+        b"OLD-INPLACE-PAYLOAD"
+    );
+    assert_eq!(read_all_file(&c, 1, f_target).await, b"OLD-TARGET-PAYLOAD");
+    assert_eq!(
+        read_all_file(&c, 1, f_unlink).await,
+        b"OLD-UNLINKED-PAYLOAD"
+    );
+    assert_eq!(read_all_file(&c, 1, f_retire).await, b"OLD-RETIRED-PAYLOAD");
+    assert!(
+        c.node(1).data.store().exists(k_retire),
+        "n1's retired replica must still be intact after pre-checkpoint rollback"
+    );
+}
+
+/// Regression test for #1603 (Part 1):
+/// `DataNode::drain_ops()` cleanly syncs and drains held deletes without
+/// deadlocking, and `reserve_room` ENOSPC pressure triggers held-delete
+/// reclamation cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn drain_ops_flushes_held_deletes_without_deadlock_and_enospc_reclaims_held_space() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let f1 = write_stable_file(&c, 1, "drain-me.bin", b"drain-payload").await;
+    let k1 = ObjectKey::new(f1, c.attr(1, f1).unwrap().generation);
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"drain-me.bin")
+        .await
+        .unwrap();
+    c.eventually("f1 deleted in metadata", Duration::from_secs(5), |c| {
+        c.attr(1, f1).is_none()
+    })
+    .await;
+    assert!(
+        c.node(1).data.store().exists(k1) && c.node(1).data.has_held_deletes(),
+        "f1 delete must be held under 3600 s interval before drain_ops()"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+        .await
+        .expect("drain_ops() must never deadlock");
+    assert!(
+        !c.node(1).data.store().exists(k1),
+        "drain_ops() must durably release and unlink held delete"
+    );
+    assert_eq!(c.node(1).data.held_delete_count(), 0);
+
+    // Space-pressure path: unlink f2 (held under 3600 s interval), set tight
+    // reserve so `owner_mutate` sees ENOSPC on `reserve_room` -> flushes held
+    // deletes cleanly before retrying (and still reports NoSpace when fixed
+    // free remains below reserve).
+    let f2 = write_stable_file(&c, 1, "reclaim-me.bin", &[0x7au8; 4096]).await;
+    let k2 = ObjectKey::new(f2, c.attr(1, f2).unwrap().generation);
+    let f3 = write_stable_file(&c, 1, "writer.bin", b"init").await;
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"reclaim-me.bin")
+        .await
+        .unwrap();
+    c.eventually("f2 deleted in metadata", Duration::from_secs(5), |c| {
+        c.attr(1, f2).is_none()
+    })
+    .await;
+    assert!(c.node(1).data.store().exists(k2) && c.node(1).data.has_held_deletes());
+
+    let store1 = c.node(1).data.store();
+    store1.set_reserve(1024);
+    store1.set_free(Some(512));
+    let (fh, _) = c.node(1).vfs.open(f3, oflags::WRONLY).await.unwrap();
+    let err = c
+        .node(1)
+        .vfs
+        .write(fh, 0, vec![1u8; 1024])
+        .await
+        .unwrap_err();
+    assert_eq!(err, NestError::NoSpace);
+    c.node(1).vfs.release(fh, None).await;
+    store1.set_free(None);
+    store1.set_reserve(0);
+    assert!(
+        !store1.exists(k2),
+        "ENOSPC on reserve_room must flush and unlink held deletes to reclaim space"
+    );
+}
+
+/// Regression test for #1603 (Part 2, #52798):
+/// Unsealing a hard-linked sealed store object (`st_nlink > 1`, such as a
+/// sealed no-copy import preserving ADR-096 `user.sparknest.backing` or sealed
+/// twins sharing an inode) atomically isolates it into a private inode BEFORE
+/// clearing `sealed`:
+/// - Part A (btrfs `/tmp`): O(1) CoW reflink (`0` copied bytes), invoked from
+///   a REMOTE node via `DataReq::IsolateReplica`; mutating unsealed twin A
+///   leaves twin B and external hard-linked sources 100% byte-intact.
+/// - Part B (`/dev/shm` tmpfs via `add_disk`): free-space check refuses unseal
+///   with `NoSpace` (leaving file sealed and inode untouched) when space is
+///   insufficient, then performs full copy isolation + sync when space is
+///   available; mutating unsealed twin A leaves twin B and external sources
+///   100% byte-intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn unseal_isolates_shared_inode_via_reflink_on_btrfs_and_copy_on_tmpfs() {
+    use std::os::unix::fs::MetadataExt;
+
+    let c = TestCluster::start(3).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    // --- Part A: btrfs (`/tmp`) O(1) reflink isolation (0 copied bytes) ---
+    let ext_dir = tempfile::tempdir().unwrap();
+    let payload_a = vec![0x33u8; 512 << 10];
+    let ext_a = ext_dir.path().join("model.safetensors");
+    let ext_a_link = ext_dir.path().join("model-hardlink.safetensors");
+    std::fs::write(&ext_a, &payload_a).unwrap();
+    std::fs::hard_link(&ext_a, &ext_a_link).unwrap();
+    let orig_ino_a = std::fs::symlink_metadata(&ext_a).unwrap().ino();
+
+    let src_a_dir = ext_dir.path().join("import-a");
+    std::fs::create_dir_all(&src_a_dir).unwrap();
+    std::fs::hard_link(&ext_a, src_a_dir.join("twin-a.bin")).unwrap();
+
+    let job_a = c.node(1).placer.import(ImportOptions {
+        src: src_a_dir.clone(),
+        dst: "/unseal-btrfs-a".into(),
+        r#move: false,
+        seal: SealMode::All,
+        copy: false,
+    });
+    c.eventually("btrfs sealed import done", Duration::from_secs(15), |c| {
+        c.node(1)
+            .placer
+            .import_progress(job_a)
+            .is_some_and(|p| p.finished)
+    })
+    .await;
+    let prog_a = c.node(1).placer.import_progress(job_a).unwrap();
+    assert!(prog_a.errors.is_empty(), "{prog_a:?}");
+    assert_eq!(prog_a.copied_bytes, 0);
+
+    let dir_a = c.lookup(1, FileId::ROOT, "unseal-btrfs-a").unwrap();
+    let twin_a = c.lookup(1, dir_a, "twin-a.bin").unwrap();
+    let key_a = ObjectKey::new(twin_a, c.attr(1, twin_a).unwrap().generation);
+    let store1 = c.node(1).data.store();
+    assert_eq!(
+        std::fs::symlink_metadata(store1.path(key_a)).unwrap().ino(),
+        orig_ino_a,
+        "sealed no-copy import must preserve ADR-096 shared inode"
+    );
+
+    // Also create a second sealed twin `twin_b_real` sharing the exact same
+    // inode in `store1` (reproducing sealed twins from separate/earlier imports).
+    let reserved = match c
+        .node(1)
+        .meta
+        .propose(Command::ReserveFileIds { count: 1 })
+        .await
+        .unwrap()
+    {
+        nest_meta::Reply::FileIds(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let key_b_real = ObjectKey::new(reserved, Generation(1));
+    std::fs::hard_link(&ext_a, store1.path(key_b_real)).unwrap();
+    store1.sync_object_and_dir(key_b_real).unwrap();
+    c.node(1)
+        .meta
+        .propose(Command::Import {
+            parent: FileId::ROOT,
+            name: b"twin-b-real.bin".to_vec(),
+            file: reserved,
+            perm: 0o644,
+            size: payload_a.len() as u64,
+            mtime: nest_types::Timestamp::now(),
+            node: NodeId(1),
+            sealed: true,
+            now: nest_types::Timestamp::now(),
+        })
+        .await
+        .unwrap();
+    let twin_b_real = reserved;
+    c.converge().await;
+
+    assert!(store1.nlink(key_a).unwrap() >= 4);
+    assert_eq!(
+        std::fs::symlink_metadata(store1.path(key_b_real))
+            .unwrap()
+            .ino(),
+        orig_ino_a
+    );
+
+    // Unseal `twin_a` from REMOTE node 2 -> exercises `DataReq::IsolateReplica`!
+    let hook1 = StoreHookGuard::register(store1.root());
+    hook1.reset();
+    let unsealed_a = c.node(2).vfs.seal(twin_a, false).await.unwrap();
+    assert!(!unsealed_a.sealed);
+    assert_eq!(
+        store1.nlink(key_a).unwrap(),
+        1,
+        "unsealed store object must own a private inode (st_nlink == 1)"
+    );
+    assert_ne!(
+        std::fs::symlink_metadata(store1.path(key_a)).unwrap().ino(),
+        orig_ino_a,
+        "unsealed store object must have a new inode distinct from twin B and external source"
+    );
+    assert!(
+        hook1.durable_objects().contains(&key_a),
+        "isolated inode + shard dir must be synced before unseal commits"
+    );
+    assert!(
+        hook1.events().iter().any(|e| matches!(
+            e.kind,
+            StoreEventKind::IsolateReflink { key } if key == key_a
+        )),
+        "btrfs unseal must isolate via O(1) reflink: {:?}",
+        hook1.events()
+    );
+    assert!(
+        !hook1
+            .events()
+            .iter()
+            .any(|e| matches!(e.kind, StoreEventKind::IsolateCopy { .. })),
+        "btrfs unseal must copy 0 bytes: {:?}",
+        hook1.events()
+    );
+
+    // Mutate `twin_a` via non-truncating write -> twin B and external sources
+    // MUST remain 100% byte-intact!
+    let (fh, _) = c.node(2).vfs.open(twin_a, oflags::WRONLY).await.unwrap();
+    c.node(2)
+        .vfs
+        .write(fh, 0, b"CORRUPTION-TEST-BTRFS".to_vec())
+        .await
+        .unwrap();
+    c.node(2).vfs.release(fh, None).await;
+    c.eventually("twin_a rewrite stable", Duration::from_secs(5), |c| {
+        c.attr(1, twin_a)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > key_a.generation)
+    })
+    .await;
+
+    let got_a = read_all_file(&c, 1, twin_a).await;
+    assert_eq!(&got_a[..21], b"CORRUPTION-TEST-BTRFS");
+    assert_eq!(read_all_file(&c, 1, twin_b_real).await, payload_a);
+    assert_eq!(std::fs::read(&ext_a).unwrap(), payload_a);
+    assert_eq!(std::fs::read(&ext_a_link).unwrap(), payload_a);
+
+    // --- Part B: `/dev/shm` tmpfs (non-reflink copy isolation + free-space check) ---
+    let Ok(shm_base) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped Part B: /dev/shm not available");
+        return;
+    };
+    let shm_disk_dir = shm_base.path().join("disk");
+    std::fs::create_dir_all(&shm_disk_dir).unwrap();
+    let shm_store_id = c
+        .node(1)
+        .placer
+        .add_disk("n1", shm_disk_dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let shm_store = c.node(1).data.store_for(shm_store_id).unwrap();
+
+    let payload_shm = vec![0x66u8; 256 << 10];
+    let ext_shm = shm_base.path().join("ext-shm.bin");
+    let ext_shm_link = shm_base.path().join("ext-shm-link.bin");
+    std::fs::write(&ext_shm, &payload_shm).unwrap();
+    std::fs::hard_link(&ext_shm, &ext_shm_link).unwrap();
+    let orig_ino_shm = std::fs::symlink_metadata(&ext_shm).unwrap().ino();
+
+    let src_shm_dir = shm_base.path().join("import-shm");
+    std::fs::create_dir_all(&src_shm_dir).unwrap();
+    std::fs::hard_link(&ext_shm, src_shm_dir.join("twin-a-shm.bin")).unwrap();
+
+    let job_shm = c.node(1).placer.import(ImportOptions {
+        src: src_shm_dir.clone(),
+        dst: "/unseal-shm-a".into(),
+        r#move: false,
+        seal: SealMode::All,
+        copy: false,
+    });
+    c.eventually("shm sealed import done", Duration::from_secs(15), |c| {
+        c.node(1)
+            .placer
+            .import_progress(job_shm)
+            .is_some_and(|p| p.finished)
+    })
+    .await;
+    let prog_shm = c.node(1).placer.import_progress(job_shm).unwrap();
+    assert!(prog_shm.errors.is_empty(), "{prog_shm:?}");
+    assert_eq!(prog_shm.copied_bytes, 0);
+
+    let dir_shm = c.lookup(1, FileId::ROOT, "unseal-shm-a").unwrap();
+    let twin_a_shm = c.lookup(1, dir_shm, "twin-a-shm.bin").unwrap();
+    let key_a_shm = ObjectKey::new(twin_a_shm, c.attr(1, twin_a_shm).unwrap().generation);
+    assert_eq!(
+        std::fs::symlink_metadata(shm_store.path(key_a_shm))
+            .unwrap()
+            .ino(),
+        orig_ino_shm,
+        "sealed no-copy import on tmpfs must keep hard-linked inode"
+    );
+
+    // Create a sealed twin `twin_b_shm` sharing the exact same inode on `shm_store`.
+    let twin_b_shm = match c
+        .node(1)
+        .meta
+        .propose(Command::ReserveFileIds { count: 1 })
+        .await
+        .unwrap()
+    {
+        nest_meta::Reply::FileIds(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let key_b_shm = ObjectKey::new(twin_b_shm, Generation(1));
+    std::fs::hard_link(&ext_shm, shm_store.path(key_b_shm)).unwrap();
+    shm_store.sync_object_and_dir(key_b_shm).unwrap();
+    c.node(1)
+        .meta
+        .propose(Command::Batch(vec![
+            Command::Import {
+                parent: FileId::ROOT,
+                name: b"twin-b-shm.bin".to_vec(),
+                file: twin_b_shm,
+                perm: 0o644,
+                size: payload_shm.len() as u64,
+                mtime: nest_types::Timestamp::now(),
+                node: NodeId(1),
+                sealed: true,
+                now: nest_types::Timestamp::now(),
+            },
+            Command::PublishReplica {
+                file: twin_b_shm,
+                generation: Generation(1),
+                store: shm_store_id,
+            },
+            Command::RetireReplica {
+                file: twin_b_shm,
+                generation: Generation(1),
+                store: NodeId(1).live_store(),
+                allow_last: true,
+            },
+        ]))
+        .await
+        .unwrap();
+    c.converge().await;
+
+    // 1. Free-space refusal check BEFORE copying on non-reflink tmpfs.
+    shm_store.set_free(Some(64 << 10));
+    let err = c
+        .node(2)
+        .vfs
+        .seal(twin_a_shm, false)
+        .await
+        .expect_err("insufficient free space must refuse non-reflink unseal copy");
+    assert_eq!(err, NestError::NoSpace);
+    assert!(
+        c.attr(1, twin_a_shm).unwrap().sealed,
+        "failed unseal must leave file sealed"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(shm_store.path(key_a_shm))
+            .unwrap()
+            .ino(),
+        orig_ino_shm
+    );
+
+    // 2. Restore free space -> unseal from REMOTE node 2 copies & isolates on tmpfs.
+    shm_store.set_free(None);
+    let hook_shm = StoreHookGuard::register(shm_store.root());
+    hook_shm.reset();
+    let unsealed_shm = c.node(2).vfs.seal(twin_a_shm, false).await.unwrap();
+    assert!(!unsealed_shm.sealed);
+    assert_eq!(shm_store.nlink(key_a_shm).unwrap(), 1);
+    assert_ne!(
+        std::fs::symlink_metadata(shm_store.path(key_a_shm))
+            .unwrap()
+            .ino(),
+        orig_ino_shm
+    );
+    assert!(hook_shm.durable_objects().contains(&key_a_shm));
+    assert!(
+        hook_shm.events().iter().any(|e| matches!(
+            e.kind,
+            StoreEventKind::IsolateCopy { key, bytes }
+                if key == key_a_shm && bytes == payload_shm.len() as u64
+        )),
+        "tmpfs unseal must isolate via full copy: {:?}",
+        hook_shm.events()
+    );
+
+    // Mutate `twin_a_shm` -> `twin_b_shm`, `ext_shm`, and `ext_shm_link` stay
+    // 100% byte-intact!
+    let (fh, _) = c
+        .node(2)
+        .vfs
+        .open(twin_a_shm, oflags::WRONLY)
+        .await
+        .unwrap();
+    c.node(2)
+        .vfs
+        .write(fh, 0, b"CORRUPTION-TEST-TMPFS".to_vec())
+        .await
+        .unwrap();
+    c.node(2).vfs.release(fh, None).await;
+    c.eventually("twin_a_shm rewrite stable", Duration::from_secs(5), |c| {
+        c.attr(1, twin_a_shm)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > key_a_shm.generation)
+    })
+    .await;
+
+    let got_shm = read_all_file(&c, 1, twin_a_shm).await;
+    assert_eq!(&got_shm[..21], b"CORRUPTION-TEST-TMPFS");
+    assert_eq!(read_all_file(&c, 1, twin_b_shm).await, payload_shm);
+    assert_eq!(std::fs::read(&ext_shm).unwrap(), payload_shm);
+    assert_eq!(std::fs::read(&ext_shm_link).unwrap(), payload_shm);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn bench_import_5000_clean_4k_files() {

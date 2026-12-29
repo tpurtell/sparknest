@@ -51,6 +51,61 @@ pub struct Capacity {
     pub free: u64,
 }
 
+/// Result of [`ObjectStore::isolate_if_shared`] or [`ObjectStore::clone_or_copy_object`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolateOutcome {
+    /// The object was not present on disk.
+    Missing,
+    /// The object already owned a private inode (`st_nlink <= 1`).
+    AlreadyPrivate,
+    /// Isolated via an O(1) CoW reflink (`FICLONE`, 0 copied bytes).
+    Reflinked,
+    /// Isolated via a full data copy on a non-reflink filesystem.
+    Copied { bytes: u64 },
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        TempPathGuard { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn ficlone(src: &File, dst: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: FICLONE takes the source descriptor as its integer argument and
+    // reads no memory; both descriptors are open files owned by this frame for
+    // the whole call.
+    let r = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn is_reflink_unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+    )
+}
+
 #[derive(Debug)]
 pub struct ObjectStore {
     root: PathBuf,
@@ -60,6 +115,9 @@ pub struct ObjectStore {
     reserve: std::sync::atomic::AtomicU64,
     /// Last statvfs sample: (when, free bytes minus writes since).
     room: std::sync::Mutex<(std::time::Instant, u64)>,
+    /// Serializes the brief final stat+rename of `isolate_if_shared` so
+    /// concurrent isolations of the same object never clobber each other.
+    isolate_replace: std::sync::Mutex<()>,
     /// Direct writes each transfer keeps in flight (see `Staging::write`).
     window: usize,
     /// Free bytes to report instead of statvfs's (tests on a shared disk,
@@ -137,6 +195,7 @@ impl ObjectStore {
             read_bytes: std::sync::atomic::AtomicU64::new(0),
             own_disk: false,
             room: std::sync::Mutex::new((std::time::Instant::now(), 0)),
+            isolate_replace: std::sync::Mutex::new(()),
             window: DEFAULT_WINDOW,
             #[cfg(debug_assertions)]
             after_rename: Hook::default(),
@@ -172,6 +231,7 @@ impl ObjectStore {
             read_bytes: std::sync::atomic::AtomicU64::new(0),
             own_disk: false,
             room: std::sync::Mutex::new((std::time::Instant::now(), 0)),
+            isolate_replace: std::sync::Mutex::new(()),
             window: DEFAULT_WINDOW,
             #[cfg(debug_assertions)]
             after_rename: Hook::default(),
@@ -220,6 +280,188 @@ impl ObjectStore {
 
     pub fn size(&self, k: ObjectKey) -> io::Result<u64> {
         Ok(fs::metadata(self.path(k))?.len())
+    }
+
+    /// Hard-link count (`st_nlink`) of an object without following symlinks.
+    pub fn nlink(&self, k: ObjectKey) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::symlink_metadata(self.path(k))?.nlink())
+    }
+
+    /// If `k` shares its inode with any other link (`st_nlink > 1`, for
+    /// example a sealed no-copy hard-linked import per ADR-096), atomically
+    /// replace the store entry with a private inode holding identical bytes:
+    /// O(1) CoW reflink (`FICLONE`) on reflink-capable filesystems (btrfs/XFS),
+    /// or a free-space-checked full copy on non-reflink filesystems
+    /// (ext4/tmpfs). Syncs the new private inode and shard directory before
+    /// returning so subsequent writes can never mutate a hard-linked twin or
+    /// external source.
+    pub fn isolate_if_shared(&self, k: ObjectKey) -> io::Result<IsolateOutcome> {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::MetadataExt;
+
+        let path = self.path(k);
+        match fs::symlink_metadata(&path) {
+            Ok(md) if md.nlink() <= 1 => return Ok(IsolateOutcome::AlreadyPrivate),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(IsolateOutcome::Missing),
+            Err(e) => return Err(e),
+        }
+
+        for _ in 0..4 {
+            let mut src = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(IsolateOutcome::Missing);
+                }
+                Err(e) => return Err(e),
+            };
+            let src_md = src.metadata()?;
+            if src_md.nlink() <= 1 {
+                return Ok(IsolateOutcome::AlreadyPrivate);
+            }
+            let size = src_md.len();
+            let mtime = src_md.modified().ok();
+            let orig_id = (src_md.dev(), src_md.ino());
+
+            let tmp_path = self.staging.join(format!(
+                "{}.iso.{:016x}",
+                object_name(k),
+                rand::random::<u64>()
+            ));
+            let mut guard = TempPathGuard::new(tmp_path.clone());
+            let mut tmp = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+
+            let outcome = match ficlone(&src, &tmp) {
+                Ok(()) => IsolateOutcome::Reflinked,
+                Err(e) if is_reflink_unsupported(&e) => {
+                    // Check free space BEFORE allocating or copying bytes on a
+                    // non-reflink store so ENOSPC leaves the sealed entry intact.
+                    let cap = self.capacity()?;
+                    if cap.free < size.saturating_add(self.reserve()) {
+                        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                    }
+                    self.reserve_room(size)?;
+                    let mut buf = vec![0u8; 1 << 20];
+                    let mut copied = 0u64;
+                    loop {
+                        let n = src.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        tmp.write_all(&buf[..n])?;
+                        copied = copied.saturating_add(n as u64);
+                    }
+                    if copied != size {
+                        return Err(io::Error::other(format!(
+                            "object size changed during isolation (expected {size}, copied {copied})"
+                        )));
+                    }
+                    IsolateOutcome::Copied { bytes: copied }
+                }
+                Err(e) => return Err(e),
+            };
+
+            if let Some(mt) = mtime {
+                let _ = tmp.set_times(fs::FileTimes::new().set_modified(mt));
+            }
+            tmp.sync_all()?;
+            drop(tmp);
+            drop(src);
+
+            let replaced = {
+                let _lock = self
+                    .isolate_replace
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(IsolateOutcome::Missing);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(cur) if cur.nlink() <= 1 => return Ok(IsolateOutcome::AlreadyPrivate),
+                    Ok(cur) if (cur.dev(), cur.ino()) != orig_id => false,
+                    Ok(_) => {
+                        fs::rename(&tmp_path, &path)?;
+                        guard.disarm();
+                        true
+                    }
+                }
+            };
+            if replaced {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    match outcome {
+                        IsolateOutcome::Reflinked => {
+                            storage_hook::on_isolate_reflink(&self.root, k)
+                        }
+                        IsolateOutcome::Copied { bytes } => {
+                            storage_hook::on_isolate_copy(&self.root, k, bytes)
+                        }
+                        IsolateOutcome::Missing | IsolateOutcome::AlreadyPrivate => {}
+                    }
+                    storage_hook::on_sync_object(&self.root, k);
+                }
+                self.sync_object_dir(k)?;
+                return Ok(outcome);
+            }
+        }
+        Err(io::Error::other(
+            "object kept changing concurrently during isolation",
+        ))
+    }
+
+    /// Create a brand-new private object `to` with the exact bytes of `from`,
+    /// leaving `from` completely untouched on disk: uses O(1) CoW reflink
+    /// (`FICLONE`) when supported, or a free-space-checked staged copy on
+    /// non-reflink filesystems. Fails with `EEXIST` if `to` already exists.
+    pub fn clone_or_copy_object(
+        &self,
+        from: ObjectKey,
+        to: ObjectKey,
+    ) -> io::Result<IsolateOutcome> {
+        use std::io::Read;
+        match self.reflink_from(&self.path(from), to) {
+            Ok(_) => Ok(IsolateOutcome::Reflinked),
+            Err(e) if is_reflink_unsupported(&e) => {
+                let mut src = self.open_read(from)?;
+                let md = src.metadata()?;
+                let size = md.len();
+                let mtime = md.modified().ok();
+                let cap = self.capacity()?;
+                if cap.free < size.saturating_add(self.reserve()) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                self.reserve_room(size)?;
+                let st = self.begin_staging(to)?;
+                let mut buf = vec![0u8; 1 << 20];
+                let mut off = 0u64;
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    st.write_all_at(&buf[..n], off)?;
+                    off = off.saturating_add(n as u64);
+                }
+                if off != size {
+                    return Err(io::Error::other(format!(
+                        "object size changed during clone copy (expected {size}, copied {off})"
+                    )));
+                }
+                if let Some(mt) = mtime {
+                    let _ = st.file().set_times(fs::FileTimes::new().set_modified(mt));
+                }
+                self.commit_staging(st)?;
+                Ok(IsolateOutcome::Copied { bytes: off })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Size and modification time of an object.
@@ -589,7 +831,7 @@ impl ObjectStore {
         expect_dev_ino: Option<(u64, u64)>,
         k: ObjectKey,
     ) -> io::Result<u64> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::fd::{FromRawFd, OwnedFd};
         // SAFETY: `dirfd` is a valid open directory descriptor and `name` is
         // a valid NUL-terminated C string.
         let fd = unsafe {
@@ -611,12 +853,7 @@ impl ObjectStore {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        // SAFETY: FICLONE takes the source descriptor as its integer
-        // argument and reads no memory; both descriptors are open files
-        // owned by this frame for the whole call.
-        let r = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) };
-        if r != 0 {
-            let e = io::Error::last_os_error();
+        if let Err(e) = ficlone(&from, &to) {
             drop(to);
             let _ = fs::remove_file(&path);
             return Err(e);
@@ -660,7 +897,6 @@ impl ObjectStore {
     /// Batch callers MUST invoke `sync_object(k)` and `sync_shard_dir(shard)`
     /// before publishing metadata or removing `src`.
     pub fn reflink_from_no_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
-        use std::os::fd::AsRawFd;
         let md = regular(src)?;
         let from = File::open(src)?;
         let path = self.path(k);
@@ -669,12 +905,7 @@ impl ObjectStore {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        // SAFETY: FICLONE takes the source descriptor as its integer
-        // argument and reads no memory; both descriptors are open files
-        // owned by this frame for the whole call.
-        let r = unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) };
-        if r != 0 {
-            let e = io::Error::last_os_error();
+        if let Err(e) = ficlone(&from, &to) {
             drop(to);
             let _ = fs::remove_file(&path);
             return Err(e);
@@ -1379,6 +1610,134 @@ mod tests {
         );
         s.sync_shard_dir(0xcd).unwrap();
         assert!(hook.durable_objects().contains(&k5));
+    }
+
+    #[test]
+    fn isolate_if_shared_reflinks_on_btrfs_and_copies_on_tmpfs_with_space_check() {
+        use std::os::unix::fs::MetadataExt;
+        use storage_hook::{StoreEventKind, StoreHookGuard};
+
+        // Part A: btrfs/reflink-capable tempdir (`/tmp` or crate dir).
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let s = ObjectStore::open(&store_dir).unwrap();
+        let hook = StoreHookGuard::register(&store_dir);
+
+        // Missing & AlreadyPrivate fast paths.
+        assert_eq!(
+            s.isolate_if_shared(k(1, 1)).unwrap(),
+            IsolateOutcome::Missing
+        );
+        let priv_key = k(1, 2);
+        s.create(priv_key).unwrap().write_all(b"private").unwrap();
+        assert_eq!(
+            s.isolate_if_shared(priv_key).unwrap(),
+            IsolateOutcome::AlreadyPrivate
+        );
+        assert!(hook.events().is_empty());
+
+        // Hard-linked object (nlink == 2) isolated via reflink (if FS supports
+        // FICLONE) or copy, syncing both new inode and shard dir.
+        let ext = dir.path().join("ext.bin");
+        let payload = vec![0x42u8; 256 << 10];
+        fs::write(&ext, &payload).unwrap();
+        let shared_key = k(2, 1);
+        s.hard_link_from(&ext, shared_key).unwrap();
+        let orig_ino = fs::symlink_metadata(&ext).unwrap().ino();
+        assert_eq!(s.nlink(shared_key).unwrap(), 2);
+        hook.reset();
+
+        let out = s.isolate_if_shared(shared_key).unwrap();
+        // Probe whether FICLONE is supported on this FS.
+        let probe_a = File::open(&ext).unwrap();
+        let probe_b = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("probe"))
+            .unwrap();
+        let supports_reflink = ficlone(&probe_a, &probe_b).is_ok();
+        if supports_reflink {
+            assert_eq!(out, IsolateOutcome::Reflinked);
+            assert!(hook.events().iter().any(|e| matches!(
+                e.kind,
+                StoreEventKind::IsolateReflink { key } if key == shared_key
+            )));
+            assert!(
+                !hook
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e.kind, StoreEventKind::IsolateCopy { .. }))
+            );
+        } else {
+            assert_eq!(
+                out,
+                IsolateOutcome::Copied {
+                    bytes: payload.len() as u64
+                }
+            );
+        }
+        assert!(hook.durable_objects().contains(&shared_key));
+        assert_eq!(s.nlink(shared_key).unwrap(), 1);
+        assert_ne!(
+            fs::symlink_metadata(s.path(shared_key)).unwrap().ino(),
+            orig_ino
+        );
+        // Mutating the isolated store object must not alter `ext`.
+        s.open_write(shared_key)
+            .unwrap()
+            .write_all_at(b"MUTATED", 0)
+            .unwrap();
+        assert_eq!(fs::read(&ext).unwrap(), payload);
+
+        // Part B: non-reflink `/dev/shm` tmpfs with free-space check.
+        let Ok(shm) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipped tmpfs isolation test: /dev/shm unavailable");
+            return;
+        };
+        let shm_store_dir = shm.path().join("store");
+        let shm_store = ObjectStore::open(&shm_store_dir).unwrap();
+        let shm_hook = StoreHookGuard::register(&shm_store_dir);
+        let shm_ext = shm.path().join("ext.bin");
+        fs::write(&shm_ext, &payload).unwrap();
+        let shm_key = k(3, 1);
+        shm_store.hard_link_from(&shm_ext, shm_key).unwrap();
+        let shm_orig_ino = fs::symlink_metadata(&shm_ext).unwrap().ino();
+        assert_eq!(shm_store.nlink(shm_key).unwrap(), 2);
+
+        // Insufficient free space refuses isolation with ENOSPC and keeps
+        // original hard link untouched.
+        shm_store.set_free(Some(64 << 10));
+        let err = shm_store.isolate_if_shared(shm_key).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(shm_store.nlink(shm_key).unwrap(), 2);
+        assert_eq!(
+            fs::symlink_metadata(shm_store.path(shm_key)).unwrap().ino(),
+            shm_orig_ino
+        );
+
+        // Restore free space -> copies cleanly, syncs object + shard dir, and
+        // isolates inode.
+        shm_store.set_free(None);
+        shm_hook.reset();
+        let shm_out = shm_store.isolate_if_shared(shm_key).unwrap();
+        assert_eq!(
+            shm_out,
+            IsolateOutcome::Copied {
+                bytes: payload.len() as u64
+            }
+        );
+        assert!(shm_hook.durable_objects().contains(&shm_key));
+        assert_eq!(shm_store.nlink(shm_key).unwrap(), 1);
+        assert_ne!(
+            fs::symlink_metadata(shm_store.path(shm_key)).unwrap().ino(),
+            shm_orig_ino
+        );
+        shm_store
+            .open_write(shm_key)
+            .unwrap()
+            .write_all_at(b"TMPFS-MUTATED", 0)
+            .unwrap();
+        assert_eq!(fs::read(&shm_ext).unwrap(), payload);
     }
 
     use std::os::unix::fs::FileExt;

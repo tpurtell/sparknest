@@ -165,20 +165,35 @@ async fn invalidation_deletes_stale_replicas_immediately() {
     assert_eq!(from_gen, Some(a.generation));
     let new = ObjectKey::new(a.id, attr.generation);
 
-    // Node 3's copy is fenced and deleted without any job or reconcile pass.
+    // Node 3's copy is fenced immediately and held on disk until durable
+    // metadata covers the rewrite (#1603), then deleted without any job or
+    // reconcile pass.
+    c.eventually(
+        "stale replica fenced on node 3",
+        Duration::from_secs(2),
+        |c| !c.node(3).data.servable(old),
+    )
+    .await;
+    // Node 2 prepared its working object with the exact old bytes.
+    c.node(2).data.wait_ready(new).await;
+    assert_eq!(
+        std::fs::read(c.node(2).data.store().path(new)).unwrap(),
+        b"weights-v1"
+    );
+    // Advance metadata durability so checkpoint-gated deletes release.
+    c.node(2).vfs.sync_metadata().await.unwrap();
     c.eventually(
         "stale replica deleted on node 3",
         Duration::from_secs(2),
         |c| !c.node(3).data.store().exists(old),
     )
     .await;
-    // Node 2 converted its copy in place: same bytes, new generation.
-    c.node(2).data.wait_ready(new).await;
-    assert_eq!(
-        std::fs::read(c.node(2).data.store().path(new)).unwrap(),
-        b"weights-v1"
-    );
-    assert!(!c.node(2).data.store().exists(old));
+    c.eventually(
+        "old generation deleted on node 2 after durable metadata",
+        Duration::from_secs(2),
+        |c| !c.node(2).data.store().exists(old),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -215,6 +230,13 @@ async fn unlink_while_open_elsewhere_keeps_data_until_close() {
     assert!(c.node(1).data.store().exists(key));
 
     c.node(3).data.handle_closed(a.id);
+    c.eventually(
+        "orphan metadata removed after last close",
+        Duration::from_secs(3),
+        |c| c.attr(1, a.id).is_none(),
+    )
+    .await;
+    c.node(1).vfs.sync_metadata().await.unwrap();
     c.eventually(
         "orphan deleted after last close",
         Duration::from_secs(3),
@@ -261,6 +283,7 @@ async fn restarted_node_reconciles_before_serving() {
     })
     .await;
     assert!(!c.node(3).data.servable(old));
+    c.node(1).vfs.sync_metadata().await.unwrap();
     c.eventually("stale replica deleted", Duration::from_secs(3), |c| {
         !c.node(3).data.store().exists(old)
     })
@@ -923,6 +946,11 @@ async fn write_and_remove(c: &TestCluster, on: u64, name: &str) -> NestResult<()
     assert_eq!(read(c, on, a.id).await, b"abc");
     let key = ObjectKey::new(a.id, a.generation);
     v.unlink(FileId::ROOT, name.as_bytes()).await?;
+    c.eventually("orphan metadata removed", Duration::from_secs(5), |c| {
+        c.attr(on, a.id).is_none()
+    })
+    .await;
+    v.sync_metadata().await?;
     c.eventually("object removed", Duration::from_secs(5), |c| {
         !c.node(on).data.store().exists(key)
     })

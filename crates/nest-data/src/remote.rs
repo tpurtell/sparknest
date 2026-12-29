@@ -80,6 +80,14 @@ pub(crate) enum DataReq {
         store: nest_types::StoreId,
         size: u64,
     },
+    /// Before unsealing a file: if this store's local object shares its inode
+    /// (`st_nlink > 1`), atomically isolate it into a private inode via
+    /// reflink or free-space-checked copy and sync before returning.
+    IsolateReplica {
+        file: FileId,
+        generation: Generation,
+        store: nest_types::StoreId,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

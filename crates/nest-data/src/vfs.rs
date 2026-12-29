@@ -502,6 +502,10 @@ enum Probe {
 pub struct Vfs {
     read_peers: remote::ReadPeers,
     retiring: Mutex<HashSet<(nest_types::StoreId, ObjectKey)>>,
+    /// Whole stores currently being retired on this host (for example via
+    /// `remove_disk --forget-copies`), refcounted so concurrent operations do
+    /// not clear each other's mark (#52724).
+    retiring_stores: Mutex<HashMap<nest_types::StoreId, usize>>,
     ending: std::sync::atomic::AtomicBool,
     // prepare_remote also runs on FUSE threads outside the runtime.
     rt: Option<tokio::runtime::Handle>,
@@ -608,6 +612,25 @@ impl Drop for Retirement<'_> {
     }
 }
 
+/// RAII guard marking every copy on `store` as retiring on this holder while
+/// `remove_disk --forget-copies` runs (#52724).
+pub struct RetiringStore {
+    vfs: Arc<Vfs>,
+    store: nest_types::StoreId,
+}
+
+impl Drop for RetiringStore {
+    fn drop(&mut self) {
+        let mut map = self.vfs.retiring_stores.lock();
+        if let Some(n) = map.get_mut(&self.store) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.store);
+            }
+        }
+    }
+}
+
 /// Decrements the in-flight read count for a file when dropped.
 struct Inflight<'a> {
     vfs: &'a Vfs,
@@ -705,6 +728,7 @@ impl Vfs {
         let vfs = Arc::new_cyclic(|weak| Vfs {
             read_peers: Default::default(),
             retiring: Default::default(),
+            retiring_stores: Default::default(),
             ending: Default::default(),
             rt: tokio::runtime::Handle::try_current().ok(),
             local_read_bytes: AtomicU64::new(0),
@@ -1654,6 +1678,9 @@ impl Vfs {
     }
 
     pub async fn seal(&self, file: FileId, sealed: bool) -> NestResult<FileAttr> {
+        if !sealed {
+            self.isolate_before_unseal(file).await?;
+        }
         Self::attr_reply(
             self.propose(Command::Seal {
                 file,
@@ -1662,6 +1689,117 @@ impl Vfs {
             })
             .await?,
         )
+    }
+
+    /// Before unsealing a file, ensure every live replica whose underlying
+    /// store object shares an inode (`st_nlink > 1`, for example a sealed
+    /// no-copy import per ADR-096) is atomically isolated into a private inode
+    /// (O(1) reflink on btrfs/XFS or free-space-checked copy on ext4/tmpfs)
+    /// and synced before writes become permitted (#52798).
+    async fn isolate_before_unseal(&self, file: FileId) -> NestResult<()> {
+        let a = self.raw_attr(file)?;
+        if a.kind != FileKind::Regular || !a.sealed || a.gen_state != GenState::Stable {
+            return Ok(());
+        }
+        let key = ObjectKey::new(file, a.generation);
+        let stores = self.live_stores(&a)?;
+        for store in stores {
+            if store.host() == Some(self.me()) {
+                self.isolate_local_replica(store, key).await?;
+            } else if let Some(peer) = store.host() {
+                self.isolate_remote_replica(peer, store, key).await?;
+            } else if let Some((_, cfg)) = self.d.archive_row(store) {
+                if cfg.gateways.contains(&self.me()) {
+                    self.isolate_local_replica(store, key).await?;
+                } else {
+                    let mut last = NestError::Unavailable(format!(
+                        "no reachable gateway to isolate archive store {store} before unsealing"
+                    ));
+                    let mut done = false;
+                    for g in cfg.gateways {
+                        match self.isolate_remote_replica(g, store, key).await {
+                            Ok(()) => {
+                                done = true;
+                                break;
+                            }
+                            Err(e @ NestError::Unavailable(_)) => last = e,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if !done {
+                        return Err(last);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn isolate_local_replica(
+        &self,
+        store: nest_types::StoreId,
+        key: ObjectKey,
+    ) -> NestResult<()> {
+        if store.host().is_some_and(|h| h != self.me()) {
+            return Err(NestError::Invalid(format!(
+                "store {store} does not belong to node {}",
+                self.me()
+            )));
+        }
+        let st = self.d.store_for(store).ok_or_else(|| {
+            NestError::Unavailable(format!(
+                "store {store} is not mounted on node {}; cannot isolate before unseal",
+                self.me()
+            ))
+        })?;
+        let outcome = tokio::task::spawn_blocking(move || st.isolate_if_shared(key))
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?
+            .map_err(io)?;
+        if matches!(
+            outcome,
+            nest_store::IsolateOutcome::Reflinked | nest_store::IsolateOutcome::Copied { .. }
+        ) {
+            let mut m = self.serve_files.lock();
+            if m.get(&key).is_some_and(|e| e.store == store) {
+                m.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    async fn isolate_remote_replica(
+        &self,
+        peer: NodeId,
+        store: nest_types::StoreId,
+        key: ObjectKey,
+    ) -> NestResult<()> {
+        let req = DataReq::IsolateReplica {
+            file: key.file,
+            generation: key.generation,
+            store,
+        };
+        let resp = match nest_rpc::typed::call(
+            self.rpc(),
+            peer,
+            nest_rpc::service::DATA,
+            &req,
+            self.cfg.copy_wait,
+        )
+        .await
+        {
+            Err(nest_rpc::RpcError::Remote(_)) => {
+                return Err(NestError::Unavailable(format!(
+                    "node {peer} does not support unseal inode isolation yet; upgrade it before unsealing"
+                )));
+            }
+            other => other.map_err(remote::rpc_err)?,
+        };
+        match resp {
+            DataResp::Done => Ok(()),
+            DataResp::Err(e) => Err(e),
+            other => Err(NestError::Io(format!("unexpected response {other:?}"))),
+        }
     }
 
     // ------------------------------------------------------------ ownership
@@ -1686,10 +1824,15 @@ impl Vfs {
             .map_err(|_| NestError::Unavailable("working object not ready".into()))?;
         let (store_id, store) = self.d.working_store_id(key);
         let st = store.clone();
-        let f = tokio::task::spawn_blocking(move || st.open_write(key))
-            .await
-            .expect("blocking task")
-            .map_err(io)?;
+        let f = tokio::task::spawn_blocking(move || {
+            // Defense-in-depth (#52798): never open a shared-inode store object
+            // (`st_nlink > 1`) for mutation.
+            st.isolate_if_shared(key)?;
+            st.open_write(key)
+        })
+        .await
+        .expect("blocking task")
+        .map_err(io)?;
         let fenced = self
             .fences
             .lock()
@@ -2391,8 +2534,15 @@ impl Vfs {
         if !*guard {
             return Err(NestError::Stale); // finalized under us
         }
-        if let OwnerOp::Write { data, .. } = &op {
-            o.store.reserve_room(data.len() as u64).map_err(io)?;
+        if let OwnerOp::Write { data, .. } = &op
+            && let Err(e) = o.store.reserve_room(data.len() as u64)
+        {
+            if e.raw_os_error() == Some(libc::ENOSPC) && self.d.has_held_deletes() {
+                self.d.drain_ops().await;
+                o.store.reserve_room(data.len() as u64).map_err(io)?;
+            } else {
+                return Err(io(e));
+            }
         }
         o.activity.fetch_add(1, Ordering::SeqCst);
         let f = o.file.clone();
@@ -2574,6 +2724,14 @@ impl Vfs {
                 .probe_replica(ObjectKey::new(file, generation), store, size)
                 .await
                 .map(DataResp::Data),
+            DataReq::IsolateReplica {
+                file,
+                generation,
+                store,
+            } => self
+                .isolate_local_replica(store, ObjectKey::new(file, generation))
+                .await
+                .map(|()| DataResp::Done),
             DataReq::PrepareOwner { file, generation } => match self.raw_attr(file) {
                 Ok(a)
                     if a.generation == generation
@@ -4393,7 +4551,14 @@ impl Vfs {
         claim: Option<&Arc<Claim>>,
         copied: &Arc<AtomicU64>,
     ) -> NestResult<()> {
-        dest.reserve_room(a.size).map_err(io)?;
+        if let Err(e) = dest.reserve_room(a.size) {
+            if e.raw_os_error() == Some(libc::ENOSPC) && self.d.has_held_deletes() {
+                self.d.drain_ops().await;
+                dest.reserve_room(a.size).map_err(io)?;
+            } else {
+                return Err(io(e));
+            }
+        }
         let holders = self.holders(a)?;
         let mut sources: Vec<Option<NodeId>> = Vec::new();
         let local = self.local_source(a).filter(|l| !Arc::ptr_eq(l, dest));
@@ -4679,6 +4844,28 @@ impl Vfs {
         }
     }
 
+    /// Mark every copy on `store` as retiring on this host until the returned
+    /// guard is dropped (#52724).
+    pub fn begin_retire_store(&self, store: nest_types::StoreId) -> RetiringStore {
+        *self.retiring_stores.lock().entry(store).or_insert(0) += 1;
+        RetiringStore {
+            vfs: self.arc(),
+            store,
+        }
+    }
+
+    /// True if `store` is currently marked retiring as a whole on this host.
+    pub fn is_store_retiring(&self, store: nest_types::StoreId) -> bool {
+        self.retiring_stores.lock().contains_key(&store)
+    }
+
+    /// True if `(store, key)` is currently marked retiring on this host
+    /// (either individually or because `store` as a whole is retiring).
+    pub fn is_retiring(&self, store: nest_types::StoreId, key: ObjectKey) -> bool {
+        self.retiring_stores.lock().contains_key(&store)
+            || self.retiring.lock().contains(&(store, key))
+    }
+
     // A normal Read may silently use another disk or even the archive
     // being evicted. Open the named object afresh, including for empty files.
     async fn probe_replica(
@@ -4687,7 +4874,7 @@ impl Vfs {
         store: nest_types::StoreId,
         size: u64,
     ) -> NestResult<Vec<u8>> {
-        if self.retiring.lock().contains(&(store, key)) {
+        if self.is_retiring(store, key) {
             return Err(NestError::Busy("copy being evicted".into()));
         }
         let d = self.d.clone();
@@ -4762,7 +4949,7 @@ impl Vfs {
         let mut failed = Vec::new();
         let mut candidates = Vec::new();
         for store in stores {
-            if store == retiring || self.retiring.lock().contains(&(store, key)) {
+            if store == retiring || self.is_retiring(store, key) {
                 continue;
             }
             let hosts = match store.host() {
@@ -4867,20 +5054,18 @@ impl Vfs {
         }
 
         if !prepared.is_empty() {
-            // Phase 2: ensure every confirmed surviving copy's metadata listing
-            // is durable in `meta.sqlite` and `raft.sqlite` on a majority of
-            // voters via ONE barrier for the whole group before retiring and
-            // deleting any copy (ADR-123).
-            if let Err(e) = self.sync_metadata().await {
-                for (idx, _, _) in prepared {
-                    results[idx] = Some(Err(e.clone()));
-                }
-            } else if prepared.len() == 1 {
+            // Phase 2: propose all confirmed retirements while `Retirement`
+            // marks stay held until apply completes. Checkpoint-gated delete
+            // holding (#1603) keeps the retired local objects intact on disk
+            // until Phase 3 makes both the confirmed surviving copies and the
+            // retirements durable on a majority of voters.
+            let mut any_retired = false;
+            if prepared.len() == 1 {
                 let (idx, cmd, _retiring) = prepared.pop().expect("one prepared");
-                results[idx] = Some(self.propose(cmd).await.map(|_| ()));
+                let r = self.propose(cmd).await.map(|_| ());
+                any_retired = r.is_ok();
+                results[idx] = Some(r);
             } else {
-                // Phase 3: propose all confirmed retirements in one batch while
-                // `Retirement` marks stay held until apply completes.
                 let mut indices = Vec::with_capacity(prepared.len());
                 let mut cmds = Vec::with_capacity(prepared.len());
                 let mut guards = Vec::with_capacity(prepared.len());
@@ -4892,7 +5077,11 @@ impl Vfs {
                 match self.propose(Command::Batch(cmds)).await {
                     Ok(Reply::Batch(replies)) if replies.len() == indices.len() => {
                         for (idx, r) in indices.into_iter().zip(replies) {
-                            results[idx] = Some(r.map(|_| ()));
+                            let r = r.map(|_| ());
+                            if r.is_ok() {
+                                any_retired = true;
+                            }
+                            results[idx] = Some(r);
                         }
                     }
                     Ok(other) => {
@@ -4908,6 +5097,19 @@ impl Vfs {
                     }
                 }
                 drop(guards);
+            }
+
+            // Phase 3: ONE majority `Sync` barrier for the whole group makes
+            // both the surviving copy listings and the retirements durable in
+            // `meta.sqlite` + `raft.sqlite` (ADR-123, #1603), immediately
+            // releasing the held local deletes for reclamation. If quorum is
+            // lost right after commit, held deletes stay safely on disk until
+            // durability advances.
+            if any_retired && let Err(e) = self.sync_metadata().await {
+                tracing::warn!(
+                    error = %e,
+                    "post-retirement metadata sync failed; keeping retired objects held on disk until durable"
+                );
             }
         }
 

@@ -84,6 +84,41 @@ const ERROR_LOG_EVERY: u32 = 60;
 /// [`MIN_FATAL_ERROR_DURATION`].
 pub type FatalCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Optional durable-index tracker for `meta.sqlite`: lets the checkpointer
+/// detect uncheckpointed commits even if `-wal` length and coarse filesystem
+/// mtime collide on an in-place WAL restart, and report each applied index that
+/// has been fully backfilled into the synced main database.
+#[derive(Clone)]
+pub(crate) struct DurableTracker {
+    applied: Arc<AtomicU64>,
+    durable: Arc<AtomicU64>,
+    on_advance: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl DurableTracker {
+    pub(crate) fn new(
+        applied: Arc<AtomicU64>,
+        durable: Arc<AtomicU64>,
+        on_advance: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Self {
+        DurableTracker {
+            applied,
+            durable,
+            on_advance,
+        }
+    }
+
+    fn has_undurable(&self) -> bool {
+        self.applied.load(Ordering::Acquire) > self.durable.load(Ordering::Acquire)
+    }
+
+    fn advance(&self, idx: u64) {
+        if idx > 0 {
+            (self.on_advance)(idx);
+        }
+    }
+}
+
 const MODE_PAUSED: u64 = 0;
 const MODE_PERIODIC: u64 = 1;
 
@@ -353,6 +388,33 @@ pub fn start_with_fatal_after(
     min_fatal_duration: Duration,
     on_fatal: Option<FatalCallback>,
 ) -> Checkpointer {
+    start_inner(db, interval, min_fatal_duration, on_fatal, None)
+}
+
+/// Start checkpointing `meta.sqlite` with durable-index reporting on full
+/// voter WAL backfills.
+pub(crate) fn start_with_durable(
+    db: &Path,
+    interval: Duration,
+    on_fatal: Option<FatalCallback>,
+    durable: DurableTracker,
+) -> Checkpointer {
+    start_inner(
+        db,
+        interval,
+        MIN_FATAL_ERROR_DURATION,
+        on_fatal,
+        Some(durable),
+    )
+}
+
+fn start_inner(
+    db: &Path,
+    interval: Duration,
+    min_fatal_duration: Duration,
+    on_fatal: Option<FatalCallback>,
+    durable: Option<DurableTracker>,
+) -> Checkpointer {
     let token = Arc::new(());
     let weak: Weak<()> = Arc::downgrade(&token);
     let stopped = Arc::new(AtomicBool::new(false));
@@ -472,7 +534,8 @@ pub fn start_with_fatal_after(
 
                 let active_threshold = if cur_mode == MODE_PERIODIC {
                     if run_periodic {
-                        if !retry_due && Some(stat) == last {
+                        let has_undurable = durable.as_ref().is_some_and(|d| d.has_undurable());
+                        if !retry_due && !has_undurable && Some(stat) == last {
                             retry_incomplete = false;
                             last_periodic_at = Instant::now();
                             continue;
@@ -518,6 +581,16 @@ pub fn start_with_fatal_after(
                     errors_bg.record_sqlite_error(&path, "checkpoint synchronous=NORMAL", &e);
                     continue;
                 }
+                // Snapshot the committed `last_applied` index BEFORE inspecting
+                // or checkpointing the WAL: any full backfill (`checkpointed == log`)
+                // or already-backfilled WAL (`noop_log <= noop_ckpt`) durably
+                // covers at least this applied index.
+                let applied_before = durable.as_ref().and_then(|_| {
+                    crate::state_machine::last_applied(&c)
+                        .ok()
+                        .flatten()
+                        .map(|l| l.index())
+                });
                 // Inspect active WAL frames via read-only `PRAGMA wal_checkpoint(NOOP)`
                 // (no locks, writes, or fsyncs) so:
                 // - voter-backstop and learner-threshold checks measure active WAL
@@ -548,6 +621,9 @@ pub fn start_with_fatal_after(
                 if noop_log <= noop_ckpt {
                     errors_bg.reset();
                     if cur_mode == MODE_PERIODIC {
+                        if let (Some(tracker), Some(idx)) = (&durable, applied_before) {
+                            tracker.advance(idx);
+                        }
                         last = Some(stat);
                         if run_periodic {
                             retry_incomplete = false;
@@ -632,6 +708,9 @@ pub fn start_with_fatal_after(
                             if cur_mode == MODE_PERIODIC {
                                 if busy == 0 && checkpointed == log {
                                     drop(c);
+                                    if let (Some(tracker), Some(idx)) = (&durable, applied_before) {
+                                        tracker.advance(idx);
+                                    }
                                     last = Some(stat);
                                     retry_incomplete = false;
                                     last_periodic_at = Instant::now();
