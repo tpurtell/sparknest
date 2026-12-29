@@ -3,6 +3,48 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-29 — Version 0.11.5: release notes
+
+- **Metadata-durability-gated replica deletes (#1603):** Hold invalidated
+  local, archive, and working-object deletes in `DataNode` until a majority of
+  voters has durably persisted `meta.sqlite` through the invalidating log index
+  (tracking local and cluster majority-durable applied indices via read-only
+  `MetaReq::DurableMeta` and `sync_barrier`), while fencing invalidated objects
+  immediately. Route startup scans (`reconcile_blocking`, `reconcile_disk`) and
+  post-snapshot `SmEvent::Resync` scans through durable-metadata gating, flush
+  `meta.sqlite` (`sync_db_and_wal`) before `init_meta_indices` on voter startup,
+  skip `is_delete_held` objects in `fsck::check_orphan`, and sync metadata
+  before explicit operator `DataNode::release` sweeps. Mixed-version rolling
+  upgrade fallback only uses a voter's own durable index when legacy voters
+  prevent forming an upgraded quorum.
+- **Crash-safe rewrite staging and shared-inode isolation (#1603):** Protect
+  non-truncating rewrites in `ObjOp::Prepare` by cloning/copying into
+  `staging/` (`reflink_from_no_sync`, `reflink_from_at_no_sync`, and
+  `copy_object_no_sync` with `sync_data` before atomic `rename_noreplace`) and
+  isolating shared inodes (`st_nlink > 1`) on rewrite (so unsealing still
+  succeeds with offline holders). Lowered `REWRITE_COPY_THRESHOLD` to `4 MiB`
+  so larger single-link rewrites on non-reflink filesystems (ext4/tmpfs) use
+  the bounded metadata-sync + in-place rekey path instead of copying full
+  files. Deferred replacement/dir `fsync` from the first-write `Prepare` path
+  to pre-delete `sync_before`, reclaimed held deletes on `ENOSPC` (`try_write_now`
+  falls back to the async path and `owner_mutate` retries), and preserved
+  `prev` during unfinished ownership recovery until metadata is durable
+  (`fsck::settle_owned` sync barrier).
+- **Fault-log throttling and drain ordering (#1603):** Added per-`(store, key)`
+  `FaultLogLimiter` (60 s interval, immediate first log and fault-kind
+  transition, suppressed-count tracking, cleared on recovery/unmount) for
+  persistent `sync_replacement_before_delete` retries in `ObjOp::Delete`.
+  Tightened `release_ready_held_deletes` to enqueue local deletes onto the
+  unbounded shard channel while holding `held_deletes`, closing a `drain_ops`
+  vs `spawn_delete_releaser` ordering race. Unconditionally clear `fenced` and
+  matching `held_deletes` on `Effect::ReplicaPublished`.
+- **Deferred from #1603:** `isolate_before_unseal` / `DataReq::IsolateReplica`
+  and `ForgetDiskCopies` / `RetiringStore` (whole-store retirement mark on disk
+  holders) were trimmed from 0.11.5 and split out to follow-up items.
+
+0.11.4 and 0.11.5 can run together in one cluster (including rollback); schema
+version stays 4 and `nest-meta`/`nest-types` are unchanged from 0.11.4.
+
 ## 2026-12-29 — Version 0.11.4: release notes
 
 - **Learner disk isolation (#1460):** Non-voting learners keep their Raft log
