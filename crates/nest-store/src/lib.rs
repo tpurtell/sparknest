@@ -441,20 +441,28 @@ impl ObjectStore {
         Ok(len)
     }
 
-    /// Hard-link `src` into place as `k` and fsync the linked file, deferring
-    /// the parent shard directory fsync (`sync_shard_dir`) so batch callers
-    /// can fsync each touched shard directory once per batch.
-    pub fn hard_link_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+    /// Hard-link `src` into place as `k` without fsyncing the linked file or
+    /// its parent shard directory. Batch callers MUST invoke `sync_object(k)`
+    /// and `sync_shard_dir(shard)` before publishing metadata or removing `src`.
+    pub fn hard_link_from_no_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         let md = regular(src)?;
         let dst = self.path(k);
         fs::hard_link(src, &dst)?;
         #[cfg(any(test, feature = "test-hooks"))]
         storage_hook::on_hard_link(&self.root, k);
+        Ok(md.len())
+    }
+
+    /// Hard-link `src` into place as `k` and fsync the linked file, deferring
+    /// the parent shard directory fsync (`sync_shard_dir`) so batch callers
+    /// can fsync each touched shard directory once per batch.
+    pub fn hard_link_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+        let len = self.hard_link_from_no_sync(src, k)?;
         if let Err(e) = self.sync_object(k) {
-            let _ = fs::remove_file(&dst);
+            let _ = fs::remove_file(self.path(k));
             return Err(e);
         }
-        Ok(md.len())
+        Ok(len)
     }
 
     /// `link_from` anchored to an open directory descriptor (`dirfd`, never
@@ -493,9 +501,10 @@ impl ObjectStore {
         Ok(len)
     }
 
-    /// Fd-anchored hard link + linked-file fsync, deferring the parent shard
-    /// directory fsync (`sync_shard_dir`) to the batch caller.
-    pub fn hard_link_from_at_no_dir_sync(
+    /// Fd-anchored hard link without fsyncing the object or its parent shard
+    /// directory. Batch callers MUST invoke `sync_object(k)` and
+    /// `sync_shard_dir(shard)` before publishing metadata or removing the source.
+    pub fn hard_link_from_at_no_sync(
         &self,
         dirfd: std::os::fd::RawFd,
         name: &std::ffi::CStr,
@@ -515,8 +524,6 @@ impl ObjectStore {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        storage_hook::on_hard_link(&self.root, k);
         // Post-link verification: confirm the newly linked object holds the
         // exact regular-file `(st_dev, st_ino)` verified before `linkat`
         // (catches concurrent same-directory name swaps between check and link).
@@ -532,11 +539,26 @@ impl ObjectStore {
                 ));
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_hard_link(&self.root, k);
+        Ok(st.st_size as u64)
+    }
+
+    /// Fd-anchored hard link + linked-file fsync, deferring the parent shard
+    /// directory fsync (`sync_shard_dir`) to the batch caller.
+    pub fn hard_link_from_at_no_dir_sync(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        let len = self.hard_link_from_at_no_sync(dirfd, name, expect_dev_ino, k)?;
         if let Err(e) = self.sync_object(k) {
-            let _ = fs::remove_file(&dst);
+            let _ = fs::remove_file(self.path(k));
             return Err(e);
         }
-        Ok(st.st_size as u64)
+        Ok(len)
     }
 
     /// `reflink_from` anchored to an open directory descriptor (`dirfd`,
@@ -557,9 +579,10 @@ impl ObjectStore {
         Ok(len)
     }
 
-    /// Fd-anchored reflink + cloned-file fsync, deferring the parent shard
-    /// directory fsync (`sync_shard_dir`) to the batch caller.
-    pub fn reflink_from_at_no_dir_sync(
+    /// Fd-anchored reflink without fsyncing the cloned file or its parent shard
+    /// directory. Batch callers MUST invoke `sync_object(k)` and
+    /// `sync_shard_dir(shard)` before publishing metadata or removing the source.
+    pub fn reflink_from_at_no_sync(
         &self,
         dirfd: std::os::fd::RawFd,
         name: &std::ffi::CStr,
@@ -600,14 +623,24 @@ impl ObjectStore {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         storage_hook::on_reflink(&self.root, k);
-        if let Err(e) = to.sync_all() {
-            drop(to);
-            let _ = fs::remove_file(&path);
+        Ok(st.st_size as u64)
+    }
+
+    /// Fd-anchored reflink + cloned-file fsync, deferring the parent shard
+    /// directory fsync (`sync_shard_dir`) to the batch caller.
+    pub fn reflink_from_at_no_dir_sync(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        let len = self.reflink_from_at_no_sync(dirfd, name, expect_dev_ino, k)?;
+        if let Err(e) = self.sync_object(k) {
+            let _ = fs::remove_file(self.path(k));
             return Err(e);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        storage_hook::on_sync_object(&self.root, k);
-        Ok(st.st_size as u64)
+        Ok(len)
     }
 
     /// `src` cloned into place as `k` (FICLONE): a new inode sharing the
@@ -623,9 +656,10 @@ impl ObjectStore {
         Ok(len)
     }
 
-    /// Reflink + cloned-file fsync, deferring the parent shard directory fsync
-    /// (`sync_shard_dir`) to the batch caller.
-    pub fn reflink_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+    /// Reflink without fsyncing the cloned file or its parent shard directory.
+    /// Batch callers MUST invoke `sync_object(k)` and `sync_shard_dir(shard)`
+    /// before publishing metadata or removing `src`.
+    pub fn reflink_from_no_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         use std::os::fd::AsRawFd;
         let md = regular(src)?;
         let from = File::open(src)?;
@@ -647,14 +681,18 @@ impl ObjectStore {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         storage_hook::on_reflink(&self.root, k);
-        if let Err(e) = to.sync_all() {
-            drop(to);
-            let _ = fs::remove_file(&path);
+        Ok(md.len())
+    }
+
+    /// Reflink + cloned-file fsync, deferring the parent shard directory fsync
+    /// (`sync_shard_dir`) to the batch caller.
+    pub fn reflink_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+        let len = self.reflink_from_no_sync(src, k)?;
+        if let Err(e) = self.sync_object(k) {
+            let _ = fs::remove_file(self.path(k));
             return Err(e);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        storage_hook::on_sync_object(&self.root, k);
-        Ok(md.len())
+        Ok(len)
     }
 
     /// Every object present, with its size. Unrecognized names are skipped.
@@ -1315,6 +1353,32 @@ mod tests {
             .filter(|e| e.kind == StoreEventKind::SyncDir { shard: 0xab })
             .count();
         assert_eq!(dir_syncs, 1, "shared shard dir synced once per batch");
+
+        // Batch `*_no_sync` defers BOTH file sync and shard dir sync until the
+        // caller runs `sync_object` and `sync_shard_dir`.
+        hook.reset();
+        let b3 = src_dir.join("batch3.bin");
+        fs::write(&b3, b"b3").unwrap();
+        let k5 = k(0x02cd, 1);
+        s.hard_link_from_no_sync(&b3, k5).unwrap();
+        assert!(
+            hook.durable_objects().is_empty(),
+            "no_sync object must not be durable before sync_object + sync_shard_dir"
+        );
+        assert!(
+            !hook.events().iter().any(|e| matches!(
+                e.kind,
+                StoreEventKind::SyncObject { .. } | StoreEventKind::SyncDir { .. }
+            )),
+            "no_sync must not emit SyncObject or SyncDir"
+        );
+        s.sync_object(k5).unwrap();
+        assert!(
+            hook.durable_objects().is_empty(),
+            "object must not be durable before sync_shard_dir"
+        );
+        s.sync_shard_dir(0xcd).unwrap();
+        assert!(hook.durable_objects().contains(&k5));
     }
 
     use std::os::unix::fs::FileExt;

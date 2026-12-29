@@ -3001,7 +3001,17 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             let id = v["job"].as_u64().unwrap_or(0);
-            if *wait { wait_job(&c, id).await? } else { v }
+            if *wait {
+                let v = wait_job(&c, id).await?;
+                if !cli.json {
+                    for n in v["job"]["notes"].as_array().into_iter().flatten() {
+                        println!("  {}", n.as_str().unwrap_or(""));
+                    }
+                }
+                v
+            } else {
+                v
+            }
         }
     };
     if cli.json {

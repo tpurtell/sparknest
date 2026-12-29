@@ -2168,8 +2168,8 @@ impl Placer {
         let what = format!("import {} -> {}", opts.src.display(), opts.dst);
         let mountpoint = self.admin.mountpoint.clone();
         tracing::info!(src = %opts.src.display(), dst = %opts.dst, r#move = opts.r#move, copy = opts.copy, "import started");
-        self.local_job(what, move |vfs, progress, _| async move {
-            crate::import::run_with_mountpoint(vfs, opts, mountpoint.as_deref(), progress).await
+        self.local_job(what, move |vfs, progress, notes| async move {
+            crate::import::run_with_notes(vfs, opts, mountpoint.as_deref(), progress, notes).await
         })
     }
 

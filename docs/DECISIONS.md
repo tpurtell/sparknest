@@ -4727,7 +4727,9 @@ durability gaps that a longer (30 s–3600 s) interval widens:
    per-file WAL sync amplification. Hard-linked and adopted store objects are
    fsynced along with their deduplicated parent object shard directories
    (never `syncfs`) strictly before metadata commit, the `Sync` barrier, and
-   source unlink.
+   source unlink; import batches run object and shard-directory fsyncs in
+   parallel with a bounded worker pool (`IMPORT_FSYNC_THREADS = 24`) so bulk
+   small-file imports stay fast without starving concurrent RDMA reads.
 6. **Orderly voter shutdown flushes both WALs before the clean marker.**
    `flush_on_shutdown` runs for both voters and learners, syncing
    `meta.sqlite` first and `raft.sqlite` second; `Node::shutdown` writes the

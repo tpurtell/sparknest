@@ -1761,3 +1761,630 @@ async fn hard_linked_import_move_and_adopted_blobs_fsync_objects_and_dirs_before
         assert_eq!(read_all_file(&c, id, ad).await, adopt_direct_payload);
     }
 }
+
+/// Regression test for #1599 R3 [NIT]:
+/// Retrying `import --move` after an interrupted run removes already-imported
+/// sources verified identical to the destination (both O(1) same-inode
+/// hard-linked files and byte-identical reflinked/copied files, plus identical
+/// symlinks) strictly after a `sync_metadata()` barrier, leaves differing or
+/// skipped sources untouched, and records clear summary notes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn import_move_retry_cleans_verified_identical_sources_and_reports_leftovers() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let src_root = tempfile::tempdir().unwrap();
+    let src_dir = src_root.path().join("retry-src");
+    std::fs::create_dir_all(src_dir.join("sealed")).unwrap();
+    std::fs::create_dir_all(src_dir.join("writable")).unwrap();
+    std::fs::create_dir_all(src_dir.join("links")).unwrap();
+
+    // 20 sealed files (same-inode hard-linked on pass 1) + 20 writable files
+    // (reflinked on btrfs -> distinct inode, verified byte-for-byte on retry)
+    // + 5 symlinks.
+    for i in 0..20usize {
+        std::fs::write(
+            src_dir.join(format!("sealed/s-{i:02}.bin")),
+            format!("sealed-payload-{i:02}-{}", "s".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join(format!("writable/w-{i:02}.bin")),
+            format!("writable-payload-{i:02}-{}", "w".repeat(64)),
+        )
+        .unwrap();
+    }
+    for i in 0..5usize {
+        std::os::unix::fs::symlink(
+            format!("../sealed/s-{i:02}.bin"),
+            src_dir.join(format!("links/l-{i:02}.lnk")),
+        )
+        .unwrap();
+    }
+
+    // Pass 1 (simulating an interrupted move before source unlinks):
+    // import `sealed/` with SealMode::All (`move: false` -> hard-linked) and
+    // `writable/` + `links/` with SealMode::None (`move: false`).
+    for (sub, seal) in [
+        ("sealed", SealMode::All),
+        ("writable", SealMode::None),
+        ("links", SealMode::None),
+    ] {
+        let j = c.node(1).placer.import(ImportOptions {
+            src: src_dir.join(sub),
+            dst: format!("/retry-dst/{sub}"),
+            r#move: false,
+            seal,
+            copy: false,
+        });
+        c.eventually("pass 1 import finished", Duration::from_secs(15), |c| {
+            c.node(1)
+                .placer
+                .import_progress(j)
+                .is_some_and(|p| p.finished)
+        })
+        .await;
+        assert!(
+            c.node(1)
+                .placer
+                .import_progress(j)
+                .unwrap()
+                .errors
+                .is_empty()
+        );
+    }
+    c.converge().await;
+
+    // Pre-populate a conflicting file (same size, different content!) and a
+    // conflicting symlink at `/retry-dst`, plus 10 brand-new files and a
+    // `.incomplete` file in `src_dir`.
+    let dst_root = c.lookup(1, FileId::ROOT, "retry-dst").unwrap();
+    let conflict_id = write_stable_in(&c, 1, dst_root, "conflict.bin", b"cluster-version").await;
+    c.node(1)
+        .vfs
+        .symlink(dst_root, b"conflict.lnk", b"target-cluster")
+        .await
+        .unwrap();
+    c.converge().await;
+
+    std::fs::write(src_dir.join("conflict.bin"), b"local-different").unwrap();
+    std::os::unix::fs::symlink("target-local", src_dir.join("conflict.lnk")).unwrap();
+    std::fs::write(src_dir.join("partial.incomplete"), b"wip").unwrap();
+    for i in 0..10usize {
+        std::fs::write(
+            src_dir.join(format!("new-{i:02}.bin")),
+            format!("brand-new-file-{i:02}"),
+        )
+        .unwrap();
+    }
+
+    // Pass 2: retry `import --move` on the whole `src_dir` -> `/retry-dst`.
+    let h1 = HookGuard::register(c.state_dir(1));
+    h1.reset_stats();
+    let retry_job = c.node(1).placer.import(ImportOptions {
+        src: src_dir.clone(),
+        dst: "/retry-dst".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    });
+    c.eventually(
+        "retry import --move finished",
+        Duration::from_secs(20),
+        |c| c.node(1).placer.job(retry_job).is_some_and(|j| j.finished),
+    )
+    .await;
+
+    let prog = c.node(1).placer.import_progress(retry_job).unwrap();
+    let job = c.node(1).placer.job(retry_job).unwrap();
+    assert!(prog.errors.is_empty(), "retry errors: {prog:?}");
+    assert_eq!(prog.files, 10, "10 brand-new files imported: {prog:?}");
+    assert_eq!(
+        prog.skipped, 48,
+        "40 existing files + 5 existing symlinks + 2 conflicts + 1 .incomplete: {prog:?}"
+    );
+    assert!(
+        h1.stats().meta_fsyncs >= 1 && h1.stats().raft_fsyncs >= 1,
+        "retry unlink must run Sync barrier before unlinking sources: {:?}",
+        h1.stats()
+    );
+
+    // All 45 verified-identical sources and all 10 new files were unlinked,
+    // and their now-empty subdirectories were cleaned up.
+    assert!(!src_dir.join("sealed").exists());
+    assert!(!src_dir.join("writable").exists());
+    assert!(!src_dir.join("links").exists());
+    for i in 0..10usize {
+        assert!(!src_dir.join(format!("new-{i:02}.bin")).exists());
+    }
+
+    // Conflicting and `.incomplete` sources remain completely untouched.
+    assert_eq!(
+        std::fs::read(src_dir.join("conflict.bin")).unwrap(),
+        b"local-different"
+    );
+    assert_eq!(
+        std::fs::read_link(src_dir.join("conflict.lnk")).unwrap(),
+        std::path::Path::new("target-local")
+    );
+    assert_eq!(
+        std::fs::read(src_dir.join("partial.incomplete")).unwrap(),
+        b"wip"
+    );
+    assert_eq!(read_all_file(&c, 1, conflict_id).await, b"cluster-version");
+
+    // Job notes clearly report both cleaned-up retry sources and leftovers.
+    assert!(
+        job.notes
+            .iter()
+            .any(|n| n.contains("removed 45 already-imported source entries")),
+        "expected retry removal note, got {:?}",
+        job.notes
+    );
+    assert!(
+        job.notes
+            .iter()
+            .any(|n| n.contains("left 3 skipped source entries")),
+        "expected remaining skipped sources note, got {:?}",
+        job.notes
+    );
+}
+
+/// Regression test for #1606 (shared-inode aliasing on import) covering BOTH:
+/// - Reflink-capable filesystem (btrfs `/tmp`):
+///   - `a` + `b` hard-linked (`st_nlink == 2`) with `import --move` -> distinct
+///     private store inodes (`ino_a != ino_b`, `nlink == 1`, `copied_bytes == 0`),
+///     and writing to `a` via VFS never mutates `b`.
+///   - Single-link `st_nlink == 1` with `import --move` -> takes fast zero-copy
+///     hard-link path (`store_ino == orig_ino`, `nlink == 1`, `copied_bytes == 0`).
+///   - Unsealed non-`--move` (`move: false, seal: None`) -> reflinks so store
+///     object does not share an inode with the retained source.
+/// - Real non-reflink filesystem (`/dev/shm` `tmpfs` via `add_disk`):
+///   - 1 GiB sparse file with external `st_nlink == 2` -> keeps hard link with
+///     `copied_bytes == 0` and emits warning (never silently full-copies!).
+///   - Duplicate `a` + `b` in the same import -> copies the second file to a
+///     distinct inode (`ino_a != ino_b`, `nlink == 1`, reports copied bytes)
+///     and mutating `a` never mutates `b`.
+///   - Free-space check BEFORE copying refuses duplicate copy cleanly with
+///     `copied_bytes == 0` when `free < size`.
+///   - Re-importing a file whose inode already belongs to a store object ->
+///     detects existing store inode, checks free space, and copies to a distinct
+///     store inode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_stores() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
+
+    let c = TestCluster::start(3).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let run_imp = |opts: ImportOptions| {
+        let placer = c.node(1).placer.clone();
+        async move {
+            let id = placer.import(opts);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if placer.job(id).is_some_and(|j| j.finished) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "import job {id} timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            (placer.import_progress(id).unwrap(), placer.job(id).unwrap())
+        }
+    };
+
+    // --- Part A: Reflink-capable filesystem (btrfs `/tmp`) ---
+    // A1: hard-linked `a.bin` and `b.bin` (`st_nlink == 2`) with `import --move`.
+    let tmp = tempfile::tempdir().unwrap();
+    let dup_dir = tmp.path().join("dup-move");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    let orig_bytes = b"shared-inode-original-payload-0123456789";
+    std::fs::write(dup_dir.join("a.bin"), orig_bytes).unwrap();
+    std::fs::hard_link(dup_dir.join("a.bin"), dup_dir.join("b.bin")).unwrap();
+    assert_eq!(std::fs::metadata(dup_dir.join("a.bin")).unwrap().nlink(), 2);
+
+    let (prog, _) = run_imp(ImportOptions {
+        src: dup_dir.clone(),
+        dst: "/iso-dup".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(prog.errors.is_empty(), "{prog:?}");
+    assert_eq!(prog.files, 2);
+    assert_eq!(
+        prog.copied_bytes, 0,
+        "reflink FS must CoW-clone shared inodes without copying"
+    );
+    assert!(!dup_dir.exists());
+
+    let iso_dir = c.lookup(1, FileId::ROOT, "iso-dup").unwrap();
+    let fa = c.lookup(1, iso_dir, "a.bin").unwrap();
+    let fb = c.lookup(1, iso_dir, "b.bin").unwrap();
+    let ka = ObjectKey::new(fa, c.attr(1, fa).unwrap().generation);
+    let kb = ObjectKey::new(fb, c.attr(1, fb).unwrap().generation);
+    let ma = std::fs::symlink_metadata(store1.path(ka)).unwrap();
+    let mb = std::fs::symlink_metadata(store1.path(kb)).unwrap();
+    assert_ne!(
+        ma.ino(),
+        mb.ino(),
+        "a.bin and b.bin must own distinct store inodes"
+    );
+    assert_eq!(ma.nlink(), 1);
+    assert_eq!(mb.nlink(), 1);
+
+    // Mutate `a.bin` in place via VFS (non-truncating WRONLY -> AcquireOwner -> rekey -> open_write).
+    {
+        let v = &c.node(1).vfs;
+        let (fh, _) = v.open(fa, oflags::WRONLY).await.unwrap();
+        v.write(fh, 0, b"MUTATED-A!!".to_vec()).await.unwrap();
+        v.release(fh, None).await;
+    }
+    c.eventually("a.bin finalized", Duration::from_secs(10), |c| {
+        c.attr(1, fa)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+    assert!(read_all_file(&c, 1, fa).await.starts_with(b"MUTATED-A!!"));
+    assert_eq!(
+        read_all_file(&c, 1, fb).await,
+        orig_bytes,
+        "writing to a.bin must NEVER mutate b.bin"
+    );
+
+    // A2: single-link (`st_nlink == 1`) with `import --move` stays zero-copy hard-link.
+    let single_dir = tmp.path().join("single-move");
+    std::fs::create_dir_all(&single_dir).unwrap();
+    std::fs::write(single_dir.join("solo.bin"), b"fast-hardlink-path").unwrap();
+    let solo_orig_ino = std::fs::metadata(single_dir.join("solo.bin"))
+        .unwrap()
+        .ino();
+    let (prog, _) = run_imp(ImportOptions {
+        src: single_dir.clone(),
+        dst: "/iso-single".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(prog.errors.is_empty(), "{prog:?}");
+    assert_eq!(prog.files, 1);
+    assert_eq!(prog.copied_bytes, 0);
+    let single_dst = c.lookup(1, FileId::ROOT, "iso-single").unwrap();
+    let f_solo = c.lookup(1, single_dst, "solo.bin").unwrap();
+    let k_solo = ObjectKey::new(f_solo, c.attr(1, f_solo).unwrap().generation);
+    let m_solo = std::fs::symlink_metadata(store1.path(k_solo)).unwrap();
+    assert_eq!(
+        m_solo.ino(),
+        solo_orig_ino,
+        "single-link --move must keep fast hard-link path"
+    );
+    assert_eq!(m_solo.nlink(), 1);
+
+    // A3: unsealed non-`--move` (`move: false, seal: None`) reflinks on btrfs
+    // so the store object does not share an inode with the retained source.
+    let keep_dir = tmp.path().join("keep-src");
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    let keep_src_file = keep_dir.join("writable.bin");
+    std::fs::write(&keep_src_file, b"source-before-edit").unwrap();
+    let keep_orig_ino = std::fs::metadata(&keep_src_file).unwrap().ino();
+    let (prog, _) = run_imp(ImportOptions {
+        src: keep_dir.clone(),
+        dst: "/iso-keep".into(),
+        r#move: false,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(prog.errors.is_empty(), "{prog:?}");
+    assert_eq!(prog.files, 1);
+    assert_eq!(prog.copied_bytes, 0);
+    let keep_dst = c.lookup(1, FileId::ROOT, "iso-keep").unwrap();
+    let f_keep = c.lookup(1, keep_dst, "writable.bin").unwrap();
+    let k_keep = ObjectKey::new(f_keep, c.attr(1, f_keep).unwrap().generation);
+    let m_keep = std::fs::symlink_metadata(store1.path(k_keep)).unwrap();
+    assert_ne!(
+        m_keep.ino(),
+        keep_orig_ino,
+        "unsealed non---move on reflink FS must not share inode with retained source"
+    );
+    assert_eq!(m_keep.nlink(), 1);
+    assert_eq!(std::fs::metadata(&keep_src_file).unwrap().nlink(), 1);
+    // Editing the retained source on disk leaves SparkNest's copy intact.
+    std::fs::write(&keep_src_file, b"source-MODIFIED!!").unwrap();
+    assert_eq!(read_all_file(&c, 1, f_keep).await, b"source-before-edit");
+
+    // --- Part B: Real non-reflink filesystem (`/dev/shm` tmpfs via `add_disk`) ---
+    let Ok(shm_base) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped Part B: /dev/shm not available");
+        return;
+    };
+    let shm_disk_dir = shm_base.path().join("disk");
+    std::fs::create_dir_all(&shm_disk_dir).unwrap();
+    let shm_store_id = c
+        .node(1)
+        .placer
+        .add_disk("n1", shm_disk_dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let shm_store = c.node(1).data.store_for(shm_store_id).unwrap();
+
+    // B1: 1 GiB sparse file with external `st_nlink == 2` on non-reflink tmpfs.
+    // Must NOT silently full-copy 1 GiB: keeps hard link and emits a warning.
+    let b1_src = shm_base.path().join("b1-src");
+    let b1_ext = shm_base.path().join("b1-outside");
+    std::fs::create_dir_all(&b1_src).unwrap();
+    std::fs::create_dir_all(&b1_ext).unwrap();
+    let big_path = b1_src.join("big-1gib.bin");
+    {
+        let mut f = std::fs::File::create(&big_path).unwrap();
+        f.write_all(b"HEADER-1GIB").unwrap();
+        f.seek(SeekFrom::Start((1u64 << 30) - 16)).unwrap();
+        f.write_all(b"TRAILER-1GIB----").unwrap();
+        f.set_len(1u64 << 30).unwrap();
+    }
+    let big_ext_path = b1_ext.join("big-1gib-ext.bin");
+    std::fs::hard_link(&big_path, &big_ext_path).unwrap();
+    let big_orig_ino = std::fs::metadata(&big_path).unwrap().ino();
+    assert_eq!(std::fs::metadata(&big_path).unwrap().nlink(), 2);
+
+    let (prog, job) = run_imp(ImportOptions {
+        src: b1_src.clone(),
+        dst: "/shm-b1".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(prog.errors.is_empty(), "{prog:?}");
+    assert_eq!(prog.files, 1);
+    assert_eq!(
+        prog.copied_bytes, 0,
+        "external nlink==2 on non-reflink FS must NOT silently copy 1 GiB"
+    );
+    assert!(
+        job.notes
+            .iter()
+            .any(|n| n.contains("external hard links") && n.contains("non-reflink")),
+        "expected external hard-link warning note, got {:?}",
+        job.notes
+    );
+    let b1_dst = c.lookup(1, FileId::ROOT, "shm-b1").unwrap();
+    let f_big = c.lookup(1, b1_dst, "big-1gib.bin").unwrap();
+    let k_big = ObjectKey::new(f_big, c.attr(1, f_big).unwrap().generation);
+    let m_big = std::fs::symlink_metadata(shm_store.path(k_big)).unwrap();
+    assert_eq!(m_big.ino(), big_orig_ino);
+    assert_eq!(m_big.len(), 1u64 << 30);
+    assert_eq!(m_big.nlink(), 2);
+    assert!(!b1_src.exists());
+    assert!(big_ext_path.exists());
+
+    // B2: duplicate `a.bin` + `b.bin` in the same import on non-reflink tmpfs.
+    // Second link MUST copy to a distinct store inode and report copied bytes.
+    let b2_src = shm_base.path().join("b2-src");
+    std::fs::create_dir_all(&b2_src).unwrap();
+    let payload_64k = vec![0x42u8; 64 << 10];
+    std::fs::write(b2_src.join("a.bin"), &payload_64k).unwrap();
+    std::fs::hard_link(b2_src.join("a.bin"), b2_src.join("b.bin")).unwrap();
+
+    let (prog, job) = run_imp(ImportOptions {
+        src: b2_src.clone(),
+        dst: "/shm-b2".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(prog.errors.is_empty(), "{prog:?}");
+    assert_eq!(prog.files, 2);
+    assert_eq!(
+        prog.copied_bytes,
+        payload_64k.len() as u64,
+        "duplicate in-import inode on non-reflink FS must copy second file"
+    );
+    assert!(
+        job.notes
+            .iter()
+            .any(|n| n.contains("65536 bytes") && n.contains("shared-inode")),
+        "expected copied bytes note, got {:?}",
+        job.notes
+    );
+    let b2_dst = c.lookup(1, FileId::ROOT, "shm-b2").unwrap();
+    let fa2 = c.lookup(1, b2_dst, "a.bin").unwrap();
+    let fb2 = c.lookup(1, b2_dst, "b.bin").unwrap();
+    let ka2 = ObjectKey::new(fa2, c.attr(1, fa2).unwrap().generation);
+    let kb2 = ObjectKey::new(fb2, c.attr(1, fb2).unwrap().generation);
+    let ma2 = std::fs::symlink_metadata(shm_store.path(ka2)).unwrap();
+    let mb2 = std::fs::symlink_metadata(shm_store.path(kb2)).unwrap();
+    assert_ne!(
+        ma2.ino(),
+        mb2.ino(),
+        "non-reflink duplicate import must assign distinct store inodes"
+    );
+    assert_eq!(ma2.nlink(), 1);
+    assert_eq!(mb2.nlink(), 1);
+    // Overwriting `a`'s store object on disk proves zero inode sharing with `b`.
+    {
+        let mut f = shm_store.open_write(ka2).unwrap();
+        f.write_all(b"CORRUPT-A").unwrap();
+    }
+    assert_eq!(read_all_file(&c, 1, fb2).await, payload_64k);
+
+    // B3: free-space check BEFORE copying refuses duplicate copy cleanly.
+    let b3_src = shm_base.path().join("b3-src");
+    std::fs::create_dir_all(&b3_src).unwrap();
+    let payload_1m = vec![0x7au8; 1 << 20];
+    std::fs::write(b3_src.join("x.bin"), &payload_1m).unwrap();
+    std::fs::hard_link(b3_src.join("x.bin"), b3_src.join("y.bin")).unwrap();
+    shm_store.set_free(Some(4096));
+    let (prog, _) = run_imp(ImportOptions {
+        src: b3_src.clone(),
+        dst: "/shm-b3".into(),
+        r#move: true,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    shm_store.set_free(None);
+    assert_eq!(prog.files, 1, "first link succeeds: {prog:?}");
+    assert_eq!(
+        prog.errors.len(),
+        1,
+        "second link must fail free-space check before copying: {prog:?}"
+    );
+    assert_eq!(
+        prog.copied_bytes, 0,
+        "must fail free-space check BEFORE writing any copied bytes"
+    );
+    assert!(
+        b3_src.join("x.bin").exists() || b3_src.join("y.bin").exists(),
+        "un-imported duplicate source must remain intact on disk"
+    );
+
+    // B4: re-importing a file whose inode ALREADY belongs to a store object on
+    // non-reflink tmpfs copies it to a distinct inode instead of aliasing two
+    // store objects together.
+    let b4_src = shm_base.path().join("b4-src");
+    std::fs::create_dir_all(&b4_src).unwrap();
+    let payload_32k = vec![0x33u8; 32 << 10];
+    std::fs::write(b4_src.join("model.bin"), &payload_32k).unwrap();
+    let (p1, _) = run_imp(ImportOptions {
+        src: b4_src.clone(),
+        dst: "/shm-b4-first".into(),
+        r#move: false,
+        seal: SealMode::All,
+        copy: false,
+    })
+    .await;
+    assert!(p1.errors.is_empty(), "{p1:?}");
+    assert_eq!(p1.copied_bytes, 0);
+    assert_eq!(
+        std::fs::metadata(b4_src.join("model.bin")).unwrap().nlink(),
+        2
+    );
+
+    let (p2, job2) = run_imp(ImportOptions {
+        src: b4_src.clone(),
+        dst: "/shm-b4-second".into(),
+        r#move: false,
+        seal: SealMode::None,
+        copy: false,
+    })
+    .await;
+    assert!(p2.errors.is_empty(), "{p2:?}");
+    assert_eq!(p2.files, 1);
+    assert_eq!(
+        p2.copied_bytes,
+        payload_32k.len() as u64,
+        "re-importing an inode already in the store must copy on non-reflink FS"
+    );
+    assert!(
+        job2.notes
+            .iter()
+            .any(|n| n.contains("32768 bytes") && n.contains("shared-inode")),
+        "expected copied bytes note, got {:?}",
+        job2.notes
+    );
+    let d1 = c.lookup(1, FileId::ROOT, "shm-b4-first").unwrap();
+    let d2 = c.lookup(1, FileId::ROOT, "shm-b4-second").unwrap();
+    let f1 = c.lookup(1, d1, "model.bin").unwrap();
+    let f2 = c.lookup(1, d2, "model.bin").unwrap();
+    let k1 = ObjectKey::new(f1, c.attr(1, f1).unwrap().generation);
+    let k2 = ObjectKey::new(f2, c.attr(1, f2).unwrap().generation);
+    assert_ne!(
+        std::fs::symlink_metadata(shm_store.path(k1)).unwrap().ino(),
+        std::fs::symlink_metadata(shm_store.path(k2)).unwrap().ino(),
+        "second store object must own a distinct inode from first store object"
+    );
+}
+
+/// Zero-FUSE local NVMe benchmark for 5,000 clean 4 KiB files (`--move` and
+/// non-`--move`, comparing sealed hard-link and unsealed reflink):
+/// `cargo test -p nest-testkit --test wal_checkpoint_setting bench_import_5000_clean_4k_files -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn bench_import_5000_clean_4k_files() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let c = TestCluster::start(3).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let make_clean_5000 = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let data = vec![0x5au8; 4096];
+        for i in 0..5_000usize {
+            let p = dir.join(format!("f-{i:05}.bin"));
+            let mut f = std::fs::File::create(&p).unwrap();
+            f.write_all(&data).unwrap();
+        }
+        // Flush filesystem so all 5,000 source files are clean on disk before timing.
+        let df = std::fs::File::open(dir).unwrap();
+        unsafe {
+            libc::syncfs(df.as_raw_fd());
+        }
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (label, mv, seal) in [
+        (
+            "import --move (5,000 clean 4 KiB, hard-link)",
+            true,
+            SealMode::Auto,
+        ),
+        (
+            "import non---move sealed (5,000 clean 4 KiB, hard-link)",
+            false,
+            SealMode::All,
+        ),
+        (
+            "import non---move unsealed (5,000 clean 4 KiB, reflink)",
+            false,
+            SealMode::Auto,
+        ),
+    ] {
+        let dir = tmp.path().join(format!(
+            "src-{}-{:?}",
+            if mv { "move" } else { "keep" },
+            seal
+        ));
+        make_clean_5000(&dir);
+        let t0 = std::time::Instant::now();
+        let job = c.node(1).placer.import(ImportOptions {
+            src: dir.clone(),
+            dst: format!("/bench-{}-{:?}", if mv { "move" } else { "keep" }, seal),
+            r#move: mv,
+            seal,
+            copy: false,
+        });
+        c.eventually("bench import done", Duration::from_secs(120), |c| {
+            c.node(1).placer.job(job).is_some_and(|j| j.finished)
+        })
+        .await;
+        let secs = t0.elapsed().as_secs_f64();
+        let prog = c.node(1).placer.import_progress(job).unwrap();
+        assert!(prog.errors.is_empty(), "{label}: {:?}", prog.errors);
+        assert_eq!(prog.files, 5_000, "{label}: {prog:?}");
+        eprintln!(
+            "BENCH {label}: {secs:.3} s (files={}, copied_bytes={})",
+            prog.files, prog.copied_bytes
+        );
+    }
+}

@@ -143,6 +143,9 @@ fn scan(dir: &std::path::Path) -> (u64, u64) {
 const BATCH: usize = 256;
 /// Flush a batch of copies once this many bytes are waiting.
 const COPY_BATCH_BYTES: u64 = 4 << 30;
+/// Maximum concurrent `fsync` workers per import batch (bounded so NVMe
+/// bandwidth/queues are not starved for concurrent RDMA reads).
+const IMPORT_FSYNC_THREADS: usize = 24;
 
 /// Files under `blobs/` that are not content: the shared-blob layout's
 /// `.refs` hints and marker, which huggingface_hub rewrites in place.
@@ -185,6 +188,180 @@ struct Pending {
     size: u64,
     mtime: Timestamp,
     seal: bool,
+    dev_ino: (u64, u64),
+    nlink: u64,
+    already_seen_inode: bool,
+}
+
+#[derive(Default)]
+struct ImportSummaryStats {
+    /// Already-existing destination entries verified identical and removed on
+    /// an `import --move` retry.
+    retry_unlinked: u64,
+    /// Skipped `--move` source entries left behind (destination differed, had
+    /// no local live replica to verify, or entry type was skipped).
+    skipped_sources_left: u64,
+    /// Shared-inode files copied to separate store objects on a non-reflink
+    /// store (duplicate inode in this import or already a store object).
+    alias_copied_files: u64,
+    alias_copied_bytes: u64,
+    /// Files with external hard links (`st_nlink > 1`, unseen and not in any
+    /// store) kept as hard links on a non-reflink store.
+    external_shared_links: u64,
+}
+
+impl ImportSummaryStats {
+    fn emit_notes(&self, mv: bool, src: Option<&Path>, notes: Option<&Arc<Mutex<Vec<String>>>>) {
+        let push = |warn: bool, msg: String| {
+            if warn {
+                tracing::warn!("{msg}");
+            } else {
+                tracing::info!("{msg}");
+            }
+            if let Some(notes) = notes {
+                notes.lock().push(msg);
+            }
+        };
+        if mv && self.retry_unlinked > 0 {
+            let noun = if self.retry_unlinked == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            push(
+                false,
+                format!(
+                    "removed {} already-imported source {noun} verified identical to destination",
+                    self.retry_unlinked
+                ),
+            );
+        }
+        if mv && self.skipped_sources_left > 0 {
+            let noun = if self.skipped_sources_left == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            let where_str = src
+                .map(|p| format!(" in {}", p.display()))
+                .unwrap_or_default();
+            push(
+                true,
+                format!(
+                    "left {} skipped source {noun}{where_str} (destination already existed with different content or entry type was skipped)",
+                    self.skipped_sources_left
+                ),
+            );
+        }
+        if self.alias_copied_files > 0 {
+            let noun = if self.alias_copied_files == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            push(
+                false,
+                format!(
+                    "copied {} shared-inode {noun} ({} bytes) to separate store objects on non-reflink store",
+                    self.alias_copied_files, self.alias_copied_bytes
+                ),
+            );
+        }
+        if self.external_shared_links > 0 {
+            let noun = if self.external_shared_links == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            push(
+                true,
+                format!(
+                    "warning: kept hard link for {} {noun} with external hard links (st_nlink > 1) on non-reflink store; editing an external link will affect the stored copy",
+                    self.external_shared_links
+                ),
+            );
+        }
+    }
+}
+
+/// Lazily-scanned `(st_dev, d_ino)` inventory of existing objects in a local
+/// store, populated at most once per store root AND ONLY when an import
+/// encounters an unseen `st_nlink > 1` source file on a filesystem that does
+/// not support reflinks (so btrfs/XFS and `st_nlink == 1` imports pay zero
+/// scan cost).
+#[derive(Default)]
+struct StoreInodeCache {
+    by_root: HashMap<PathBuf, (u64, Option<HashSet<u64>>)>,
+}
+
+impl StoreInodeCache {
+    fn contains_inode(&mut self, store: &nest_store::ObjectStore, dev: u64, ino: u64) -> bool {
+        let root = store.root();
+        let objects = root.join("objects");
+        let entry = self.by_root.entry(root.to_path_buf()).or_insert_with(|| {
+            let store_dev = std::fs::symlink_metadata(&objects)
+                .map(|m| m.dev())
+                .unwrap_or(0);
+            (store_dev, None)
+        });
+        if entry.0 == 0 || entry.0 != dev {
+            return false;
+        }
+        let inos = entry.1.get_or_insert_with(|| {
+            let mut set = HashSet::new();
+            scan_store_object_inos(&objects, &mut set);
+            set
+        });
+        inos.contains(&ino)
+    }
+}
+
+fn scan_store_object_inos(objects_dir: &Path, out: &mut HashSet<u64>) {
+    use std::os::unix::fs::DirEntryExt;
+    for shard in 0..=255u8 {
+        let dir = objects_dir.join(format!("{shard:02x}"));
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            out.insert(entry.ino());
+        }
+    }
+}
+
+/// Run `f` across `items` using at most `max_threads` scoped worker threads
+/// (running inline without spawning when `items.len() <= 1`), preserving exact
+/// per-item error attribution.
+fn parallel_run<T: Sync, E: Send>(
+    items: &[T],
+    max_threads: usize,
+    f: impl Fn(&T) -> Result<(), E> + Sync,
+) -> Vec<Option<E>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = items.len().min(max_threads.max(1));
+    if workers == 1 {
+        return items.iter().map(|it| f(it).err()).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let errs: Vec<Mutex<Option<E>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    if let Err(e) = f(&items[idx]) {
+                        *errs[idx].lock() = Some(e);
+                    }
+                }
+            });
+        }
+    });
+    errs.into_iter().map(|m| m.into_inner()).collect()
 }
 
 /// Source entry already committed into the namespace (symlink, adopted blob, or
@@ -1013,6 +1190,16 @@ pub async fn run_with_mountpoint(
     mountpoint: Option<&str>,
     progress: Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
+    run_with_notes(vfs, opts, mountpoint, progress, Arc::default()).await
+}
+
+pub async fn run_with_notes(
+    vfs: Arc<Vfs>,
+    opts: ImportOptions,
+    mountpoint: Option<&str>,
+    progress: Arc<Mutex<ImportProgress>>,
+    notes: Arc<Mutex<Vec<String>>>,
+) -> NestResult<()> {
     let ctx = if opts.r#move {
         let roots = protected_roots(&vfs, mountpoint);
         let check_src = opts.src.clone();
@@ -1068,7 +1255,7 @@ pub async fn run_with_mountpoint(
         .await
         .map_err(|e| NestError::Io(e.to_string()))??
     };
-    run_checked(vfs, ctx, opts, progress).await
+    run_checked(vfs, ctx, opts, progress, Some(notes)).await
 }
 
 /// Internal import used exclusively by `Node::mount_with_rescue` (ADR-027) to
@@ -1130,7 +1317,7 @@ pub async fn run_rescued(
     })
     .await
     .map_err(|e| NestError::Io(e.to_string()))??;
-    run_checked(vfs, ctx, opts, progress).await
+    run_checked(vfs, ctx, opts, progress, None).await
 }
 
 struct QueuedDir {
@@ -1140,11 +1327,167 @@ struct QueuedDir {
     in_blobs: bool,
 }
 
+fn existing_symlink_matches(
+    vfs: &Vfs,
+    parent: FileId,
+    name: &[u8],
+    expect_target: &[u8],
+) -> NestResult<bool> {
+    vfs.data()
+        .with_reader(|c| {
+            let Some(id) = query::lookup(c, parent, name)? else {
+                return Ok(false);
+            };
+            Ok(query::readlink(c, id)?.as_deref() == Some(expect_target))
+        })
+        .map_err(sql)
+}
+
+fn read_full_or_eof(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn files_equal_at(
+    anchored: &AnchoredFile,
+    display_src: &Path,
+    obj_path: &Path,
+    expect_size: u64,
+) -> NestResult<bool> {
+    let mut src_file = match open_anchored_regular(anchored, display_src) {
+        Ok(f) => f,
+        Err(_) => return Ok(false),
+    };
+    let Ok(st) = fstat_fd(src_file.as_raw_fd()) else {
+        return Ok(false);
+    };
+    if st.st_size.max(0) as u64 != expect_size {
+        return Ok(false);
+    }
+    let Ok(mut obj_file) = std::fs::File::open(obj_path) else {
+        return Ok(false);
+    };
+    let mut a = vec![0u8; 64 << 10];
+    let mut b = vec![0u8; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let na = match read_full_or_eof(&mut src_file, &mut a) {
+            Ok(n) => n,
+            Err(_) => return Ok(false),
+        };
+        let nb = match read_full_or_eof(&mut obj_file, &mut b) {
+            Ok(n) => n,
+            Err(_) => return Ok(false),
+        };
+        if na != nb || a[..na] != b[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(total == expect_size);
+        }
+        total += na as u64;
+    }
+}
+
+/// Confirm whether an already-existing regular file `existing` in the
+/// namespace matches the local source entry `(anchored, size)`:
+/// - `existing` must be `Regular`, `GenState::Stable`, with matching size and
+///   a live replica on this host (or `archive`).
+/// - Returns `Ok(true)` if the local store object is either the exact same
+///   `(st_dev, st_ino)` inode (fast O(1) proof for hard-linked retries) OR
+///   byte-for-byte identical to the anchored source file (reflinked/copied
+///   retries). Never returns true for unverified or differing user data.
+async fn verify_existing_regular_matches(
+    vfs: &Vfs,
+    existing: FileId,
+    anchored: &AnchoredFile,
+    display_src: &Path,
+    size: u64,
+    archive: Option<&Arc<Archive>>,
+) -> NestResult<bool> {
+    let me = vfs.data().id();
+    let (attr, replicas) = vfs
+        .data()
+        .with_reader(|c| Ok((query::getattr(c, existing)?, query::replicas(c, existing)?)))
+        .map_err(sql)?;
+    let Some(attr) = attr else {
+        return Ok(false);
+    };
+    if attr.kind != FileKind::Regular
+        || attr.gen_state != nest_types::GenState::Stable
+        || attr.size != size
+    {
+        return Ok(false);
+    }
+    let key = ObjectKey::new(existing, attr.generation);
+    let candidate_stores: Vec<Arc<nest_store::ObjectStore>> = match archive {
+        Some(a) => {
+            let live = replicas.iter().any(|r| {
+                r.generation == attr.generation
+                    && r.state == nest_types::ReplicaState::Live
+                    && r.store == a.id
+            });
+            if live {
+                vec![a.store.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        None => {
+            let d = vfs.data();
+            replicas
+                .iter()
+                .filter(|r| {
+                    r.generation == attr.generation
+                        && r.state == nest_types::ReplicaState::Live
+                        && r.store.host() == Some(me)
+                })
+                .filter_map(|r| d.store_for(r.store))
+                .collect()
+        }
+    };
+    if candidate_stores.is_empty() {
+        return Ok(false);
+    }
+    let anchored = anchored.clone();
+    let display_src = display_src.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for st in candidate_stores {
+            let obj_path = st.path(key);
+            let Ok(obj_md) = std::fs::symlink_metadata(&obj_path) else {
+                continue;
+            };
+            if !obj_md.file_type().is_file() || obj_md.len() != size {
+                continue;
+            }
+            if (obj_md.dev(), obj_md.ino()) == (anchored.dev, anchored.ino) {
+                return Ok(true);
+            }
+            if files_equal_at(&anchored, &display_src, &obj_path, size)? {
+                return Ok(true);
+            }
+        }
+        Ok::<_, NestError>(false)
+    })
+    .await
+    .map_err(|e| NestError::Io(e.to_string()))?
+}
+
 async fn run_checked(
     vfs: Arc<Vfs>,
     ctx: RunContext,
     opts: ImportOptions,
     progress: Arc<Mutex<ImportProgress>>,
+    notes: Option<Arc<Mutex<Vec<String>>>>,
 ) -> NestResult<()> {
     let RunContext {
         src,
@@ -1187,6 +1530,9 @@ async fn run_checked(
     let mut pending: Vec<Pending> = Vec::new();
     let mut deferred_unlinks: Vec<DeferredUnlink> = Vec::new();
     let mut child_dirs_seen: Vec<(PathBuf, Vec<DirHop>)> = Vec::new();
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let store_inodes = Arc::new(Mutex::new(StoreInodeCache::default()));
+    let mut summary = ImportSummaryStats::default();
     // Tracks whether a `sync_metadata()` barrier has completed after the most
     // recent directory/symlink/adopt/import metadata commit, avoiding a
     // redundant barrier before rmdir while still syncing empty-dir moves.
@@ -1286,9 +1632,12 @@ async fn run_checked(
                 let target = tokio::task::spawn_blocking(move || readlink_at(&p_fd, &n_c))
                     .await
                     .map_err(|e| NestError::Io(e.to_string()))?;
-                let r = match target {
-                    Ok(t) => vfs.symlink(item.id, &name, &t).await,
-                    Err(err) => Err(NestError::Io(err.to_string())),
+                let (r, target_bytes) = match target {
+                    Ok(t) => {
+                        let r = vfs.symlink(item.id, &name, &t).await;
+                        (r, Some(t))
+                    }
+                    Err(err) => (Err(NestError::Io(err.to_string())), None),
                 };
                 match r {
                     Ok(_) => {
@@ -1310,10 +1659,14 @@ async fn run_checked(
                                     &vfs,
                                     &mut pending,
                                     &mut deferred_unlinks,
-                                    opts.r#move,
-                                    opts.copy,
-                                    None,
+                                    FlushOpts {
+                                        mv: opts.r#move,
+                                        copy: opts.copy,
+                                        archive: None,
+                                        store_inodes: &store_inodes,
+                                    },
                                     &progress,
+                                    &mut summary,
                                 )
                                 .await?
                             {
@@ -1321,7 +1674,48 @@ async fn run_checked(
                             }
                         }
                     }
-                    Err(NestError::Exists) => progress.lock().skipped += 1,
+                    Err(NestError::Exists) => {
+                        progress.lock().skipped += 1;
+                        if opts.r#move {
+                            let same = match target_bytes.as_deref() {
+                                Some(t) => existing_symlink_matches(&vfs, item.id, &name, t)?,
+                                None => false,
+                            };
+                            if same {
+                                summary.retry_unlinked += 1;
+                                deferred_unlinks.push(DeferredUnlink {
+                                    path,
+                                    anchored: Some(AnchoredFile {
+                                        dir: dir_fd.clone(),
+                                        name: name_c,
+                                        dev: edev,
+                                        ino: eino,
+                                    }),
+                                    mode_type: libc::S_IFLNK,
+                                });
+                                if full(&pending, deferred_unlinks.len())
+                                    && flush(
+                                        &vfs,
+                                        &mut pending,
+                                        &mut deferred_unlinks,
+                                        FlushOpts {
+                                            mv: opts.r#move,
+                                            copy: opts.copy,
+                                            archive: None,
+                                            store_inodes: &store_inodes,
+                                        },
+                                        &progress,
+                                        &mut summary,
+                                    )
+                                    .await?
+                                {
+                                    synced_since_last_walk_meta = true;
+                                }
+                            } else {
+                                summary.skipped_sources_left += 1;
+                            }
+                        }
+                    }
                     Err(err) => progress
                         .lock()
                         .errors
@@ -1330,17 +1724,28 @@ async fn run_checked(
             } else if ftype == libc::S_IFREG {
                 if name.ends_with(b".incomplete") || name.ends_with(b".lock") {
                     progress.lock().skipped += 1; // interrupted downloads, stale locks
+                    if opts.r#move {
+                        summary.skipped_sources_left += 1;
+                    }
                     continue;
                 }
                 let size = st.st_size.max(0) as u64;
+                #[allow(clippy::unnecessary_cast)]
+                let nlink = st.st_nlink as u64;
+                let anchored = AnchoredFile {
+                    dir: dir_fd.clone(),
+                    name: name_c.clone(),
+                    dev: edev,
+                    ino: eino,
+                };
                 // Content-addressed blobs (named by their hash) that the
                 // namespace already has: adopt this file as a local copy.
                 let blob = item.in_blobs && !mutable_blob_sidecar(&name);
+                let existing = vfs
+                    .data()
+                    .with_reader(|c| query::lookup(c, item.id, &name))
+                    .map_err(sql)?;
                 if blob {
-                    let existing = vfs
-                        .data()
-                        .with_reader(|c| query::lookup(c, item.id, &name))
-                        .map_err(sql)?;
                     if let Some(file) = existing {
                         let r = match stored_blob(&vfs, item.id, file) {
                             Ok(file) => {
@@ -1358,6 +1763,7 @@ async fn run_checked(
                         match r {
                             Ok(adopted) => {
                                 synced_since_last_walk_meta = false;
+                                seen_inodes.insert((edev, eino));
                                 {
                                     let mut p = progress.lock();
                                     if adopted {
@@ -1370,12 +1776,7 @@ async fn run_checked(
                                 if opts.r#move {
                                     deferred_unlinks.push(DeferredUnlink {
                                         path,
-                                        anchored: Some(AnchoredFile {
-                                            dir: dir_fd.clone(),
-                                            name: name_c,
-                                            dev: edev,
-                                            ino: eino,
-                                        }),
+                                        anchored: Some(anchored),
                                         mode_type: libc::S_IFREG,
                                     });
                                     if full(&pending, deferred_unlinks.len())
@@ -1383,10 +1784,14 @@ async fn run_checked(
                                             &vfs,
                                             &mut pending,
                                             &mut deferred_unlinks,
-                                            opts.r#move,
-                                            opts.copy,
-                                            None,
+                                            FlushOpts {
+                                                mv: opts.r#move,
+                                                copy: opts.copy,
+                                                archive: None,
+                                                store_inodes: &store_inodes,
+                                            },
                                             &progress,
+                                            &mut summary,
                                         )
                                         .await?
                                     {
@@ -1401,19 +1806,58 @@ async fn run_checked(
                         }
                         continue;
                     }
+                } else if let Some(existing_id) = existing {
+                    progress.lock().skipped += 1;
+                    if opts.r#move {
+                        if verify_existing_regular_matches(
+                            &vfs,
+                            existing_id,
+                            &anchored,
+                            &path,
+                            size,
+                            None,
+                        )
+                        .await?
+                        {
+                            seen_inodes.insert((edev, eino));
+                            summary.retry_unlinked += 1;
+                            deferred_unlinks.push(DeferredUnlink {
+                                path,
+                                anchored: Some(anchored),
+                                mode_type: libc::S_IFREG,
+                            });
+                            if full(&pending, deferred_unlinks.len())
+                                && flush(
+                                    &vfs,
+                                    &mut pending,
+                                    &mut deferred_unlinks,
+                                    FlushOpts {
+                                        mv: opts.r#move,
+                                        copy: opts.copy,
+                                        archive: None,
+                                        store_inodes: &store_inodes,
+                                    },
+                                    &progress,
+                                    &mut summary,
+                                )
+                                .await?
+                            {
+                                synced_since_last_walk_meta = true;
+                            }
+                        } else {
+                            summary.skipped_sources_left += 1;
+                        }
+                    }
+                    continue;
                 }
                 #[allow(clippy::unnecessary_cast)]
                 let perm = (st.st_mode as u32) & 0o7777;
                 #[allow(clippy::unnecessary_cast)]
                 let mtime = Timestamp(st.st_mtime as i64 * 1_000_000_000 + st.st_mtime_nsec as i64);
+                let already_seen_inode = !seen_inodes.insert((edev, eino));
                 pending.push(Pending {
                     src: path,
-                    anchored: Some(AnchoredFile {
-                        dir: dir_fd.clone(),
-                        name: name_c,
-                        dev: edev,
-                        ino: eino,
-                    }),
+                    anchored: Some(anchored),
                     parent: item.id,
                     name,
                     perm,
@@ -1424,16 +1868,23 @@ async fn run_checked(
                         SealMode::Blobs => blob,
                         _ => false,
                     },
+                    dev_ino: (edev, eino),
+                    nlink,
+                    already_seen_inode,
                 });
                 if full(&pending, deferred_unlinks.len())
                     && flush(
                         &vfs,
                         &mut pending,
                         &mut deferred_unlinks,
-                        opts.r#move,
-                        opts.copy,
-                        None,
+                        FlushOpts {
+                            mv: opts.r#move,
+                            copy: opts.copy,
+                            archive: None,
+                            store_inodes: &store_inodes,
+                        },
                         &progress,
+                        &mut summary,
                     )
                     .await?
                 {
@@ -1441,6 +1892,9 @@ async fn run_checked(
                 }
             } else {
                 progress.lock().skipped += 1;
+                if opts.r#move {
+                    summary.skipped_sources_left += 1;
+                }
             }
         }
     }
@@ -1448,16 +1902,21 @@ async fn run_checked(
         &vfs,
         &mut pending,
         &mut deferred_unlinks,
-        opts.r#move,
-        opts.copy,
-        None,
+        FlushOpts {
+            mv: opts.r#move,
+            copy: opts.copy,
+            archive: None,
+            store_inodes: &store_inodes,
+        },
         &progress,
+        &mut summary,
     )
     .await?
     {
         synced_since_last_walk_meta = true;
     }
     if progress.lock().cancelled {
+        summary.emit_notes(opts.r#move, Some(&src), notes.as_ref());
         return Err(NestError::Io(
             "cancelled; what was imported stays, the rest of the source is untouched".into(),
         ));
@@ -1471,6 +1930,7 @@ async fn run_checked(
         // Abort on tamper/identity-mismatch (`NestError::Invalid`), but ignore
         // benign I/O errors removing leftover directories after a finished move.
         child_dirs_seen.sort_by_key(|(_, chain)| std::cmp::Reverse(chain.len()));
+        let rmdir_src = src.clone();
         tokio::task::spawn_blocking(move || {
             for (path, chain) in child_dirs_seen {
                 let Some(((child_name, cdev, cino), parent_chain)) = chain.split_last() else {
@@ -1496,7 +1956,7 @@ async fn run_checked(
             drop(root_dir);
             if let Some((parent_fd, root_name, rdev, rino)) = root_parent
                 && let Err(e @ NestError::Invalid(_)) =
-                    rmdir_verified_entry(&parent_fd, &root_name, &src, rdev, rino)
+                    rmdir_verified_entry(&parent_fd, &root_name, &rmdir_src, rdev, rino)
             {
                 return Err(e);
             }
@@ -1505,6 +1965,7 @@ async fn run_checked(
         .await
         .map_err(|e| NestError::Io(e.to_string()))??;
     }
+    summary.emit_notes(opts.r#move, Some(&src), notes.as_ref());
     Ok(())
 }
 
@@ -1515,86 +1976,283 @@ fn full(pending: &[Pending], deferred_unlinks: usize) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlaceKind {
-    /// Linked or reflinked with file data/inode already fsynced; caller must
-    /// fsync the deduplicated touched object shard directory once per batch
+    /// Linked or reflinked without syncing; batch flush must fsync the object
+    /// file and then its deduplicated parent shard directory in parallel
     /// before publishing metadata.
-    NeedsDirSync,
-    /// Copied via `commit_staging` (both object file and shard dir synced).
+    NeedsSync,
+    /// Same as `NeedsSync`, and kept a hard link for an unseen external
+    /// `st_nlink > 1` file on a non-reflink store (caller records warning).
+    NeedsSyncExternalShared,
+    /// Copied via `commit_staging` (`--copy` across filesystems; object and
+    /// shard dir already synced).
     Copied,
-    /// Linked via fallback path (both object file and shard dir synced).
-    SyncedLink,
+    /// Copied via `commit_staging` to separate a shared inode on a non-reflink
+    /// store (duplicate inode in this import or already a store object; object
+    /// and shard dir already synced).
+    AliasCopied,
 }
 
-/// One file into whichever of `stores` (a host's own: primary, then its
-/// disks) can link it, else with `copy` a copy into `stores[copy_into]`.
-/// Returns the index of the store that took it and how it was placed.
-fn place_any(
-    stores: &[Arc<nest_store::ObjectStore>],
+impl PlaceKind {
+    fn needs_sync(self) -> bool {
+        matches!(self, Self::NeedsSync | Self::NeedsSyncExternalShared)
+    }
+
+    fn is_copied(self) -> bool {
+        matches!(self, Self::Copied | Self::AliasCopied)
+    }
+}
+
+struct BatchPlaceItem {
+    src: PathBuf,
+    anchored: Option<AnchoredFile>,
+    size: u64,
+    seal: bool,
+    dev_ino: (u64, u64),
+    nlink: u64,
+    already_seen_inode: bool,
+}
+
+struct PlaceEnv<'a> {
+    stores: &'a [Arc<nest_store::ObjectStore>],
+    store_devs: &'a [u64],
     copy_into: usize,
-    src: &std::path::Path,
+    mv: bool,
+    copy: bool,
+    store_inodes: &'a Mutex<StoreInodeCache>,
+    copied_by_store: &'a mut [u64],
+    progress: &'a Mutex<ImportProgress>,
+}
+
+fn check_copy_room(
+    store: &nest_store::ObjectStore,
+    bytes: u64,
+    already_copied_in_store: u64,
+) -> std::io::Result<()> {
+    let cap = store.capacity()?;
+    let need = bytes
+        .saturating_add(store.reserve())
+        .saturating_add(already_copied_in_store);
+    if cap.free < need {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
+}
+
+fn open_anchored_regular(a: &AnchoredFile, display_src: &Path) -> std::io::Result<std::fs::File> {
+    // SAFETY: `a.dir` is a valid directory fd and `a.name` is
+    // NUL-terminated; `O_NOFOLLOW` never follows symlinks.
+    let fd = unsafe {
+        libc::openat(
+            a.dir.as_raw_fd(),
+            a.name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
+    let from = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let st = fstat_fd(from.as_raw_fd())?;
+    #[allow(clippy::unnecessary_cast)]
+    let actual = (st.st_dev as u64, st.st_ino as u64);
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || actual != (a.dev, a.ino) {
+        return Err(std::io::Error::other(format!(
+            "source file {} changed during move",
+            display_src.display()
+        )));
+    }
+    Ok(from)
+}
+
+fn copy_source(
+    store: &nest_store::ObjectStore,
+    src: &Path,
     anchored: Option<&AnchoredFile>,
     key: ObjectKey,
-    copy: bool,
+    size: u64,
+    already_copied_in_store: u64,
     progress: &Mutex<ImportProgress>,
+) -> Result<(), String> {
+    check_copy_room(store, size, already_copied_in_store)
+        .map_err(|e| format!("{}: copying: {e}", src.display()))?;
+    let run = || -> std::io::Result<()> {
+        let from = match anchored {
+            Some(a) => open_anchored_regular(a, src)?,
+            None => std::fs::File::open(src)?,
+        };
+        copy_open_file(store, from, key, progress)
+    };
+    run().map_err(|e| format!("{}: copying: {e}", src.display()))
+}
+
+fn try_hard_link_no_sync(
+    store: &nest_store::ObjectStore,
+    src: &Path,
+    anchored: Option<&AnchoredFile>,
+    key: ObjectKey,
+) -> std::io::Result<u64> {
+    match anchored {
+        Some(a) => {
+            store.hard_link_from_at_no_sync(a.dir.as_raw_fd(), &a.name, Some((a.dev, a.ino)), key)
+        }
+        None => store.hard_link_from_no_sync(src, key),
+    }
+}
+
+fn try_reflink_no_sync(
+    store: &nest_store::ObjectStore,
+    src: &Path,
+    anchored: Option<&AnchoredFile>,
+    key: ObjectKey,
+) -> std::io::Result<u64> {
+    match anchored {
+        Some(a) => {
+            store.reflink_from_at_no_sync(a.dir.as_raw_fd(), &a.name, Some((a.dev, a.ino)), key)
+        }
+        None => store.reflink_from_no_sync(src, key),
+    }
+}
+
+/// One file into whichever of `env.stores` (a host's own: primary, then its
+/// disks) can link or CoW-clone it without syncing inline; batch flush fsyncs
+/// linked/cloned objects and deduplicated shard dirs in parallel before
+/// publishing metadata.
+///
+/// Shared-inode isolation (#1606):
+/// - On reflink-capable filesystems (btrfs, XFS), any duplicate inode in this
+///   import, any `st_nlink > 1` file, or any unsealed non-`--move` file uses
+///   an O(1) CoW reflink so each store object owns a private inode (while
+///   sealed `st_nlink == 1` non-`--move` imports keep hard links for ADR-096
+///   `user.sparknest.backing`).
+/// - On non-reflink filesystems, we never silently full-copy every external
+///   `st_nlink > 1` file; we check free space and copy ONLY when the inode was
+///   already seen in this import OR already belongs to an existing store
+///   object. Unseen external `st_nlink > 1` files keep their hard link with a
+///   clear warning.
+fn place_any(
+    env: &mut PlaceEnv<'_>,
+    p: &BatchPlaceItem,
+    key: ObjectKey,
 ) -> Result<(usize, PlaceKind), String> {
-    // A hard link where one can be made (the store on the source's own
-    // filesystem), then a clone (another subvolume of the same btrfs).
-    // Each linked/cloned file is fsynced immediately; the batch caller fsyncs
-    // each touched object shard directory once per batch before publishing.
-    for clone in [false, true] {
-        for (i, st) in stores.iter().enumerate() {
-            let r = match (clone, anchored) {
-                (false, Some(a)) => st.hard_link_from_at_no_dir_sync(
-                    a.dir.as_raw_fd(),
-                    &a.name,
-                    Some((a.dev, a.ino)),
-                    key,
-                ),
-                (true, Some(a)) => st.reflink_from_at_no_dir_sync(
-                    a.dir.as_raw_fd(),
-                    &a.name,
-                    Some((a.dev, a.ino)),
-                    key,
-                ),
-                (false, None) => st.hard_link_from_no_dir_sync(src, key),
-                (true, None) => st.reflink_from_no_dir_sync(src, key),
-            };
-            match r {
-                Ok(_) => return Ok((i, PlaceKind::NeedsDirSync)),
-                // Another filesystem, or one that does not clone.
+    let prefer_reflink = p.already_seen_inode || p.nlink > 1 || (!env.mv && !p.seal);
+
+    if !prefer_reflink {
+        // Fast path: single-link `--move` file (becomes private inode after
+        // unlink) or single-link sealed non-`--move` file (ADR-096).
+        for (i, st) in env.stores.iter().enumerate() {
+            match try_hard_link_no_sync(st, &p.src, p.anchored.as_ref(), key) {
+                Ok(_) => return Ok((i, PlaceKind::NeedsSync)),
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => continue,
+                Err(e) => return Err(format!("{}: {e}", p.src.display())),
+            }
+        }
+        // Different btrfs subvolume on the same disk refuses hard link with
+        // EXDEV but shares extents via reflink.
+        for (i, st) in env.stores.iter().enumerate() {
+            match try_reflink_no_sync(st, &p.src, p.anchored.as_ref(), key) {
+                Ok(_) => return Ok((i, PlaceKind::NeedsSync)),
                 Err(e)
                     if matches!(
                         e.raw_os_error(),
                         Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL)
-                    ) && (clone || e.raw_os_error() == Some(libc::EXDEV)) =>
+                    ) =>
                 {
                     continue;
                 }
-                Err(e) => return Err(format!("{}: {e}", src.display())),
+                Err(e) => return Err(format!("{}: {e}", p.src.display())),
+            }
+        }
+    } else {
+        // Prefer O(1) CoW clone (reflink) on every store first.
+        for (i, st) in env.stores.iter().enumerate() {
+            match try_reflink_no_sync(st, &p.src, p.anchored.as_ref(), key) {
+                Ok(_) => return Ok((i, PlaceKind::NeedsSync)),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL)
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {e}", p.src.display())),
+            }
+        }
+        // No store could reflink. Check if any store shares the source's
+        // filesystem (`st_dev`) — i.e., a non-reflink filesystem like ext4/tmpfs.
+        let matching: Vec<usize> = env
+            .store_devs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (d != 0 && d == p.dev_ino.0).then_some(i))
+            .collect();
+        if !matching.is_empty() {
+            let in_store = !p.already_seen_inode
+                && p.nlink > 1
+                && matching.iter().any(|&i| {
+                    env.store_inodes
+                        .lock()
+                        .contains_inode(&env.stores[i], p.dev_ino.0, p.dev_ino.1)
+                });
+            if p.already_seen_inode || in_store {
+                let store_idx = matching[0];
+                copy_source(
+                    &env.stores[store_idx],
+                    &p.src,
+                    p.anchored.as_ref(),
+                    key,
+                    p.size,
+                    env.copied_by_store[store_idx],
+                    env.progress,
+                )
+                .map_err(|e| {
+                    format!("{e} (needed to separate shared inode on non-reflink store)")
+                })?;
+                env.copied_by_store[store_idx] =
+                    env.copied_by_store[store_idx].saturating_add(p.size);
+                return Ok((store_idx, PlaceKind::AliasCopied));
+            }
+            for store_idx in matching {
+                match try_hard_link_no_sync(
+                    &env.stores[store_idx],
+                    &p.src,
+                    p.anchored.as_ref(),
+                    key,
+                ) {
+                    Ok(_) => {
+                        let kind = if p.nlink > 1 {
+                            PlaceKind::NeedsSyncExternalShared
+                        } else {
+                            PlaceKind::NeedsSync
+                        };
+                        return Ok((store_idx, kind));
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => continue,
+                    Err(e) => return Err(format!("{}: {e}", p.src.display())),
+                }
             }
         }
     }
-    match anchored {
-        Some(a) => place_at(&stores[copy_into], a, src, key, copy, progress).map(|c| {
-            (
-                copy_into,
-                if c {
-                    PlaceKind::Copied
-                } else {
-                    PlaceKind::SyncedLink
-                },
-            )
-        }),
-        None => place(&stores[copy_into], src, key, copy, progress).map(|c| {
-            (
-                copy_into,
-                if c {
-                    PlaceKind::Copied
-                } else {
-                    PlaceKind::SyncedLink
-                },
-            )
-        }),
+
+    if env.copy {
+        copy_source(
+            &env.stores[env.copy_into],
+            &p.src,
+            p.anchored.as_ref(),
+            key,
+            p.size,
+            env.copied_by_store[env.copy_into],
+            env.progress,
+        )?;
+        env.copied_by_store[env.copy_into] =
+            env.copied_by_store[env.copy_into].saturating_add(p.size);
+        Ok((env.copy_into, PlaceKind::Copied))
+    } else {
+        Err(format!(
+            "{}: not on the same filesystem as the sparknest store (import links; pass --copy to copy)",
+            p.src.display()
+        ))
     }
 }
 
@@ -1648,57 +2306,6 @@ fn copy_open_file(
     Ok(())
 }
 
-fn place_at(
-    store: &nest_store::ObjectStore,
-    a: &AnchoredFile,
-    display_src: &std::path::Path,
-    key: ObjectKey,
-    copy: bool,
-    progress: &Mutex<ImportProgress>,
-) -> Result<bool, String> {
-    match store.link_from_at(a.dir.as_raw_fd(), &a.name, Some((a.dev, a.ino)), key) {
-        Ok(_) => Ok(false),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) && copy => {
-            let run = || -> std::io::Result<()> {
-                // SAFETY: `a.dir` is a valid directory fd and `a.name` is
-                // NUL-terminated; `O_NOFOLLOW` never follows symlinks.
-                let fd = unsafe {
-                    libc::openat(
-                        a.dir.as_raw_fd(),
-                        a.name.as_ptr(),
-                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
-                let from = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-                let st = fstat_fd(from.as_raw_fd())?;
-                #[allow(clippy::unnecessary_cast)]
-                let actual = (st.st_dev as u64, st.st_ino as u64);
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || actual != (a.dev, a.ino) {
-                    return Err(std::io::Error::other(format!(
-                        "source file {} changed during move",
-                        display_src.display()
-                    )));
-                }
-                copy_open_file(store, from, key, progress)
-            };
-            run()
-                .map(|_| true)
-                .map_err(|e| format!("{}: copying: {e}", display_src.display()))
-        }
-        Err(e) => Err(match e.raw_os_error() {
-            Some(libc::EXDEV) => format!(
-                "{}: not on the same filesystem as the sparknest store (import links; pass --copy to copy)",
-                display_src.display()
-            ),
-            _ => format!("{}: {e}", display_src.display()),
-        }),
-    }
-}
-
 /// One file into the store under `key`: a hard link, or with `copy` (and
 /// only when linking is impossible across filesystems) a copy. Returns
 /// whether it was copied.
@@ -1730,17 +2337,29 @@ fn place(
     }
 }
 
+struct FlushOpts<'a> {
+    mv: bool,
+    copy: bool,
+    archive: Option<&'a Arc<Archive>>,
+    store_inodes: &'a Arc<Mutex<StoreInodeCache>>,
+}
+
 /// Flush pending regular-file imports and any queued symlink/adopted-blob
 /// source unlinks. Returns `Ok(true)` if a `sync_metadata()` barrier ran.
 async fn flush(
     vfs: &Vfs,
     pending: &mut Vec<Pending>,
     deferred_unlinks: &mut Vec<DeferredUnlink>,
-    mv: bool,
-    copy: bool,
-    archive: Option<&Arc<Archive>>,
+    opts: FlushOpts<'_>,
     progress: &Arc<Mutex<ImportProgress>>,
+    summary: &mut ImportSummaryStats,
 ) -> NestResult<bool> {
+    let FlushOpts {
+        mv,
+        copy,
+        archive,
+        store_inodes,
+    } = opts;
     if pending.is_empty() && deferred_unlinks.is_empty() {
         return Ok(false);
     }
@@ -1781,51 +2400,110 @@ async fn flush(
                 ids.iter().position(|s| *s == pick).unwrap_or(0)
             }
         };
-        let srcs: Vec<(PathBuf, Option<AnchoredFile>)> = batch
+        let items: Vec<BatchPlaceItem> = batch
             .iter()
-            .map(|p| (p.src.clone(), p.anchored.clone()))
+            .map(|p| BatchPlaceItem {
+                src: p.src.clone(),
+                anchored: p.anchored.clone(),
+                size: p.size,
+                seal: p.seal,
+                dev_ino: p.dev_ino,
+                nlink: p.nlink,
+                already_seen_inode: p.already_seen_inode,
+            })
             .collect();
         let pr = progress.clone();
-        let (sts, d, on) = (stores, vfs.data().clone(), ids.clone());
+        let (sts, d, on, ino_cache) = (
+            stores,
+            vfs.data().clone(),
+            ids.clone(),
+            store_inodes.clone(),
+        );
         type Linked = Result<(usize, PlaceKind, Arc<Claim>), String>;
         let linked: Vec<Linked> = tokio::task::spawn_blocking(move || {
-            let mut out: Vec<Linked> = Vec::with_capacity(srcs.len());
-            let mut dirs_to_sync: std::collections::BTreeSet<(usize, u8)> =
-                std::collections::BTreeSet::new();
-            for (i, (s, anchored)) in srcs.iter().enumerate() {
+            let store_devs: Vec<u64> = sts
+                .iter()
+                .map(|st| {
+                    std::fs::symlink_metadata(st.root().join("objects"))
+                        .map(|m| m.dev())
+                        .unwrap_or(0)
+                })
+                .collect();
+            let mut copied_by_store = vec![0u64; sts.len()];
+            let mut out: Vec<Linked> = Vec::with_capacity(items.len());
+            let mut files_to_sync: Vec<(usize, usize, ObjectKey)> = Vec::new();
+            let mut env = PlaceEnv {
+                stores: &sts,
+                store_devs: &store_devs,
+                copy_into,
+                mv,
+                copy,
+                store_inodes: &ino_cache,
+                copied_by_store: &mut copied_by_store,
+                progress: &pr,
+            };
+            // 1. Link/clone/stage all files in the batch without syncing linked
+            //    or cloned files inline.
+            for (i, item) in items.iter().enumerate() {
                 let key = ObjectKey::new(FileId(first.0 + i as u64), nest_types::Generation(1));
                 let mut claims: Vec<Claim> = on
                     .iter()
                     .zip(&sts)
                     .map(|(id, st)| d.try_claim(*id, st, key).expect("a new file id"))
                     .collect();
-                match place_any(&sts, copy_into, s, anchored.as_ref(), key, copy, &pr) {
+                match place_any(&mut env, item, key) {
                     Ok((into, kind)) => {
                         let claim = claims.swap_remove(into);
                         claim.installed();
-                        if kind == PlaceKind::NeedsDirSync {
-                            dirs_to_sync.insert((into, (key.file.0 & 0xff) as u8));
+                        if kind.needs_sync() {
+                            files_to_sync.push((i, into, key));
                         }
                         out.push(Ok((into, kind, Arc::new(claim))));
                     }
                     Err(e) => out.push(Err(e)),
                 }
             }
-            // Fsync every touched object parent shard directory ONCE per batch
-            // (deduplicated; never `syncfs`) strictly before publishing
-            // metadata or unlinking sources (ADR-123).
-            for (store_idx, shard) in dirs_to_sync {
-                if let Err(e) = sts[store_idx].sync_shard_dir(shard) {
+            // 2. Fsync linked/cloned files in parallel with a bounded worker
+            //    pool (`IMPORT_FSYNC_THREADS = 24`) so NVMe queues are not
+            //    starved for concurrent RDMA reads (ADR-123).
+            let file_errs =
+                parallel_run(&files_to_sync, IMPORT_FSYNC_THREADS, |&(_, into, key)| {
+                    sts[into].sync_object(key)
+                });
+            let mut dirs_set: std::collections::BTreeSet<(usize, u8)> =
+                std::collections::BTreeSet::new();
+            for (&(i, into, key), err) in files_to_sync.iter().zip(file_errs) {
+                if let Some(e) = err {
+                    let _ = sts[into].delete(key);
+                    out[i] = Err(format!("{}: syncing object: {e}", items[i].src.display()));
+                } else {
+                    dirs_set.insert((into, (key.file.0 & 0xff) as u8));
+                }
+            }
+            // 3. Fsync every touched object parent shard directory ONCE per
+            //    batch (deduplicated; never `syncfs`) in parallel strictly
+            //    before publishing metadata or unlinking sources (ADR-123).
+            let dirs_to_sync: Vec<(usize, u8)> = dirs_set.into_iter().collect();
+            let dir_errs = parallel_run(
+                &dirs_to_sync,
+                IMPORT_FSYNC_THREADS,
+                |&(store_idx, shard)| sts[store_idx].sync_shard_dir(shard),
+            );
+            for (&(store_idx, shard), err) in dirs_to_sync.iter().zip(dir_errs) {
+                if let Some(e) = err {
                     for (i, item) in out.iter_mut().enumerate() {
-                        let key_shard = ((first.0 + i as u64) & 0xff) as u8;
+                        let key =
+                            ObjectKey::new(FileId(first.0 + i as u64), nest_types::Generation(1));
+                        let key_shard = (key.file.0 & 0xff) as u8;
                         if matches!(
                             item,
-                            Ok((into, PlaceKind::NeedsDirSync, _))
-                                if *into == store_idx && key_shard == shard
+                            Ok((into, kind, _))
+                                if *into == store_idx && kind.needs_sync() && key_shard == shard
                         ) {
+                            let _ = sts[store_idx].delete(key);
                             *item = Err(format!(
                                 "{}: syncing object directory: {e}",
-                                srcs[i].0.display()
+                                items[i].src.display()
                             ));
                         }
                     }
@@ -1888,27 +2566,75 @@ async fn flush(
             // Refused ones are deleted; without an answer all stay, since the
             // commit may still come.
             let results = vfs.data().publish(cmds).await?;
-            let mut pr = progress.lock();
-            for (r, i) in results.into_iter().zip(idx) {
-                let p = &batch[i];
-                let copied = matches!(linked[i], Ok((_, PlaceKind::Copied, _)));
-                match r {
-                    Ok(_) => {
-                        pr.files += 1;
-                        // Copies were counted as they were written.
-                        if !copied {
-                            pr.bytes += p.size;
+            let mut exists_to_check: Vec<usize> = Vec::new();
+            {
+                let mut pr = progress.lock();
+                for (r, i) in results.into_iter().zip(idx) {
+                    let p = &batch[i];
+                    let kind = match linked[i] {
+                        Ok((_, k, _)) => k,
+                        Err(_) => continue,
+                    };
+                    match r {
+                        Ok(_) => {
+                            pr.files += 1;
+                            // Copies were counted as they were written.
+                            if !kind.is_copied() {
+                                pr.bytes += p.size;
+                            }
+                            if kind == PlaceKind::AliasCopied {
+                                summary.alias_copied_files += 1;
+                                summary.alias_copied_bytes += p.size;
+                            } else if kind == PlaceKind::NeedsSyncExternalShared {
+                                summary.external_shared_links += 1;
+                            }
+                            if mv {
+                                to_unlink.push(DeferredUnlink {
+                                    path: p.src.clone(),
+                                    anchored: p.anchored.clone(),
+                                    mode_type: libc::S_IFREG,
+                                });
+                            }
                         }
-                        if mv {
-                            to_unlink.push(DeferredUnlink {
-                                path: p.src.clone(),
-                                anchored: p.anchored.clone(),
-                                mode_type: libc::S_IFREG,
-                            });
+                        Err(NestError::Exists) => {
+                            pr.skipped += 1;
+                            if mv {
+                                exists_to_check.push(i);
+                            }
                         }
+                        Err(e) => pr.errors.push(format!("{}: {e}", p.src.display())),
                     }
-                    Err(NestError::Exists) => pr.skipped += 1,
-                    Err(e) => pr.errors.push(format!("{}: {e}", p.src.display())),
+                }
+            }
+            for i in exists_to_check {
+                let p = &batch[i];
+                let existing = vfs
+                    .data()
+                    .with_reader(|c| query::lookup(c, p.parent, &p.name))
+                    .map_err(sql)?;
+                let matched = match (existing, p.anchored.as_ref()) {
+                    (Some(existing_id), Some(a)) => {
+                        verify_existing_regular_matches(
+                            vfs,
+                            existing_id,
+                            a,
+                            &p.src,
+                            p.size,
+                            archive,
+                        )
+                        .await?
+                    }
+                    _ => false,
+                };
+                if matched {
+                    summary.retry_unlinked += 1;
+                    to_unlink.push(DeferredUnlink {
+                        path: p.src.clone(),
+                        anchored: p.anchored.clone(),
+                        mode_type: libc::S_IFREG,
+                    });
+                } else {
+                    summary.skipped_sources_left += 1;
                 }
             }
         }
@@ -2091,6 +2817,9 @@ pub async fn import_entries(
     };
     let mut dirs: std::collections::HashMap<String, FileId> = std::collections::HashMap::new();
     let mut pending: Vec<Pending> = Vec::new();
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let store_inodes = Arc::new(Mutex::new(StoreInodeCache::default()));
+    let mut summary = ImportSummaryStats::default();
     for (e, pre_anchored) in entries.into_iter().zip(anchored_entries.drain(..)) {
         if progress.lock().cancelled {
             break;
@@ -2147,7 +2876,10 @@ pub async fn import_entries(
             };
             let mut p = progress.lock();
             match r {
-                Ok(true) => p.adopted += 1,
+                Ok(true) => {
+                    seen_inodes.insert((md.dev(), md.ino()));
+                    p.adopted += 1;
+                }
                 // Same name, other size (or a link to something else): not
                 // the same blob; a person decides.
                 Err(NestError::Invalid(m)) => p.errors.push(format!("{}: {m}", e.src.display())),
@@ -2157,6 +2889,8 @@ pub async fn import_entries(
             p.adopted_bytes += md.len();
             continue;
         }
+        let dev_ino = (md.dev(), md.ino());
+        let already_seen_inode = !seen_inodes.insert(dev_ino);
         pending.push(Pending {
             src: real,
             anchored,
@@ -2166,6 +2900,9 @@ pub async fn import_entries(
             size: md.len(),
             mtime: Timestamp(md.mtime() * 1_000_000_000 + md.mtime_nsec()),
             seal: e.seal,
+            dev_ino,
+            nlink: md.nlink(),
+            already_seen_inode,
         });
         if full(&pending, 0) {
             let mut empty_unlinks = Vec::new();
@@ -2173,10 +2910,14 @@ pub async fn import_entries(
                 vfs,
                 &mut pending,
                 &mut empty_unlinks,
-                mv,
-                copy,
-                archive,
+                FlushOpts {
+                    mv,
+                    copy,
+                    archive,
+                    store_inodes: &store_inodes,
+                },
                 progress,
+                &mut summary,
             )
             .await?;
         }
@@ -2186,13 +2927,18 @@ pub async fn import_entries(
         vfs,
         &mut pending,
         &mut empty_unlinks,
-        mv,
-        copy,
-        archive,
+        FlushOpts {
+            mv,
+            copy,
+            archive,
+            store_inodes: &store_inodes,
+        },
         progress,
+        &mut summary,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    summary.emit_notes(mv, None, None);
+    Ok(())
 }
 
 #[cfg(test)]
