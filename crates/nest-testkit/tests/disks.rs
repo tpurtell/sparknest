@@ -562,7 +562,25 @@ async fn an_import_links_into_the_disk_its_files_are_on() {
     for i in 0..3u8 {
         std::fs::write(src.join(format!("shard-{i}.bin")), vec![i + 1; 1 << 20]).unwrap();
     }
-    let apart = std::fs::hard_link(src.join("shard-0.bin"), c.state_dir(2).join("probe")).is_err();
+    let probe = c.state_dir(2).join("probe");
+    let apart = std::fs::hard_link(src.join("shard-0.bin"), &probe).is_err();
+    if !apart {
+        let _ = std::fs::remove_file(&probe);
+    }
+    // Always give `shard-0.bin` an external hard link on the same filesystem as
+    // `src` and the test disk (never depending on whether `TMPDIR` shares a FS
+    // with the checkout) so ADR-096 sealed no-copy import always exercises
+    // `st_nlink > 1` (e.g. hard-linked HF staging -> no-copy import).
+    let ext_link = base.path().join("external-shard-0.bin");
+    std::fs::hard_link(src.join("shard-0.bin"), &ext_link).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(src.join("shard-0.bin")).unwrap().nlink(),
+            2,
+            "shard-0.bin must start with an external hard link before import"
+        );
+    }
     let job = c.node(2).placer.import(nest_place::import::ImportOptions {
         src: src.clone(),
         dst: "/quant".into(),
@@ -583,8 +601,9 @@ async fn an_import_links_into_the_disk_its_files_are_on() {
             .unwrap();
         let st = stores_of(&c, f);
         // A no-copy import keeps the source's own file (ADR-096): the
-        // backing attribute names its inode, linked twice, on the importer
-        // only, whichever of its disks took it.
+        // backing attribute names its inode, linked into the store (nlink >= 3
+        // for externally hard-linked shard-0, >= 2 for single-link shards), on
+        // the importer only, whichever of its disks took it.
         {
             use std::os::unix::fs::MetadataExt;
             let m = std::fs::metadata(src.join(format!("shard-{i}.bin"))).unwrap();
@@ -593,7 +612,12 @@ async fn an_import_links_into_the_disk_its_files_are_on() {
                 (b.st_dev, b.st_ino, b.st_nlink),
                 (m.dev(), m.ino(), m.nlink())
             );
-            assert!(m.nlink() >= 2, "shard {i}: {}", m.nlink());
+            let min_nlink = if i == 0 { 3 } else { 2 };
+            assert!(
+                m.nlink() >= min_nlink,
+                "shard {i}: expected nlink >= {min_nlink}, got {}",
+                m.nlink()
+            );
             assert!(matches!(c.node(1).vfs.backing(f), Err(NestError::NotFound)));
         }
         if apart {

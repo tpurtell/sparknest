@@ -1838,7 +1838,8 @@ async fn move_archive_spread_and_copy_from_mount_without_move() {
             .symlink_metadata()
             .unwrap()
             .file_type()
-            .is_symlink()
+            .is_symlink(),
+        "archive source hub not replaced by symlink: {j:?}"
     );
     assert_eq!(
         read_path(&c, "/hub/models--org--old/snapshots/c1/model.bin").await,
@@ -1871,7 +1872,8 @@ async fn move_archive_spread_and_copy_from_mount_without_move() {
             .symlink_metadata()
             .unwrap()
             .file_type()
-            .is_symlink()
+            .is_symlink(),
+        "spread source hub not replaced by symlink: {j:?}"
     );
     assert_eq!(
         read_path(&c, "/hub/models--org--spreadmv/snapshots/c1/shard-0.bin").await,

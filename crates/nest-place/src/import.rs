@@ -195,23 +195,46 @@ struct Pending {
 
 #[derive(Default)]
 struct ImportSummaryStats {
-    /// Already-existing destination entries verified identical and removed on
-    /// an `import --move` retry.
+    /// Already-existing destination entries matching the local store object
+    /// inode (or exact symlink target) and removed on an `import --move` retry.
     retry_unlinked: u64,
-    /// Skipped `--move` source entries left behind (destination differed, had
-    /// no local live replica to verify, or entry type was skipped).
+    /// Skipped `--move` source entries left behind (destination did not match
+    /// a live local store inode, symlink target differed, or entry type was
+    /// skipped).
     skipped_sources_left: u64,
     /// Shared-inode files copied to separate store objects on a non-reflink
     /// store (duplicate inode in this import or already a store object).
     alias_copied_files: u64,
     alias_copied_bytes: u64,
-    /// Files with external hard links (`st_nlink > 1`, unseen and not in any
-    /// store) kept as hard links on a non-reflink store.
-    external_shared_links: u64,
+    /// Store objects kept as hard links for unseen `st_nlink > 1` files on a
+    /// non-reflink store; checked at note-emission time (after all `--move`
+    /// source unlinks finish) so only objects that STILL have external hard
+    /// links (`st_nlink > 1`) trigger the warning.
+    external_shared_candidates: Vec<(Arc<nest_store::ObjectStore>, ObjectKey)>,
 }
 
 impl ImportSummaryStats {
-    fn emit_notes(&self, mv: bool, src: Option<&Path>, notes: Option<&Arc<Mutex<Vec<String>>>>) {
+    async fn emit_notes(
+        &self,
+        mv: bool,
+        src: Option<&Path>,
+        notes: Option<&Arc<Mutex<Vec<String>>>>,
+    ) {
+        let external_shared_links = if self.external_shared_candidates.is_empty() {
+            0
+        } else {
+            let candidates = self.external_shared_candidates.clone();
+            tokio::task::spawn_blocking(move || {
+                candidates
+                    .iter()
+                    .filter(|(st, key)| {
+                        std::fs::symlink_metadata(st.path(*key)).is_ok_and(|m| m.nlink() > 1)
+                    })
+                    .count() as u64
+            })
+            .await
+            .unwrap_or(0)
+        };
         let push = |warn: bool, msg: String| {
             if warn {
                 tracing::warn!("{msg}");
@@ -231,7 +254,7 @@ impl ImportSummaryStats {
             push(
                 false,
                 format!(
-                    "removed {} already-imported source {noun} verified identical to destination",
+                    "removed {} already-imported source {noun} (same file as the store object)",
                     self.retry_unlinked
                 ),
             );
@@ -248,7 +271,7 @@ impl ImportSummaryStats {
             push(
                 true,
                 format!(
-                    "left {} skipped source {noun}{where_str} (destination already existed with different content or entry type was skipped)",
+                    "left {} skipped source {noun}{where_str} (destination already existed and is not provably the same file, content not compared, or entry type was skipped)",
                     self.skipped_sources_left
                 ),
             );
@@ -267,8 +290,8 @@ impl ImportSummaryStats {
                 ),
             );
         }
-        if self.external_shared_links > 0 {
-            let noun = if self.external_shared_links == 1 {
+        if external_shared_links > 0 {
+            let noun = if external_shared_links == 1 {
                 "file"
             } else {
                 "files"
@@ -277,7 +300,7 @@ impl ImportSummaryStats {
                 true,
                 format!(
                     "warning: kept hard link for {} {noun} with external hard links (st_nlink > 1) on non-reflink store; editing an external link will affect the stored copy",
-                    self.external_shared_links
+                    external_shared_links
                 ),
             );
         }
@@ -1343,74 +1366,19 @@ fn existing_symlink_matches(
         .map_err(sql)
 }
 
-fn read_full_or_eof(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read;
-    let mut filled = 0;
-    while filled < buf.len() {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
-fn files_equal_at(
-    anchored: &AnchoredFile,
-    display_src: &Path,
-    obj_path: &Path,
-    expect_size: u64,
-) -> NestResult<bool> {
-    let mut src_file = match open_anchored_regular(anchored, display_src) {
-        Ok(f) => f,
-        Err(_) => return Ok(false),
-    };
-    let Ok(st) = fstat_fd(src_file.as_raw_fd()) else {
-        return Ok(false);
-    };
-    if st.st_size.max(0) as u64 != expect_size {
-        return Ok(false);
-    }
-    let Ok(mut obj_file) = std::fs::File::open(obj_path) else {
-        return Ok(false);
-    };
-    let mut a = vec![0u8; 64 << 10];
-    let mut b = vec![0u8; 64 << 10];
-    let mut total = 0u64;
-    loop {
-        let na = match read_full_or_eof(&mut src_file, &mut a) {
-            Ok(n) => n,
-            Err(_) => return Ok(false),
-        };
-        let nb = match read_full_or_eof(&mut obj_file, &mut b) {
-            Ok(n) => n,
-            Err(_) => return Ok(false),
-        };
-        if na != nb || a[..na] != b[..nb] {
-            return Ok(false);
-        }
-        if na == 0 {
-            return Ok(total == expect_size);
-        }
-        total += na as u64;
-    }
-}
-
-/// Confirm whether an already-existing regular file `existing` in the
-/// namespace matches the local source entry `(anchored, size)`:
+/// Confirm in O(1) whether an already-existing regular file `existing` in the
+/// namespace is backed by the exact same local inode as `anchored`:
 /// - `existing` must be `Regular`, `GenState::Stable`, with matching size and
-///   a live replica on this host (or `archive`).
-/// - Returns `Ok(true)` if the local store object is either the exact same
-///   `(st_dev, st_ino)` inode (fast O(1) proof for hard-linked retries) OR
-///   byte-for-byte identical to the anchored source file (reflinked/copied
-///   retries). Never returns true for unverified or differing user data.
+///   a live replica of its current generation on this host (or `archive`).
+/// - The local store object must exist on disk as a regular file of the same
+///   size with `st_nlink >= 2` and matching `(st_dev, st_ino)`, and `anchored`
+///   must still resolve to that same `(st_dev, st_ino)` regular file.
+/// - Never compares file contents; any destination file whose inode does not
+///   match our live local store object stays untouched.
 async fn verify_existing_regular_matches(
     vfs: &Vfs,
     existing: FileId,
     anchored: &AnchoredFile,
-    display_src: &Path,
     size: u64,
     archive: Option<&Arc<Archive>>,
 ) -> NestResult<bool> {
@@ -1459,21 +1427,25 @@ async fn verify_existing_regular_matches(
         return Ok(false);
     }
     let anchored = anchored.clone();
-    let display_src = display_src.to_path_buf();
     tokio::task::spawn_blocking(move || {
         for st in candidate_stores {
             let obj_path = st.path(key);
             let Ok(obj_md) = std::fs::symlink_metadata(&obj_path) else {
                 continue;
             };
-            if !obj_md.file_type().is_file() || obj_md.len() != size {
+            if !obj_md.file_type().is_file() || obj_md.len() != size || obj_md.nlink() < 2 {
                 continue;
             }
             if (obj_md.dev(), obj_md.ino()) == (anchored.dev, anchored.ino) {
-                return Ok(true);
-            }
-            if files_equal_at(&anchored, &display_src, &obj_path, size)? {
-                return Ok(true);
+                let Ok(src_st) = fstatat_nofollow(&anchored.dir, &anchored.name) else {
+                    return Ok(false);
+                };
+                #[allow(clippy::unnecessary_cast)]
+                let same_src = (src_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && src_st.st_size.max(0) as u64 == size
+                    && (src_st.st_nlink as u64) >= 2
+                    && (src_st.st_dev as u64, src_st.st_ino as u64) == (anchored.dev, anchored.ino);
+                return Ok(same_src);
             }
         }
         Ok::<_, NestError>(false)
@@ -1488,6 +1460,21 @@ async fn run_checked(
     opts: ImportOptions,
     progress: Arc<Mutex<ImportProgress>>,
     notes: Option<Arc<Mutex<Vec<String>>>>,
+) -> NestResult<()> {
+    let src = ctx.src.clone();
+    let mv = opts.r#move;
+    let mut summary = ImportSummaryStats::default();
+    let res = run_checked_body(vfs, ctx, opts, progress, &mut summary).await;
+    summary.emit_notes(mv, Some(&src), notes.as_ref()).await;
+    res
+}
+
+async fn run_checked_body(
+    vfs: Arc<Vfs>,
+    ctx: RunContext,
+    opts: ImportOptions,
+    progress: Arc<Mutex<ImportProgress>>,
+    summary: &mut ImportSummaryStats,
 ) -> NestResult<()> {
     let RunContext {
         src,
@@ -1532,7 +1519,6 @@ async fn run_checked(
     let mut child_dirs_seen: Vec<(PathBuf, Vec<DirHop>)> = Vec::new();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let store_inodes = Arc::new(Mutex::new(StoreInodeCache::default()));
-    let mut summary = ImportSummaryStats::default();
     // Tracks whether a `sync_metadata()` barrier has completed after the most
     // recent directory/symlink/adopt/import metadata commit, avoiding a
     // redundant barrier before rmdir while still syncing empty-dir moves.
@@ -1666,7 +1652,7 @@ async fn run_checked(
                                         store_inodes: &store_inodes,
                                     },
                                     &progress,
-                                    &mut summary,
+                                    summary,
                                 )
                                 .await?
                             {
@@ -1705,7 +1691,7 @@ async fn run_checked(
                                             store_inodes: &store_inodes,
                                         },
                                         &progress,
-                                        &mut summary,
+                                        summary,
                                     )
                                     .await?
                                 {
@@ -1791,7 +1777,7 @@ async fn run_checked(
                                                 store_inodes: &store_inodes,
                                             },
                                             &progress,
-                                            &mut summary,
+                                            summary,
                                         )
                                         .await?
                                     {
@@ -1809,15 +1795,8 @@ async fn run_checked(
                 } else if let Some(existing_id) = existing {
                     progress.lock().skipped += 1;
                     if opts.r#move {
-                        if verify_existing_regular_matches(
-                            &vfs,
-                            existing_id,
-                            &anchored,
-                            &path,
-                            size,
-                            None,
-                        )
-                        .await?
+                        if verify_existing_regular_matches(&vfs, existing_id, &anchored, size, None)
+                            .await?
                         {
                             seen_inodes.insert((edev, eino));
                             summary.retry_unlinked += 1;
@@ -1838,7 +1817,7 @@ async fn run_checked(
                                         store_inodes: &store_inodes,
                                     },
                                     &progress,
-                                    &mut summary,
+                                    summary,
                                 )
                                 .await?
                             {
@@ -1884,7 +1863,7 @@ async fn run_checked(
                             store_inodes: &store_inodes,
                         },
                         &progress,
-                        &mut summary,
+                        summary,
                     )
                     .await?
                 {
@@ -1909,14 +1888,13 @@ async fn run_checked(
             store_inodes: &store_inodes,
         },
         &progress,
-        &mut summary,
+        summary,
     )
     .await?
     {
         synced_since_last_walk_meta = true;
     }
     if progress.lock().cancelled {
-        summary.emit_notes(opts.r#move, Some(&src), notes.as_ref());
         return Err(NestError::Io(
             "cancelled; what was imported stays, the rest of the source is untouched".into(),
         ));
@@ -1965,7 +1943,6 @@ async fn run_checked(
         .await
         .map_err(|e| NestError::Io(e.to_string()))??;
     }
-    summary.emit_notes(opts.r#move, Some(&src), notes.as_ref());
     Ok(())
 }
 
@@ -2114,32 +2091,58 @@ fn try_reflink_no_sync(
     }
 }
 
+fn inode_in_matching_stores(env: &PlaceEnv<'_>, dev_ino: (u64, u64)) -> bool {
+    let mut cache = env.store_inodes.lock();
+    env.store_devs.iter().enumerate().any(|(i, &d)| {
+        d != 0 && d == dev_ino.0 && cache.contains_inode(&env.stores[i], dev_ino.0, dev_ino.1)
+    })
+}
+
 /// One file into whichever of `env.stores` (a host's own: primary, then its
 /// disks) can link or CoW-clone it without syncing inline; batch flush fsyncs
 /// linked/cloned objects and deduplicated shard dirs in parallel before
 /// publishing metadata.
 ///
-/// Shared-inode isolation (#1606):
+/// Shared-inode isolation (#1606) & ADR-096 preservation:
+/// - For sealed non-`--move` imports (`!env.mv && p.seal`), hard-link first so
+///   ADR-096 `user.sparknest.backing` names the source's own inode with
+///   `nlink >= 2` (including externally hard-linked HF staging files). Clone
+///   (reflink) or separate ONLY if the inode was already seen in this import
+///   OR already belongs to an existing store object.
 /// - On reflink-capable filesystems (btrfs, XFS), any duplicate inode in this
-///   import, any `st_nlink > 1` file, or any unsealed non-`--move` file uses
-///   an O(1) CoW reflink so each store object owns a private inode (while
-///   sealed `st_nlink == 1` non-`--move` imports keep hard links for ADR-096
-///   `user.sparknest.backing`).
+///   import, any `st_nlink > 1` file on `--move`, or any unsealed non-`--move`
+///   file uses an O(1) CoW reflink so each store object owns a private inode.
 /// - On non-reflink filesystems, we never silently full-copy every external
 ///   `st_nlink > 1` file; we check free space and copy ONLY when the inode was
 ///   already seen in this import OR already belongs to an existing store
 ///   object. Unseen external `st_nlink > 1` files keep their hard link with a
-///   clear warning.
+///   warning if the resulting store object still has `st_nlink > 1` after the
+///   import finishes.
 fn place_any(
     env: &mut PlaceEnv<'_>,
     p: &BatchPlaceItem,
     key: ObjectKey,
 ) -> Result<(usize, PlaceKind), String> {
-    let prefer_reflink = p.already_seen_inode || p.nlink > 1 || (!env.mv && !p.seal);
+    let sealed_keep = !env.mv && p.seal;
+    let mut known_in_store: Option<bool> = None;
+    let prefer_reflink = if p.already_seen_inode || (!env.mv && !p.seal) {
+        true
+    } else if p.nlink > 1 {
+        if sealed_keep {
+            let in_st = inode_in_matching_stores(env, p.dev_ino);
+            known_in_store = Some(in_st);
+            in_st
+        } else {
+            true
+        }
+    } else {
+        false
+    };
 
     if !prefer_reflink {
         // Fast path: single-link `--move` file (becomes private inode after
-        // unlink) or single-link sealed non-`--move` file (ADR-096).
+        // unlink) or sealed non-`--move` file whose inode is neither duplicated
+        // in this import nor already in a store (ADR-096).
         for (i, st) in env.stores.iter().enumerate() {
             match try_hard_link_no_sync(st, &p.src, p.anchored.as_ref(), key) {
                 Ok(_) => return Ok((i, PlaceKind::NeedsSync)),
@@ -2188,13 +2191,20 @@ fn place_any(
             .filter_map(|(i, &d)| (d != 0 && d == p.dev_ino.0).then_some(i))
             .collect();
         if !matching.is_empty() {
-            let in_store = !p.already_seen_inode
-                && p.nlink > 1
-                && matching.iter().any(|&i| {
-                    env.store_inodes
-                        .lock()
-                        .contains_inode(&env.stores[i], p.dev_ino.0, p.dev_ino.1)
-                });
+            let in_store = match known_in_store {
+                Some(v) => v,
+                None => {
+                    !p.already_seen_inode
+                        && p.nlink > 1
+                        && matching.iter().any(|&i| {
+                            env.store_inodes.lock().contains_inode(
+                                &env.stores[i],
+                                p.dev_ino.0,
+                                p.dev_ino.1,
+                            )
+                        })
+                }
+            };
             if p.already_seen_inode || in_store {
                 let store_idx = matching[0];
                 copy_source(
@@ -2414,7 +2424,7 @@ async fn flush(
             .collect();
         let pr = progress.clone();
         let (sts, d, on, ino_cache) = (
-            stores,
+            stores.clone(),
             vfs.data().clone(),
             ids.clone(),
             store_inodes.clone(),
@@ -2571,8 +2581,8 @@ async fn flush(
                 let mut pr = progress.lock();
                 for (r, i) in results.into_iter().zip(idx) {
                     let p = &batch[i];
-                    let kind = match linked[i] {
-                        Ok((_, k, _)) => k,
+                    let (into, kind) = match linked[i] {
+                        Ok((into, k, _)) => (into, k),
                         Err(_) => continue,
                     };
                     match r {
@@ -2586,7 +2596,13 @@ async fn flush(
                                 summary.alias_copied_files += 1;
                                 summary.alias_copied_bytes += p.size;
                             } else if kind == PlaceKind::NeedsSyncExternalShared {
-                                summary.external_shared_links += 1;
+                                let key = ObjectKey::new(
+                                    FileId(first.0 + i as u64),
+                                    nest_types::Generation(1),
+                                );
+                                summary
+                                    .external_shared_candidates
+                                    .push((stores[into].clone(), key));
                             }
                             if mv {
                                 to_unlink.push(DeferredUnlink {
@@ -2614,15 +2630,8 @@ async fn flush(
                     .map_err(sql)?;
                 let matched = match (existing, p.anchored.as_ref()) {
                     (Some(existing_id), Some(a)) => {
-                        verify_existing_regular_matches(
-                            vfs,
-                            existing_id,
-                            a,
-                            &p.src,
-                            p.size,
-                            archive,
-                        )
-                        .await?
+                        verify_existing_regular_matches(vfs, existing_id, a, p.size, archive)
+                            .await?
                     }
                     _ => false,
                 };
@@ -2756,6 +2765,35 @@ pub async fn import_entries(
     archive: Option<&Arc<Archive>>,
     progress: &Arc<Mutex<ImportProgress>>,
 ) -> NestResult<()> {
+    import_entries_with_notes(vfs, entries, mv, copy, archive, progress, None).await
+}
+
+/// Like [`import_entries`], surfacing copy and shared-inode summary notes into
+/// `notes` (on success, cancel, and error paths).
+pub async fn import_entries_with_notes(
+    vfs: &Arc<Vfs>,
+    entries: Vec<Entry>,
+    mv: bool,
+    copy: bool,
+    archive: Option<&Arc<Archive>>,
+    progress: &Arc<Mutex<ImportProgress>>,
+    notes: Option<&Arc<Mutex<Vec<String>>>>,
+) -> NestResult<()> {
+    let mut summary = ImportSummaryStats::default();
+    let res = import_entries_body(vfs, entries, mv, copy, archive, progress, &mut summary).await;
+    summary.emit_notes(mv, None, notes).await;
+    res
+}
+
+async fn import_entries_body(
+    vfs: &Arc<Vfs>,
+    entries: Vec<Entry>,
+    mv: bool,
+    copy: bool,
+    archive: Option<&Arc<Archive>>,
+    progress: &Arc<Mutex<ImportProgress>>,
+    summary: &mut ImportSummaryStats,
+) -> NestResult<()> {
     let mut anchored_entries: Vec<Option<(PathBuf, AnchoredFile)>> = if mv {
         let mut roots = protected_roots(vfs, None);
         if let Some(a) = archive {
@@ -2819,7 +2857,6 @@ pub async fn import_entries(
     let mut pending: Vec<Pending> = Vec::new();
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let store_inodes = Arc::new(Mutex::new(StoreInodeCache::default()));
-    let mut summary = ImportSummaryStats::default();
     for (e, pre_anchored) in entries.into_iter().zip(anchored_entries.drain(..)) {
         if progress.lock().cancelled {
             break;
@@ -2917,7 +2954,7 @@ pub async fn import_entries(
                     store_inodes: &store_inodes,
                 },
                 progress,
-                &mut summary,
+                summary,
             )
             .await?;
         }
@@ -2934,10 +2971,9 @@ pub async fn import_entries(
             store_inodes: &store_inodes,
         },
         progress,
-        &mut summary,
+        summary,
     )
     .await?;
-    summary.emit_notes(mv, None, None);
     Ok(())
 }
 

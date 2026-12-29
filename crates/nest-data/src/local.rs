@@ -27,6 +27,9 @@ enum ObjOp {
         key: ObjectKey,
         from: Option<ObjectKey>,
     },
+    /// Barrier acknowledged once every earlier operation on this shard has
+    /// finished executing.
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 /// First store id used for archive stores; lower ids are node live stores.
@@ -876,8 +879,25 @@ impl DataNode {
     fn submit(&self, op: ObjOp) {
         let file = match &op {
             ObjOp::Delete(_, k) | ObjOp::Prepare { key: k, .. } => k.file,
+            ObjOp::Flush(_) => unreachable!("Flush is sent directly to each shard"),
         };
         let _ = self.shard(file).send(op);
+    }
+
+    /// Wait until every `ObjOp` already queued on local object-operation
+    /// shards (for example asynchronous `ObjOp::Delete` unlinks after
+    /// `RetireReplica`) has finished executing.
+    pub async fn drain_ops(&self) {
+        let mut rxs = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if shard.send(ObjOp::Flush(tx)).is_ok() {
+                rxs.push(rx);
+            }
+        }
+        for rx in rxs {
+            let _ = rx.await;
+        }
     }
 
     fn submit_later(&self, op: ObjOp) {
@@ -1144,6 +1164,9 @@ impl DataNode {
                     }
                     Err(e) => tracing::error!(?key, error = %e, "preparing working object failed"),
                 }
+            }
+            ObjOp::Flush(tx) => {
+                let _ = tx.send(());
             }
         }
     }
@@ -1637,6 +1660,10 @@ fn reconcile_disk(
 
 async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work: Arc<RwLock<()>>) {
     while let Some(op) = rx.recv().await {
+        if let ObjOp::Flush(tx) = op {
+            let _ = tx.send(());
+            continue;
+        }
         let turn = work.clone().read_owned().await;
         let Some(node) = d.upgrade() else { return };
         // Unlinking a large file can take a while; keep it off the runtime.

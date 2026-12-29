@@ -51,7 +51,7 @@ pub use crate::hfimport_move::{
     probe_canary_alias_only_for_test, set_before_move_swap_for_test,
     set_before_move_unlink_for_test, set_fail_sync_metadata_for_test, sync_metadata_calls_for_test,
 };
-use crate::import::{Entry, ImportProgress, import_entries};
+use crate::import::{Entry, ImportProgress, import_entries_with_notes};
 use crate::selector;
 use nest_data::Vfs;
 use nest_types::move_guard::protected_dir_inode_set;
@@ -852,9 +852,20 @@ pub async fn run_with_mountpoint(
         // A repo that fails is reported and the import moves on.
         let placed = match &spread {
             None => {
-                import_entries(&vfs, entries, false, opts.copy, archive.as_ref(), &progress).await
+                import_entries_with_notes(
+                    &vfs,
+                    entries,
+                    false,
+                    opts.copy,
+                    archive.as_ref(),
+                    &progress,
+                    Some(&notes),
+                )
+                .await
             }
-            Some(p) => place_spread(&vfs, p, entries, opts.copy, &progress, &mut handing).await,
+            Some(p) => {
+                place_spread(&vfs, p, entries, opts.copy, &progress, &notes, &mut handing).await
+            }
         };
         if let Err(e) = placed {
             out.status = "failed".into();
@@ -1146,6 +1157,11 @@ async fn verify_all_for_move(
         ));
         return Vec::new();
     }
+    // Wait for any queued local `ObjOp::Delete` unlinks (e.g. retired
+    // hard-linked staging copies evicted by `--spread`) to complete on disk
+    // BEFORE capturing post-import `EntryFp` (`nlink`/`ctime`), so `audit_tree`
+    // never observes a delayed `st_ctime` bump from our own eviction.
+    vfs.data().drain_ops().await;
     let store_devs = local_store_devs(vfs, archive);
     let mut verified_repos = Vec::with_capacity(imported_repos.len());
     for &(outcome_idx, repo_idx) in imported_repos {
@@ -1940,6 +1956,7 @@ async fn place_spread(
     entries: Vec<Entry>,
     copy: bool,
     progress: &Arc<Mutex<ImportProgress>>,
+    notes: &Arc<Mutex<Vec<String>>>,
     handing: &mut Option<tokio::task::JoinHandle<NestResult<()>>>,
 ) -> NestResult<()> {
     let mut batch: Vec<Entry> = Vec::new();
@@ -1956,7 +1973,8 @@ async fn place_spread(
         }
         let this = std::mem::take(&mut batch);
         bytes = 0;
-        import_entries(vfs, this.clone(), false, copy, None, progress).await?;
+        import_entries_with_notes(vfs, this.clone(), false, copy, None, progress, Some(notes))
+            .await?;
         if progress.lock().cancelled {
             break;
         }
