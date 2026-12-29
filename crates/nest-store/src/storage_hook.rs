@@ -25,6 +25,7 @@ pub enum StoreEventKind {
     CommitStaging { key: ObjectKey },
     IsolateReflink { key: ObjectKey },
     IsolateCopy { key: ObjectKey, bytes: u64 },
+    SyncObjectData { key: ObjectKey },
     SyncObject { key: ObjectKey },
     SyncDir { shard: u8 },
 }
@@ -121,6 +122,7 @@ pub fn durable_objects_from_events(events: &[StoreHookEvent]) -> HashSet<ObjectK
                 let file_synced = pre_synced.remove(&key);
                 state.insert(key, (file_synced, false));
             }
+            StoreEventKind::SyncObjectData { .. } => {}
             StoreEventKind::SyncObject { key } => {
                 if let Some(entry) = state.get_mut(&key) {
                     entry.0 = true;
@@ -208,6 +210,10 @@ pub(crate) fn on_isolate_reflink(root: &Path, key: ObjectKey) {
 
 pub(crate) fn on_isolate_copy(root: &Path, key: ObjectKey, bytes: u64) {
     record(root, StoreEventKind::IsolateCopy { key, bytes });
+}
+
+pub(crate) fn on_sync_object_data(root: &Path, key: ObjectKey) {
+    record(root, StoreEventKind::SyncObjectData { key });
 }
 
 pub(crate) fn on_sync_object(root: &Path, key: ObjectKey) {

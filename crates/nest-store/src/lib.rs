@@ -426,9 +426,11 @@ impl ObjectStore {
 
     /// Create a brand-new private object `to` with the exact bytes of `from`
     /// via a free-space-checked staged copy on non-reflink filesystems,
-    /// leaving `from` completely untouched on disk. Atomically renames from
-    /// `staging/` into `objects/` without fsyncing `to` or its shard dir
-    /// (callers must sync `to` and its shard dir before deleting `from` or
+    /// leaving `from` completely untouched on disk. Syncs the staged file's
+    /// data (`sync_data`) before atomically renaming from `staging/` into
+    /// `objects/` so filesystems like ext4 never keep the rename while losing
+    /// file data on crash, without fsyncing `to`'s full metadata or its shard
+    /// dir (callers must sync `to` and its shard dir before deleting `from` or
     /// finalizing `to` as stable). Fails with `EEXIST` if `to` already exists.
     pub fn copy_object_no_sync(&self, from: ObjectKey, to: ObjectKey) -> io::Result<u64> {
         use std::io::{Read, Write};
@@ -475,6 +477,9 @@ impl ObjectStore {
         if let Some(mt) = mtime {
             let _ = tmp.set_times(fs::FileTimes::new().set_modified(mt));
         }
+        tmp.sync_data()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_object_data(&self.root, to);
         drop(tmp);
         #[cfg(debug_assertions)]
         {
@@ -1860,11 +1865,51 @@ mod tests {
             "staging dir must be clean after rename"
         );
 
-        // Also test copy_object_no_sync explicitly.
+        // Also test copy_object_no_sync explicitly and verify staged file data
+        // is synced (`sync_data`) before the atomic rename into `objects/`.
+        use storage_hook::{StoreEventKind, StoreHookGuard};
         let to_copy = k(10, 3);
+        let copy_hook = StoreHookGuard::register(&store_dir);
+        let synced_before_rename = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let copy_dest_early = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(debug_assertions)]
+        {
+            let dest_path = s.path(to_copy);
+            let synced_flag = synced_before_rename.clone();
+            let early_flag = copy_dest_early.clone();
+            let hook_root = store_dir.clone();
+            let hook_events = StoreHookGuard::register(&hook_root);
+            *s.before_clone_commit.0.lock().unwrap() = Some(Box::new(move || {
+                let has_sync_data = hook_events
+                    .events()
+                    .iter()
+                    .any(|e| e.kind == StoreEventKind::SyncObjectData { key: to_copy });
+                synced_flag.store(has_sync_data, std::sync::atomic::Ordering::SeqCst);
+                early_flag.store(dest_path.exists(), std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
         assert_eq!(
             s.copy_object_no_sync(from, to_copy).unwrap(),
             payload.len() as u64
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                synced_before_rename.load(std::sync::atomic::Ordering::SeqCst),
+                "copy_object_no_sync must sync_data() before rename_noreplace"
+            );
+            assert!(
+                !copy_dest_early.load(std::sync::atomic::Ordering::SeqCst),
+                "copy destination must not exist before rename_noreplace"
+            );
+        }
+        assert!(
+            !copy_hook.events().iter().any(|e| matches!(
+                e.kind,
+                StoreEventKind::SyncObject { .. } | StoreEventKind::SyncDir { .. }
+            )),
+            "copy_object_no_sync must not emit SyncObject or SyncDir: {:?}",
+            copy_hook.events()
         );
         assert_eq!(fs::read(s.path(to_copy)).unwrap(), payload);
 

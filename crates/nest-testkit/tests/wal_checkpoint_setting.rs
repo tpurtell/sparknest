@@ -4290,6 +4290,271 @@ async fn rewrite_first_write_skips_inline_fsync_and_try_write_now_reclaims_held_
     c.node(1).vfs.release(fh, None).await;
 }
 
+/// Regression test for #1603 R2 review (#53329 [IMPORTANT #1]):
+/// After a single-host power loss on a holder whose 5 rewritten files have not
+/// yet been checkpointed, recovery fsck MUST run `meta.sync_barrier()` BEFORE
+/// removing old generations so a subsequent all-host power cut preserves all 5
+/// files with zero lost copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn single_host_power_cut_recovery_fsck_syncs_metadata_before_removing_old_generations() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let leader = c.wait_leader().await;
+    let holder = (1..=3u64).find(|&id| id != leader).unwrap();
+
+    // Create 5 baseline files solely on `holder`.
+    let mut files = Vec::new();
+    for i in 0..5usize {
+        let name = format!("rec-fsck-{i}.bin");
+        let old_body = format!("OLD-REC-FSK-PAYLOAD-{i:02}-LONG").into_bytes();
+        let new_body = format!("NEW-REC-{i:02}").into_bytes();
+        let f = write_stable_file(&c, holder, &name, &old_body).await;
+        let old_k = ObjectKey::new(f, c.attr(holder, f).unwrap().generation);
+        assert!(c.node(holder).data.store().exists(old_k));
+        files.push((f, old_k, new_body, i >= 3));
+    }
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let hooks: Vec<_> = (1..=3)
+        .map(|id| HookGuard::register(c.state_dir(id)))
+        .collect();
+    for h in &hooks {
+        h.reset_stats();
+    }
+
+    // Rewrite all 5 files on `holder` (3 truncating + 2 non-truncating) with
+    // zero voter checkpoints or metadata syncs.
+    for (f, old_k, new_body, inplace) in &files {
+        let flags = if *inplace {
+            oflags::WRONLY
+        } else {
+            oflags::WRONLY | oflags::TRUNC
+        };
+        let (fh, _) = c.node(holder).vfs.open(*f, flags).await.unwrap();
+        c.node(holder)
+            .vfs
+            .write(fh, 0, new_body.clone())
+            .await
+            .unwrap();
+        c.node(holder).vfs.release(fh, None).await;
+        let target_f = *f;
+        let old_gen = old_k.generation;
+        c.eventually("file rewritten and stable", Duration::from_secs(5), |c| {
+            (1..=3).all(|id| {
+                c.attr(id, target_f)
+                    .is_some_and(|a| a.gen_state == GenState::Stable && a.generation > old_gen)
+            })
+        })
+        .await;
+    }
+    c.converge().await;
+    let rewrite_idx = c.node(leader).meta.applied_index();
+
+    for (idx, h) in hooks.iter().enumerate() {
+        assert_eq!(
+            h.stats().total_fsyncs(),
+            0,
+            "voter {}: unexpected fsync before holder power cut: {:?}",
+            idx + 1,
+            h.stats()
+        );
+    }
+    for (_, old_k, _, _) in &files {
+        assert!(
+            c.node(holder).data.store().exists(*old_k),
+            "old generation {old_k:?} must remain on disk before holder power cut"
+        );
+    }
+
+    // Power cut on `holder` ONLY (drops its unsynced WALs, keeps `objects/`).
+    let snaps = tempfile::tempdir().unwrap();
+    let holder_cut = snaps.path().join("holder-cut");
+    copy_durable_state_no_shm(&c.state_dir(holder), &holder_cut, false, false);
+    c.power_loss(holder, Some(&holder_cut)).await;
+
+    let _ = c.wait_leader().await;
+    for id in 1..=3u64 {
+        if id != holder {
+            assert_eq!(
+                hooks[(id - 1) as usize].stats().total_fsyncs(),
+                0,
+                "survivor {id}: unexpected fsync before holder restarts"
+            );
+        }
+    }
+
+    // Restart `holder`: `Node::recover` must call `meta.sync_barrier()` BEFORE
+    // `vfs.fsck(..., repair: true, ...)` deletes the 5 superseded generations.
+    c.restart(holder).await;
+    c.eventually(
+        "holder recovered and serving",
+        Duration::from_secs(15),
+        |c| c.node(holder).data.caught_up() && c.node(holder).data.lease_valid(),
+    )
+    .await;
+    let rep = c.node(holder).recovery.as_ref().expect("recovery fsck ran");
+    assert_eq!(rep.lost(), 0, "holder recovery lost copies: {rep:?}");
+    for (_, old_k, _, _) in &files {
+        assert!(
+            !c.node(holder).data.store().exists(*old_k),
+            "recovery fsck should have removed superseded generation {old_k:?}"
+        );
+    }
+
+    let mut synced_voters = 0usize;
+    let mut final_snaps = Vec::new();
+    for id in 1..=3u64 {
+        let durable = c.node(id).meta.local_durable_meta_index() >= rewrite_idx;
+        let st = hooks[(id - 1) as usize].stats();
+        if durable {
+            assert!(
+                st.sync_wal_fsyncs >= 1,
+                "voter {id}: durable index >= {rewrite_idx} without SyncWal fsync: {st:?}"
+            );
+            synced_voters += 1;
+        }
+        let s = snaps.path().join(format!("all-cut-{id}"));
+        copy_durable_state_no_shm(&c.state_dir(id), &s, durable, durable);
+        final_snaps.push((id, s));
+    }
+    assert!(
+        synced_voters >= 2,
+        "recovery fsck must sync metadata on a majority of voters before deleting old gens (synced={synced_voters})"
+    );
+
+    // Power cut on ALL 3 hosts; only voters whose WALs were durably synced by
+    // recovery's `sync_barrier()` retain their WALs.
+    for (id, s) in &final_snaps {
+        c.power_loss(*id, Some(s)).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.converge().await;
+
+    for id in 1..=3u64 {
+        let rep = c.node(id).recovery.as_ref().expect("recovery fsck ran");
+        assert_eq!(
+            rep.lost(),
+            0,
+            "voter {id}: all-host power cut after recovery fsck lost data: {rep:?}"
+        );
+    }
+    for (f, _, new_body, inplace) in &files {
+        let got = read_all_file(&c, 1, *f).await;
+        if *inplace {
+            assert_eq!(&got[..new_body.len()], new_body.as_slice());
+        } else {
+            assert_eq!(got, *new_body);
+        }
+    }
+}
+
+/// Regression test for #1603 R2 review (#53329 [NIT #3]):
+/// When `sync_replacement_before_delete` fails temporarily (`Ok(false)` while
+/// the replacement is missing during write, or `Err(e)` on a transient I/O
+/// error), `ObjOp::Delete` retries via `submit_later` instead of returning
+/// `Done` and leaking the superseded generation until restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sync_replacement_failure_retries_and_deletes_old_generation_when_cleared() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+
+    // Case 1: `Ok(false)` — replacement missing while still being written.
+    let f1 = write_stable_file(&c, 1, "retry-missing.bin", &[0x11u8; 8192]).await;
+    let k1_old = ObjectKey::new(f1, c.attr(1, f1).unwrap().generation);
+    let k1_new = ObjectKey::new(f1, Generation(k1_old.generation.0 + 1));
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let (fh1, _) = c.node(1).vfs.open(f1, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh1, 0, vec![0x22u8; 4096])
+        .await
+        .unwrap();
+    assert!(store1.exists(k1_old) && store1.exists(k1_new));
+
+    let k1_new_path = store1.path(k1_new);
+    let k1_aside = store1.root().join("staging").join("retry-k1-new.aside");
+    std::fs::rename(&k1_new_path, &k1_aside).unwrap();
+
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        store1.exists(k1_old),
+        "old generation must be kept while replacement is missing"
+    );
+
+    std::fs::rename(&k1_aside, &k1_new_path).unwrap();
+    c.eventually(
+        "retried delete removes k1_old after replacement reappears",
+        Duration::from_secs(5),
+        |c| !c.node(1).data.store().exists(k1_old),
+    )
+    .await;
+    c.node(1).vfs.release(fh1, None).await;
+
+    // Case 2: `Err(e)` — transient error syncing replacement (non-root only).
+    if unsafe { libc::geteuid() } != 0 {
+        let f2 = write_stable_file(&c, 1, "retry-err.bin", &[0x33u8; 8192]).await;
+        let k2_old = ObjectKey::new(f2, c.attr(1, f2).unwrap().generation);
+        let k2_new = ObjectKey::new(f2, Generation(k2_old.generation.0 + 1));
+        checkpoint_baseline_and_freeze(&c).await;
+
+        let (fh2, _) = c.node(1).vfs.open(f2, oflags::WRONLY).await.unwrap();
+        c.node(1)
+            .vfs
+            .write(fh2, 0, vec![0x44u8; 4096])
+            .await
+            .unwrap();
+        assert!(store1.exists(k2_old) && store1.exists(k2_new));
+
+        let k2_new_path = store1.path(k2_new);
+        let orig_mode = std::fs::metadata(&k2_new_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+        let restore = RestoreMode(k2_new_path.clone(), orig_mode);
+        std::fs::set_permissions(&k2_new_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        c.node(1).vfs.sync_metadata().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            store1.exists(k2_old),
+            "old generation must be kept while syncing replacement fails"
+        );
+
+        drop(restore);
+        c.eventually(
+            "retried delete removes k2_old after sync error clears",
+            Duration::from_secs(5),
+            |c| !c.node(1).data.store().exists(k2_old),
+        )
+        .await;
+        c.node(1).vfs.release(fh2, None).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn bench_import_5000_clean_4k_files() {

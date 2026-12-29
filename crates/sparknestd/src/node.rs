@@ -822,6 +822,10 @@ impl Node {
             .await?;
         runstate.raft_sound()?;
         step::at("caught up");
+        // Ensure caught-up metadata is durable on a majority of voters before
+        // recovery fsck removes superseded or unlisted objects (#1603).
+        crate::sdnotify::status("recovering: syncing metadata before fsck");
+        meta.sync_barrier().await?;
         crate::sdnotify::status("recovering: checking this host's objects (fsck)");
         let report = vfs
             .fsck(&nest_data::fsck::FsckOptions {

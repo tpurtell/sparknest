@@ -1458,8 +1458,13 @@ impl DataNode {
                                 ?key,
                                 ?target,
                                 %store,
-                                "replacement object missing while still referenced; keeping superseded object on disk"
+                                "replacement object missing while still referenced; keeping superseded object on disk and retrying"
                             );
+                            self.submit_later(ObjOp::Delete {
+                                store,
+                                key,
+                                sync_before: Some(target),
+                            });
                             return RunOutcome::Done;
                         }
                         Err(e) => {
@@ -1468,8 +1473,13 @@ impl DataNode {
                                 ?target,
                                 %store,
                                 error = %e,
-                                "syncing replacement object before delete failed; keeping superseded object on disk"
+                                "syncing replacement object before delete failed; keeping superseded object on disk and retrying"
                             );
+                            self.submit_later(ObjOp::Delete {
+                                store,
+                                key,
+                                sync_before: Some(target),
+                            });
                             return RunOutcome::Done;
                         }
                     }
