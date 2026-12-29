@@ -16,11 +16,94 @@ const SHARDS: usize = 8;
 /// How long until a deletion that found its object claimed looks again.
 const CLAIMED_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Minimum interval between repeated log lines for a persistently failing
+/// `sync_replacement_before_delete` retry (#1603 R4).
+const SYNC_RETRY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Maximum object size copied on a non-reflink filesystem (ext4/tmpfs) to keep
 /// the previous generation intact during a non-truncating rewrite without a
 /// synchronous metadata barrier. Larger single-link objects sync metadata
 /// durably first and rekey in place.
-const REWRITE_COPY_THRESHOLD: u64 = 64 << 20;
+const REWRITE_COPY_THRESHOLD: u64 = 4 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncFaultKind {
+    Missing,
+    Io,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FaultLogEntry {
+    kind: SyncFaultKind,
+    last_logged: std::time::Instant,
+    suppressed: u64,
+}
+
+/// Per-object log rate limiter for persistent `sync_replacement_before_delete`
+/// retries: logs the first failure immediately, suppresses repeats within
+/// `interval` while counting them, logs again once `interval` elapses (or when
+/// the failure kind changes), and clears state on recovery.
+#[derive(Default)]
+struct FaultLogLimiter {
+    entries: HashMap<(StoreId, ObjectKey), FaultLogEntry>,
+}
+
+impl FaultLogLimiter {
+    /// Record a retryable failure at `now`. Returns `Some(suppressed)` when the
+    /// caller should emit a log line now, or `None` when suppressed.
+    fn record_at(
+        &mut self,
+        store: StoreId,
+        key: ObjectKey,
+        kind: SyncFaultKind,
+        now: std::time::Instant,
+        interval: std::time::Duration,
+    ) -> Option<u64> {
+        match self.entries.get_mut(&(store, key)) {
+            None => {
+                self.entries.insert(
+                    (store, key),
+                    FaultLogEntry {
+                        kind,
+                        last_logged: now,
+                        suppressed: 0,
+                    },
+                );
+                Some(0)
+            }
+            Some(entry) => {
+                if entry.kind != kind
+                    || now.saturating_duration_since(entry.last_logged) >= interval
+                {
+                    let suppressed = std::mem::take(&mut entry.suppressed);
+                    entry.kind = kind;
+                    entry.last_logged = now;
+                    Some(suppressed)
+                } else {
+                    entry.suppressed = entry.suppressed.saturating_add(1);
+                    None
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, store: StoreId, key: ObjectKey, kind: SyncFaultKind) -> Option<u64> {
+        self.record_at(
+            store,
+            key,
+            kind,
+            std::time::Instant::now(),
+            SYNC_RETRY_LOG_INTERVAL,
+        )
+    }
+
+    /// Clear throttle state once the object recovers or leaves the retry loop.
+    /// Returns the number of suppressed repeats since the last emitted log if
+    /// an entry existed.
+    fn clear(&mut self, store: StoreId, key: ObjectKey) -> Option<u64> {
+        self.entries.remove(&(store, key)).map(|e| e.suppressed)
+    }
+}
 
 /// A local or archive object delete held until a majority of voters has
 /// durably persisted `meta.sqlite` through `index` (#1603).
@@ -204,6 +287,9 @@ pub struct DataNode {
     /// voters has durably persisted `meta.sqlite` through their invalidating
     /// Raft log index (#1603).
     held_deletes: Mutex<HashMap<(StoreId, ObjectKey), HeldDelete>>,
+    /// Per-object log rate limiter for persistent `sync_replacement_before_delete`
+    /// retries (#1603 R4).
+    sync_fault_log: Mutex<FaultLogLimiter>,
     held_notify: Arc<Notify>,
     ready_notify: Notify,
     pub(crate) release_notify: Notify,
@@ -337,6 +423,7 @@ impl DataNode {
             st: Mutex::new(State::default()),
             claims: Arc::default(),
             held_deletes: Mutex::new(HashMap::new()),
+            sync_fault_log: Mutex::new(FaultLogLimiter::default()),
             held_notify: Arc::new(Notify::new()),
             ready_notify: Notify::new(),
             release_notify: Notify::new(),
@@ -1087,7 +1174,7 @@ impl DataNode {
         }
     }
 
-    fn take_ready_held_deletes(&self) -> Vec<(StoreId, ObjectKey, HeldDelete)> {
+    fn release_ready_held_deletes(&self) -> usize {
         let durable = self
             .meta
             .get()
@@ -1097,17 +1184,38 @@ impl DataNode {
             .iter()
             .filter_map(|(&k, h)| (h.index <= durable).then_some(k))
             .collect();
-        let mut out = Vec::with_capacity(ready_keys.len());
+        let mut ready = Vec::with_capacity(ready_keys.len());
         for k in ready_keys {
             if let Some(h) = held.remove(&k) {
-                out.push((k.0, k.1, h));
+                ready.push((k.0, k.1, h));
             }
         }
         // Dispatch earlier commits / generations first so a chain of rewrites
         // (`gen 1 -> gen 2 -> gen 3`) on the same file always syncs `gen 2`
         // before unlinking `gen 1`, then syncs `gen 3` before unlinking `gen 2`.
-        out.sort_by_key(|(_, key, h)| (h.index, key.generation));
-        out
+        ready.sort_by_key(|(_, key, h)| (h.index, key.generation));
+        let n = ready.len();
+        let mut archive_ops = Vec::new();
+        for (store, key, h) in ready {
+            if h.archive {
+                archive_ops.push((store, key));
+            } else {
+                // Enqueue onto the unbounded shard channel while still holding
+                // `held_deletes` so a concurrent `drain_ops()` cannot see
+                // `held_deletes` empty and flush shards before the delete is
+                // queued.
+                self.submit(ObjOp::Delete {
+                    store,
+                    key,
+                    sync_before: h.sync_before,
+                });
+            }
+        }
+        drop(held);
+        for (store, key) in archive_ops {
+            self.spawn_archive_delete(store, key);
+        }
+        n
     }
 
     fn held_index_bounds(&self) -> Option<(u64, u64)> {
@@ -1121,20 +1229,12 @@ impl DataNode {
         (!held.is_empty()).then_some((min_idx, max_idx))
     }
 
-    fn dispatch_released(&self, released: Vec<(StoreId, ObjectKey, HeldDelete)>) -> usize {
-        let n = released.len();
-        for (store, key, h) in released {
-            self.dispatch_delete(store, key, h.archive, h.sync_before);
-        }
-        n
-    }
-
     /// Ensure any currently held object deletes become durably covered and are
     /// dispatched to shard workers (used by `drain_ops()`, space-pressure
     /// reclamation on `ENOSPC`, and `Claim::look` before reusing a held key).
     /// Returns the number of held deletes released.
     pub async fn flush_held_deletes(&self) -> usize {
-        let mut released = self.dispatch_released(self.take_ready_held_deletes());
+        let mut released = self.release_ready_held_deletes();
         let Some((_, max_idx)) = self.held_index_bounds() else {
             return released;
         };
@@ -1151,7 +1251,7 @@ impl DataNode {
                 tracing::debug!(error = %e, "flush_held_deletes: sync_barrier failed; keeping deletes held");
             }
         }
-        released += self.dispatch_released(self.take_ready_held_deletes());
+        released += self.release_ready_held_deletes();
         released
     }
 
@@ -1172,7 +1272,7 @@ impl DataNode {
                 if *stop.borrow() {
                     return;
                 }
-                d.dispatch_released(d.take_ready_held_deletes());
+                d.release_ready_held_deletes();
                 let Some((min_idx, _)) = d.held_index_bounds() else {
                     let notified = held_notify.notified();
                     tokio::pin!(notified);
@@ -1189,7 +1289,7 @@ impl DataNode {
                 };
                 let durable = meta.refresh_cluster_durable_meta(min_idx).await;
                 if durable >= min_idx {
-                    d.dispatch_released(d.take_ready_held_deletes());
+                    d.release_ready_held_deletes();
                     continue;
                 }
                 let poll = (meta.voter_checkpoint_interval() / 4)
@@ -1447,19 +1547,37 @@ impl DataNode {
                     // An unmounted disk: its startup reconciliation removes
                     // the object once it is back (nothing lists it).
                     tracing::warn!(?key, %store, "disk not usable; deleting the copy later");
+                    self.sync_fault_log.lock().clear(store, key);
                     self.st.lock().fenced.remove(&(store, key));
                     return RunOutcome::Done;
                 };
                 if let Some(target) = sync_before {
                     match self.sync_replacement_before_delete(store, &st, target) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if let Some(suppressed) = self.sync_fault_log.lock().clear(store, key) {
+                                tracing::info!(
+                                    ?key,
+                                    ?target,
+                                    %store,
+                                    suppressed,
+                                    "syncing replacement object before delete recovered"
+                                );
+                            }
+                        }
                         Ok(false) => {
-                            tracing::warn!(
-                                ?key,
-                                ?target,
-                                %store,
-                                "replacement object missing while still referenced; keeping superseded object on disk and retrying"
-                            );
+                            if let Some(suppressed) = self.sync_fault_log.lock().record(
+                                store,
+                                key,
+                                SyncFaultKind::Missing,
+                            ) {
+                                tracing::warn!(
+                                    ?key,
+                                    ?target,
+                                    %store,
+                                    suppressed,
+                                    "replacement object missing while still referenced; keeping superseded object on disk and retrying"
+                                );
+                            }
                             self.submit_later(ObjOp::Delete {
                                 store,
                                 key,
@@ -1468,13 +1586,20 @@ impl DataNode {
                             return RunOutcome::Done;
                         }
                         Err(e) => {
-                            tracing::error!(
-                                ?key,
-                                ?target,
-                                %store,
-                                error = %e,
-                                "syncing replacement object before delete failed; keeping superseded object on disk and retrying"
-                            );
+                            if let Some(suppressed) =
+                                self.sync_fault_log
+                                    .lock()
+                                    .record(store, key, SyncFaultKind::Io)
+                            {
+                                tracing::error!(
+                                    ?key,
+                                    ?target,
+                                    %store,
+                                    error = %e,
+                                    suppressed,
+                                    "syncing replacement object before delete failed; keeping superseded object on disk and retrying"
+                                );
+                            }
                             self.submit_later(ObjOp::Delete {
                                 store,
                                 key,
@@ -2280,8 +2405,115 @@ async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work:
 
 #[cfg(test)]
 mod tests {
-    use super::{gone, pick_by_room};
-    use nest_types::{NewFiles, StoreId};
+    use super::{
+        CLAIMED_RETRY, FaultLogLimiter, REWRITE_COPY_THRESHOLD, SYNC_RETRY_LOG_INTERVAL,
+        SyncFaultKind, gone, pick_by_room,
+    };
+    use nest_store::ObjectKey;
+    use nest_types::{FileId, Generation, NewFiles, StoreId};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rewrite_copy_threshold_is_4_mib() {
+        assert_eq!(REWRITE_COPY_THRESHOLD, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sync_fault_log_limiter_rate_limits_and_clears_on_recovery() {
+        let mut limiter = FaultLogLimiter::default();
+        let store = StoreId(1);
+        let k1 = ObjectKey::new(FileId(10), Generation(1));
+        let k2 = ObjectKey::new(FileId(11), Generation(1));
+        let t0 = Instant::now();
+
+        // First failure logs immediately with 0 suppressed.
+        assert_eq!(
+            limiter.record_at(store, k1, SyncFaultKind::Io, t0, SYNC_RETRY_LOG_INTERVAL),
+            Some(0)
+        );
+
+        // Retrying every 200 ms for the rest of the 60 s window emits zero logs.
+        let mut suppressed = 0u64;
+        let mut now = t0 + CLAIMED_RETRY;
+        while now.duration_since(t0) < SYNC_RETRY_LOG_INTERVAL {
+            assert_eq!(
+                limiter.record_at(store, k1, SyncFaultKind::Io, now, SYNC_RETRY_LOG_INTERVAL),
+                None
+            );
+            suppressed += 1;
+            now += CLAIMED_RETRY;
+        }
+        assert_eq!(suppressed, 299);
+
+        // A different object still logs immediately while k1 is throttled.
+        assert_eq!(
+            limiter.record_at(
+                store,
+                k2,
+                SyncFaultKind::Missing,
+                t0 + Duration::from_secs(1),
+                SYNC_RETRY_LOG_INTERVAL,
+            ),
+            Some(0)
+        );
+
+        // At t0 + 60 s, k1 logs once more carrying the exact suppressed count.
+        let t60 = t0 + SYNC_RETRY_LOG_INTERVAL;
+        assert_eq!(
+            limiter.record_at(store, k1, SyncFaultKind::Io, t60, SYNC_RETRY_LOG_INTERVAL),
+            Some(299)
+        );
+        // Next repeat within the new 60 s window is suppressed again.
+        assert_eq!(
+            limiter.record_at(
+                store,
+                k1,
+                SyncFaultKind::Io,
+                t60 + CLAIMED_RETRY,
+                SYNC_RETRY_LOG_INTERVAL,
+            ),
+            None
+        );
+
+        // Fault kind transition (Io -> Missing) logs immediately with suppressed count.
+        assert_eq!(
+            limiter.record_at(
+                store,
+                k1,
+                SyncFaultKind::Missing,
+                t60 + Duration::from_secs(1),
+                SYNC_RETRY_LOG_INTERVAL,
+            ),
+            Some(1)
+        );
+        // One more suppressed Missing event before recovery.
+        assert_eq!(
+            limiter.record_at(
+                store,
+                k1,
+                SyncFaultKind::Missing,
+                t60 + Duration::from_secs(2),
+                SYNC_RETRY_LOG_INTERVAL,
+            ),
+            None
+        );
+
+        // Recovery clears throttle state and returns suppressed count since last log.
+        assert_eq!(limiter.clear(store, k1), Some(1));
+        assert_eq!(limiter.clear(store, k1), None);
+
+        // After recovery, a fresh failure logs immediately again.
+        assert_eq!(
+            limiter.record_at(
+                store,
+                k1,
+                SyncFaultKind::Io,
+                t60 + Duration::from_secs(3),
+                SYNC_RETRY_LOG_INTERVAL,
+            ),
+            Some(0)
+        );
+    }
 
     #[test]
     fn new_files_pick_by_room() {

@@ -2000,6 +2000,32 @@ async fn import_move_retry_cleans_verified_identical_sources_and_reports_leftove
     );
 }
 
+/// Probe whether `dir` is on a filesystem supporting `FICLONE` reflinks
+/// (e.g. btrfs/XFS = true; ext4/tmpfs = false).
+fn dir_supports_reflink(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(probe_dir) = tempfile::tempdir_in(dir) else {
+        return false;
+    };
+    let src_path = probe_dir.path().join("src");
+    let dst_path = probe_dir.path().join("dst");
+    if std::fs::write(&src_path, [0u8; 4096]).is_err() {
+        return false;
+    }
+    let Ok(src) = std::fs::File::open(&src_path) else {
+        return false;
+    };
+    let Ok(dst) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dst_path)
+    else {
+        return false;
+    };
+    // SAFETY: valid file descriptors; `FICLONE` takes `src` fd as integer arg.
+    unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) == 0 }
+}
+
 /// Regression test for #1606 (shared-inode aliasing on import) covering BOTH:
 /// - Reflink-capable filesystem (btrfs `/tmp`):
 ///   - `a` + `b` hard-linked (`st_nlink == 2`) with `import --move` -> distinct
@@ -2051,7 +2077,8 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
         }
     };
 
-    // --- Part A: Reflink-capable filesystem (btrfs `/tmp`) ---
+    // --- Part A: Primary store (reflink CoW on btrfs/XFS; copy fallback on ext4) ---
+    let tmp_reflink = dir_supports_reflink(store1.root());
     // A1: hard-linked `a.bin` and `b.bin` (`st_nlink == 2`) with `import --move`.
     let tmp = tempfile::tempdir().unwrap();
     let dup_dir = tmp.path().join("dup-move");
@@ -2071,10 +2098,18 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
     .await;
     assert!(prog.errors.is_empty(), "{prog:?}");
     assert_eq!(prog.files, 2);
-    assert_eq!(
-        prog.copied_bytes, 0,
-        "reflink FS must CoW-clone shared inodes without copying"
-    );
+    if tmp_reflink {
+        assert_eq!(
+            prog.copied_bytes, 0,
+            "reflink FS must CoW-clone shared inodes without copying"
+        );
+    } else {
+        assert_eq!(
+            prog.copied_bytes,
+            orig_bytes.len() as u64,
+            "non-reflink FS must copy duplicate in-import inode"
+        );
+    }
     assert!(!dup_dir.exists());
 
     let iso_dir = c.lookup(1, FileId::ROOT, "iso-dup").unwrap();
@@ -2140,52 +2175,61 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
     );
     assert_eq!(m_solo.nlink(), 1);
 
-    // A3: unsealed non-`--move` (`move: false, seal: None`) reflinks on btrfs
+    // A3: unsealed non-`--move` (`move: false, seal: None`) reflinks on btrfs/XFS
     // so the store object does not share an inode with the retained source.
-    let keep_dir = tmp.path().join("keep-src");
-    std::fs::create_dir_all(&keep_dir).unwrap();
-    let keep_src_file = keep_dir.join("writable.bin");
-    std::fs::write(&keep_src_file, b"source-before-edit").unwrap();
-    let keep_orig_ino = std::fs::metadata(&keep_src_file).unwrap().ino();
-    let (prog, _) = run_imp(ImportOptions {
-        src: keep_dir.clone(),
-        dst: "/iso-keep".into(),
-        r#move: false,
-        seal: SealMode::None,
-        copy: false,
-    })
-    .await;
-    assert!(prog.errors.is_empty(), "{prog:?}");
-    assert_eq!(prog.files, 1);
-    assert_eq!(prog.copied_bytes, 0);
-    let keep_dst = c.lookup(1, FileId::ROOT, "iso-keep").unwrap();
-    let f_keep = c.lookup(1, keep_dst, "writable.bin").unwrap();
-    let k_keep = ObjectKey::new(f_keep, c.attr(1, f_keep).unwrap().generation);
-    let m_keep = std::fs::symlink_metadata(store1.path(k_keep)).unwrap();
-    assert_ne!(
-        m_keep.ino(),
-        keep_orig_ino,
-        "unsealed non---move on reflink FS must not share inode with retained source"
-    );
-    assert_eq!(m_keep.nlink(), 1);
-    assert_eq!(std::fs::metadata(&keep_src_file).unwrap().nlink(), 1);
-    // Editing the retained source on disk leaves SparkNest's copy intact.
-    std::fs::write(&keep_src_file, b"source-MODIFIED!!").unwrap();
-    assert_eq!(read_all_file(&c, 1, f_keep).await, b"source-before-edit");
+    // On non-reflink filesystems (ext4), unsealed non-`--move` keeps a hard link
+    // rather than silently full-copying, so skip this reflink-specific check.
+    if tmp_reflink {
+        let keep_dir = tmp.path().join("keep-src");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let keep_src_file = keep_dir.join("writable.bin");
+        std::fs::write(&keep_src_file, b"source-before-edit").unwrap();
+        let keep_orig_ino = std::fs::metadata(&keep_src_file).unwrap().ino();
+        let (prog, _) = run_imp(ImportOptions {
+            src: keep_dir.clone(),
+            dst: "/iso-keep".into(),
+            r#move: false,
+            seal: SealMode::None,
+            copy: false,
+        })
+        .await;
+        assert!(prog.errors.is_empty(), "{prog:?}");
+        assert_eq!(prog.files, 1);
+        assert_eq!(prog.copied_bytes, 0);
+        let keep_dst = c.lookup(1, FileId::ROOT, "iso-keep").unwrap();
+        let f_keep = c.lookup(1, keep_dst, "writable.bin").unwrap();
+        let k_keep = ObjectKey::new(f_keep, c.attr(1, f_keep).unwrap().generation);
+        let m_keep = std::fs::symlink_metadata(store1.path(k_keep)).unwrap();
+        assert_ne!(
+            m_keep.ino(),
+            keep_orig_ino,
+            "unsealed non---move on reflink FS must not share inode with retained source"
+        );
+        assert_eq!(m_keep.nlink(), 1);
+        assert_eq!(std::fs::metadata(&keep_src_file).unwrap().nlink(), 1);
+        // Editing the retained source on disk leaves SparkNest's copy intact.
+        std::fs::write(&keep_src_file, b"source-MODIFIED!!").unwrap();
+        assert_eq!(read_all_file(&c, 1, f_keep).await, b"source-before-edit");
+    } else {
+        eprintln!("skipped A3: TMPDIR filesystem does not support FICLONE reflinks");
+    }
 
-    // A4: sealed non-`--move` (`move: false, seal: All`) on btrfs:
+    // A4: sealed non-`--move` (`move: false, seal: All`):
     // - External hard link (`st_nlink == 2`) MUST hard-link (preserving ADR-096
     //   `user.sparknest.backing` == source inode with `nlink == 3`).
     // - Duplicate `dup-a.bin` + `dup-b.bin` in the same import keeps hard link
-    //   for the first and reflinks the second to a distinct store inode.
+    //   for the first and reflinks (or copies on non-reflink FS) the second to
+    //   a distinct store inode.
     // - Re-importing a file whose inode ALREADY belongs to a store object
-    //   reflinks the second store object so two store objects never alias.
+    //   reflinks (or copies on non-reflink FS) the second store object so two
+    //   store objects never alias.
     let sealed_dir = tmp.path().join("sealed-keep");
     let sealed_ext = tmp.path().join("sealed-external");
     std::fs::create_dir_all(&sealed_dir).unwrap();
     std::fs::create_dir_all(&sealed_ext).unwrap();
     let ext_file = sealed_dir.join("ext.bin");
-    std::fs::write(&ext_file, b"adr096-external-hardlink").unwrap();
+    let ext_bytes = b"adr096-external-hardlink";
+    std::fs::write(&ext_file, ext_bytes).unwrap();
     std::fs::hard_link(&ext_file, sealed_ext.join("ext-staging.bin")).unwrap();
     assert_eq!(std::fs::metadata(&ext_file).unwrap().nlink(), 2);
 
@@ -2211,7 +2255,8 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
     assert_eq!(m_sext.nlink(), 3);
 
     // Re-importing `ext.bin` (already a store object) sealed non-`--move` MUST
-    // isolate via reflink rather than aliasing two store objects together.
+    // isolate via reflink (or copy on non-reflink FS) rather than aliasing two
+    // store objects together.
     let (prog_re, _) = run_imp(ImportOptions {
         src: sealed_dir.clone(),
         dst: "/iso-sealed-ext-reimport".into(),
@@ -2221,7 +2266,11 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
     })
     .await;
     assert!(prog_re.errors.is_empty(), "{prog_re:?}");
-    assert_eq!(prog_re.copied_bytes, 0);
+    if tmp_reflink {
+        assert_eq!(prog_re.copied_bytes, 0);
+    } else {
+        assert_eq!(prog_re.copied_bytes, ext_bytes.len() as u64);
+    }
     let d_sre = c
         .lookup(1, FileId::ROOT, "iso-sealed-ext-reimport")
         .unwrap();
@@ -2233,12 +2282,13 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
             .unwrap()
             .ino(),
         std::fs::symlink_metadata(store1.path(k_sre)).unwrap().ino(),
-        "re-importing an already-stored sealed inode must reflink to a distinct store inode"
+        "re-importing an already-stored sealed inode must isolate to a distinct store inode"
     );
 
     let sealed_dup = tmp.path().join("sealed-dup");
     std::fs::create_dir_all(&sealed_dup).unwrap();
-    std::fs::write(sealed_dup.join("dup-a.bin"), b"dup-sealed-bytes").unwrap();
+    let dup_sealed_bytes = b"dup-sealed-bytes";
+    std::fs::write(sealed_dup.join("dup-a.bin"), dup_sealed_bytes).unwrap();
     std::fs::hard_link(sealed_dup.join("dup-a.bin"), sealed_dup.join("dup-b.bin")).unwrap();
     let (prog_dup, _) = run_imp(ImportOptions {
         src: sealed_dup.clone(),
@@ -2249,7 +2299,11 @@ async fn shared_inode_import_isolates_store_objects_on_reflink_and_non_reflink_s
     })
     .await;
     assert!(prog_dup.errors.is_empty(), "{prog_dup:?}");
-    assert_eq!(prog_dup.copied_bytes, 0);
+    if tmp_reflink {
+        assert_eq!(prog_dup.copied_bytes, 0);
+    } else {
+        assert_eq!(prog_dup.copied_bytes, dup_sealed_bytes.len() as u64);
+    }
     let d_sdup = c.lookup(1, FileId::ROOT, "iso-sealed-dup").unwrap();
     let f_sda = c.lookup(1, d_sdup, "dup-a.bin").unwrap();
     let f_sdb = c.lookup(1, d_sdup, "dup-b.bin").unwrap();
@@ -3214,6 +3268,7 @@ async fn unseal_succeeds_with_offline_holder_and_rewrite_isolates_shared_inode()
     );
 
     // Replicate `twin_a` to node 2, then stop node 2 so a holder is offline.
+    c.converge().await;
     assert!(c.node(2).vfs.replicate_here(twin_a).await.unwrap() > 0);
     c.converge().await;
     c.stop(2).await;
@@ -3343,6 +3398,7 @@ async fn unseal_succeeds_with_offline_holder_and_rewrite_isolates_shared_inode()
         "sealed no-copy import on tmpfs must keep hard-linked inode"
     );
 
+    c.converge().await;
     let unsealed_shm = c.node(2).vfs.seal(twin_a_shm, false).await.unwrap();
     assert!(!unsealed_shm.sealed);
 
@@ -3387,8 +3443,9 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
     })
     .await;
 
-    // Create an 8 MiB durable file solely on node 1.
-    let payload: Vec<u8> = (0..(8 << 20))
+    // Create a 2 MiB durable file solely on node 1 (<= 4 MiB REWRITE_COPY_THRESHOLD
+    // so both reflink and non-reflink stores enter the staged clone/copy path).
+    let payload: Vec<u8> = (0..(2 << 20))
         .map(|i| ((i * 31 + 7) & 0xff) as u8)
         .collect();
     let f = write_stable_file(&c, 1, "big-rewrite.bin", &payload).await;
@@ -3427,8 +3484,8 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
     );
     assert_eq!(store1.size(k1).unwrap(), payload.len() as u64);
 
-    // 2. Find the staged `.clone.` file in `staging/` and truncate it to 3 MiB
-    //    (reproducing SIGKILL mid-FICLONE leaving 3 of 8 MiB on btrfs).
+    // 2. Find the staged `.clone.` file in `staging/` and truncate it to 1 MiB
+    //    (reproducing SIGKILL mid-clone leaving 1 of 2 MiB).
     let staging_dir = c.state_dir(1).join("staging");
     let staged_files: Vec<_> = std::fs::read_dir(&staging_dir)
         .unwrap()
@@ -3445,7 +3502,7 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
         .write(true)
         .open(&staged_files[0])
         .unwrap()
-        .set_len(3 << 20)
+        .set_len(1 << 20)
         .unwrap();
 
     // 3. Snapshot node 1's state dir right here (as if `SIGKILL` hit mid-clone
@@ -3484,7 +3541,7 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
         "orphan staging file must be discarded on restart"
     );
 
-    // Startup duties finalize the recovered working object -> full 8 MiB intact!
+    // Startup duties finalize the recovered working object -> full 2 MiB intact!
     c.eventually("recovered file stable", Duration::from_secs(10), |c| {
         c.attr(1, f)
             .is_some_and(|a| a.gen_state == GenState::Stable && a.size == payload.len() as u64)
@@ -3493,7 +3550,7 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
     assert_eq!(
         read_all_file(&c, 1, f).await,
         payload,
-        "all 8 MiB must survive mid-clone kill without truncation"
+        "all 2 MiB must survive mid-clone kill without truncation"
     );
     // And `k1` stays intact on disk while voters 2 & 3 have not synced yet!
     assert!(
@@ -4288,6 +4345,68 @@ async fn rewrite_first_write_skips_inline_fsync_and_try_write_now_reclaims_held_
     store1.set_free(None);
     store1.set_reserve(0);
     c.node(1).vfs.release(fh, None).await;
+    c.eventually("fast-rewrite finalized", Duration::from_secs(10), |c| {
+        c.attr(1, f)
+            .is_some_and(|a| a.gen_state == GenState::Stable)
+    })
+    .await;
+
+    // 3. Above `REWRITE_COPY_THRESHOLD` (4 MiB): a 5 MiB single-link rewrite
+    //    on a non-reflink FS (ext4) takes the metadata-sync + in-place `rekey`
+    //    path without duplicating 5 MiB into `held_deletes`, while a reflink FS
+    //    (btrfs/XFS) still CoW-reflinks in O(1).
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let big_payload = vec![0x44u8; 5 << 20];
+        let f_big = write_stable_file(&c, 1, "above-4m-threshold.bin", &big_payload).await;
+        let kb1 = ObjectKey::new(f_big, c.attr(1, f_big).unwrap().generation);
+        let kb2 = ObjectKey::new(f_big, Generation(kb1.generation.0 + 1));
+        let orig_ino = std::fs::symlink_metadata(store1.path(kb1)).unwrap().ino();
+        checkpoint_baseline_and_freeze(&c).await;
+
+        let (fh_big, _) = c.node(1).vfs.open(f_big, oflags::WRONLY).await.unwrap();
+        c.node(1)
+            .vfs
+            .write(fh_big, 0, vec![0x55u8; 4096])
+            .await
+            .unwrap();
+
+        if dir_supports_reflink(store1.root()) {
+            assert!(store1.exists(kb1) && store1.exists(kb2));
+            assert_ne!(
+                std::fs::symlink_metadata(store1.path(kb2)).unwrap().ino(),
+                orig_ino,
+                "reflink FS should CoW-clone 5 MiB file to a distinct inode"
+            );
+        } else {
+            assert!(
+                !store1.exists(kb1),
+                "non-reflink >4 MiB rewrite must rekey in place without leaving a held copy"
+            );
+            assert!(store1.exists(kb2));
+            assert_eq!(
+                std::fs::symlink_metadata(store1.path(kb2)).unwrap().ino(),
+                orig_ino,
+                "non-reflink >4 MiB rewrite must rename the existing inode in place"
+            );
+            assert!(
+                !c.node(1).data.has_held_deletes(),
+                "non-reflink >4 MiB in-place rekey must leave zero held deletes"
+            );
+        }
+
+        c.node(1).vfs.release(fh_big, None).await;
+        c.eventually("above-4m finalized", Duration::from_secs(10), |c| {
+            c.attr(1, f_big)
+                .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == kb2.generation)
+        })
+        .await;
+        let got = read_all_file(&c, 1, f_big).await;
+        assert_eq!(got.len(), 5 << 20);
+        assert!(got[..4096].iter().all(|&b| b == 0x55));
+        assert!(got[4096..].iter().all(|&b| b == 0x44));
+    }
 }
 
 /// Regression test for #1603 R2 review (#53329 [IMPORTANT #1]):
