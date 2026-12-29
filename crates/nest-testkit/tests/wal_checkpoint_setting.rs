@@ -22,12 +22,16 @@
 use nest_data::vfs::oflags;
 use nest_meta::Command;
 use nest_place::import::{ImportOptions, SealMode};
+use nest_place::spec::Selector;
 use nest_raft::storage_hook::{DbKind, EventKind, FsyncKind, HookEvent, HookGuard};
 use nest_store::ObjectKey;
+use nest_store::storage_hook::{StoreEventKind, StoreHookGuard, parse_object_name};
 use nest_testkit::TestCluster;
-use nest_types::{FileId, GenState, NodeId, Setting};
+use nest_types::{FileId, GenState, Generation, NestError, NodeId, Setting};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 async fn api_call(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
@@ -987,4 +991,773 @@ async fn voter_orderly_shutdown_syncs_both_wals_before_clean_marker_and_survives
     let f2 = write_stable_file(&c, 2, "after-reboot.bin", b"healthy").await;
     c.converge().await;
     assert_eq!(read_all_file(&c, 1, f2).await, b"healthy");
+}
+
+async fn write_stable_in(
+    c: &TestCluster,
+    node: u64,
+    parent: FileId,
+    name: &str,
+    data: &[u8],
+) -> FileId {
+    let v = &c.node(node).vfs;
+    let (a, fh, _) = v
+        .create(
+            parent,
+            name.as_bytes(),
+            0o644,
+            oflags::WRONLY | oflags::EXCL,
+        )
+        .await
+        .unwrap();
+    v.write(fh, 0, data.to_vec()).await.unwrap();
+    v.release(fh, None).await;
+    c.eventually("file stable", Duration::from_secs(10), |c| {
+        c.attr(node, a.id)
+            .is_some_and(|x| x.gen_state == GenState::Stable)
+    })
+    .await;
+    a.id
+}
+
+fn collect_object_keys(state_dir: &Path) -> HashSet<ObjectKey> {
+    let mut keys = HashSet::new();
+    let objects = state_dir.join("objects");
+    let Ok(shards) = std::fs::read_dir(&objects) else {
+        return keys;
+    };
+    for shard in shards.flatten() {
+        let Ok(entries) = std::fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Some(k) = parse_object_name(&entry.file_name().to_string_lossy()) {
+                keys.insert(k);
+            }
+        }
+    }
+    keys
+}
+
+/// Strict power-cut disk snapshot:
+/// - Keeps `meta.sqlite-wal` / `raft.sqlite-wal` ONLY when that DB fsynced.
+/// - Drops volatile `-shm` files and `run.json`.
+/// - Under `objects/<xx>/<name>`, keeps an object ONLY if its `ObjectKey` is in
+///   `durable_objects` (either pre-cut baseline or proven by `StoreHookGuard`
+///   to have BOTH `SyncObject` AND post-link `SyncDir`). Any unsynced object
+///   link is dropped, modeling a power cut before btrfs/ext4 transaction commit.
+fn copy_durable_state_strict(
+    from: &Path,
+    to: &Path,
+    keep_meta_wal: bool,
+    keep_raft_wal: bool,
+    durable_objects: &HashSet<ObjectKey>,
+) {
+    fn walk(
+        root: &Path,
+        from: &Path,
+        to: &Path,
+        keep_meta_wal: bool,
+        keep_raft_wal: bool,
+        durable_objects: &HashSet<ObjectKey>,
+    ) {
+        std::fs::create_dir_all(to).unwrap();
+        let in_objects = from.strip_prefix(root).is_ok_and(|rel| {
+            rel.components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "objects")
+        });
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.ends_with("-shm")
+                || name_str == "run.json"
+                || (!keep_meta_wal && name_str == "meta.sqlite-wal")
+                || (!keep_raft_wal && name_str == "raft.sqlite-wal")
+            {
+                continue;
+            }
+            let dest = to.join(&name);
+            if path.is_dir() {
+                walk(
+                    root,
+                    &path,
+                    &dest,
+                    keep_meta_wal,
+                    keep_raft_wal,
+                    durable_objects,
+                );
+            } else if path.is_file() {
+                if in_objects
+                    && let Some(key) = parse_object_name(&name_str)
+                    && !durable_objects.contains(&key)
+                {
+                    // Unsynced object link vanishes on power cut.
+                    continue;
+                }
+                std::fs::copy(&path, &dest).unwrap();
+            }
+        }
+    }
+    walk(
+        from,
+        from,
+        to,
+        keep_meta_wal,
+        keep_raft_wal,
+        durable_objects,
+    );
+}
+
+/// Regression test for #1599 R3 [IMPORTANT] 1:
+/// Verifies `sync_metadata()` barrier counts scale as `O(N / 256)` — NOT `O(N)` —
+/// across both:
+/// 1. `import --move` with 300 regular files + 300 symlinks (+ 10 adopted blobs):
+///    <= 4 barriers (3 batches for 610 entries), not 300 or 600+.
+/// 2. Evicting 300 files via `placer.evict` (`admin.rs::evict` ->
+///    `evict_from_batch` -> `evict_generations_batch`): 2 barriers (<= 4), not 300;
+///    plus mixed valid/refused/stale items inside `evict_generations_batch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batched_eviction_and_import_move_barriers_scale_o_n_over_256() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    // Pre-create 10 blobs solely on voter 2 under `/bulk/blobs/` so voter 1
+    // exercises batched adopted-blob source unlinks alongside files + symlinks.
+    let bulk_dir = c
+        .node(2)
+        .vfs
+        .mkdir(FileId::ROOT, b"bulk", 0o755)
+        .await
+        .unwrap()
+        .id;
+    let blobs_dir = c
+        .node(2)
+        .vfs
+        .mkdir(bulk_dir, b"blobs", 0o755)
+        .await
+        .unwrap()
+        .id;
+    let mut adopted_ids = Vec::new();
+    for i in 0..10usize {
+        let name = format!("blob-{i:03}");
+        let body = format!("adopted-blob-payload-{i:03}-{}", "b".repeat(40));
+        let id = write_stable_in(&c, 2, blobs_dir, &name, body.as_bytes()).await;
+        adopted_ids.push((id, name, body));
+    }
+    c.converge().await;
+
+    // External source tree on same filesystem (`/tmp`) with:
+    // - 300 regular files in `files/`
+    // - 300 symlinks in `links/`
+    // - 10 matching blobs in `blobs/` (adopted by voter 1)
+    let src_root = tempfile::tempdir().unwrap();
+    let src_dir = src_root.path().join("incoming");
+    std::fs::create_dir_all(src_dir.join("files")).unwrap();
+    std::fs::create_dir_all(src_dir.join("links")).unwrap();
+    std::fs::create_dir_all(src_dir.join("blobs")).unwrap();
+    for i in 0..300usize {
+        let fname = format!("f-{i:03}.bin");
+        let body = format!("regular-file-{i:03}-{}", "x".repeat(48));
+        std::fs::write(src_dir.join("files").join(&fname), body.as_bytes()).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../files/{fname}"),
+            src_dir.join("links").join(format!("l-{i:03}.lnk")),
+        )
+        .unwrap();
+    }
+    for (_, name, body) in &adopted_ids {
+        std::fs::write(src_dir.join("blobs").join(name), body.as_bytes()).unwrap();
+    }
+
+    let hooks: Vec<_> = (1..=3)
+        .map(|id| HookGuard::register(c.state_dir(id)))
+        .collect();
+    for h in &hooks {
+        h.reset_stats();
+    }
+
+    // 1. Run `import --move` (`copy: false` -> real hard links) for 300 files +
+    //    300 symlinks + 10 adopted blobs = 610 entries (ceil(610 / 256) = 3).
+    let job = c.node(1).placer.import(ImportOptions {
+        src: src_dir.clone(),
+        dst: "/bulk".into(),
+        r#move: true,
+        seal: SealMode::Auto,
+        copy: false,
+    });
+    c.eventually(
+        "bulk import --move finished",
+        Duration::from_secs(30),
+        |c| {
+            c.node(1)
+                .placer
+                .import_progress(job)
+                .is_some_and(|p| p.finished)
+        },
+    )
+    .await;
+    let prog = c.node(1).placer.import_progress(job).unwrap();
+    assert!(prog.errors.is_empty(), "import errors: {prog:?}");
+    assert_eq!(prog.files, 300);
+    assert_eq!(prog.symlinks, 300);
+    assert_eq!(prog.adopted, 10);
+    assert!(!src_dir.exists(), "source tree must be completely moved");
+
+    let import_meta_syncs: Vec<u64> = hooks.iter().map(|h| h.stats().meta_fsyncs).collect();
+    let import_raft_syncs: Vec<u64> = hooks.iter().map(|h| h.stats().raft_fsyncs).collect();
+    for (idx, h) in hooks.iter().enumerate() {
+        let st = h.stats();
+        assert_eq!(
+            st.checkpoint_fsyncs,
+            0,
+            "voter {}: unexpected checkpoint under 3600 s interval: {st:?}",
+            idx + 1
+        );
+        assert!(
+            st.meta_fsyncs <= 4 && st.raft_fsyncs <= 4,
+            "voter {}: 300 files + 300 symlinks + 10 adopted blobs must batch Sync barriers to <= 4 (O(N/256)), got {st:?}",
+            idx + 1
+        );
+    }
+    let max_import_barriers = *import_meta_syncs.iter().max().unwrap();
+    assert!(
+        (3..=4).contains(&max_import_barriers),
+        "expected 3..=4 barriers for 610 moved entries, got meta={import_meta_syncs:?} raft={import_raft_syncs:?}"
+    );
+    eprintln!(
+        "measured import --move (300 files + 300 symlinks + 10 adopted): meta_fsyncs={import_meta_syncs:?}, raft_fsyncs={import_raft_syncs:?}"
+    );
+
+    // Spot-check imported files, symlinks, and adopted blobs.
+    c.converge().await;
+    let files_dir = c.lookup(1, bulk_dir, "files").unwrap();
+    let links_dir = c.lookup(1, bulk_dir, "links").unwrap();
+    for i in [0usize, 127, 255, 299] {
+        let f = c.lookup(1, files_dir, &format!("f-{i:03}.bin")).unwrap();
+        let want = format!("regular-file-{i:03}-{}", "x".repeat(48));
+        assert_eq!(read_all_file(&c, 2, f).await, want.as_bytes());
+        let l = c.lookup(1, links_dir, &format!("l-{i:03}.lnk")).unwrap();
+        assert_eq!(
+            c.node(2).vfs.readlink(l).unwrap(),
+            format!("../files/f-{i:03}.bin").as_bytes()
+        );
+    }
+
+    // 2. Replicate all 300 regular files under `/bulk/files` from n1 -> n2,
+    //    then evict all 300 from n1 via `placer.evict` (`admin.rs::evict` ->
+    //    `evict_from_batch` -> `evict_generations_batch`).
+    let rep_job = c
+        .node(1)
+        .placer
+        .replicate(
+            Selector::parse("/bulk/files", "/hub").unwrap(),
+            vec!["n2".into()],
+            8,
+        )
+        .await
+        .unwrap();
+    c.eventually("replicate 300 files to n2", Duration::from_secs(30), |c| {
+        c.node(1).placer.job(rep_job).is_some_and(|j| j.finished)
+    })
+    .await;
+    let rj = c.node(1).placer.job(rep_job).unwrap();
+    assert!(rj.error.is_none(), "replicate failed: {rj:?}");
+    c.converge().await;
+
+    for h in &hooks {
+        h.reset_stats();
+    }
+
+    let reports = c
+        .node(1)
+        .placer
+        .evict(
+            &Selector::parse("/bulk/files", "/hub").unwrap(),
+            &["n1".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].removed, 300, "evict report: {:?}", reports[0]);
+    assert!(
+        reports[0].refused.is_empty(),
+        "unexpected refused evictions: {:?}",
+        reports[0].refused
+    );
+
+    let evict_meta_syncs: Vec<u64> = hooks.iter().map(|h| h.stats().meta_fsyncs).collect();
+    let evict_raft_syncs: Vec<u64> = hooks.iter().map(|h| h.stats().raft_fsyncs).collect();
+    for (idx, h) in hooks.iter().enumerate() {
+        let st = h.stats();
+        assert_eq!(
+            st.checkpoint_fsyncs,
+            0,
+            "voter {}: unexpected checkpoint during eviction: {st:?}",
+            idx + 1
+        );
+        assert!(
+            st.meta_fsyncs <= 4 && st.raft_fsyncs <= 4,
+            "voter {}: 300 evicted files must batch Sync barriers to <= 4 (O(N/256)), got {st:?}",
+            idx + 1
+        );
+    }
+    let max_evict_barriers = *evict_meta_syncs.iter().max().unwrap();
+    assert_eq!(
+        max_evict_barriers, 2,
+        "expected exactly 2 barriers (ceil(300/256)) for 300 evicted files, got meta={evict_meta_syncs:?} raft={evict_raft_syncs:?}"
+    );
+    eprintln!(
+        "measured placer.evict (300 files): meta_fsyncs={evict_meta_syncs:?}, raft_fsyncs={evict_raft_syncs:?}"
+    );
+
+    // Verify n1's copies are gone while n2 still serves all 300 files.
+    let f0 = c.lookup(1, files_dir, "f-000.bin").unwrap();
+    let f299 = c.lookup(1, files_dir, "f-299.bin").unwrap();
+    let k0 = ObjectKey::new(f0, c.attr(1, f0).unwrap().generation);
+    let k299 = ObjectKey::new(f299, c.attr(1, f299).unwrap().generation);
+    c.eventually(
+        "evicted objects deleted on n1",
+        Duration::from_secs(10),
+        |c| !c.node(1).data.store().exists(k0) && !c.node(1).data.store().exists(k299),
+    )
+    .await;
+    assert!(c.node(2).data.store().exists(k0));
+    assert!(c.node(2).data.store().exists(k299));
+
+    // 3. Mixed batch in `evict_generations_batch`: valid copies succeed while
+    //    last-copy and stale-generation entries return per-item errors, sharing
+    //    ONE `sync_metadata()` barrier.
+    let sole_on_n1 = write_stable_file(&c, 1, "sole-copy.bin", b"only-on-n1").await;
+    let sole_gen = c.attr(1, sole_on_n1).unwrap().generation;
+    let b0 = adopted_ids[0].0;
+    let b1 = adopted_ids[1].0;
+    let b2 = adopted_ids[2].0;
+    let b0_gen = c.attr(1, b0).unwrap().generation;
+    let b1_gen = c.attr(1, b1).unwrap().generation;
+    let n1_store = NodeId(1).live_store();
+    c.converge().await;
+
+    for h in &hooks {
+        h.reset_stats();
+    }
+    let mixed = c
+        .node(1)
+        .vfs
+        .evict_generations_batch(&[
+            (b0, b0_gen, n1_store),
+            (sole_on_n1, sole_gen, n1_store),
+            (b2, Generation(999), n1_store),
+            (b1, b1_gen, n1_store),
+        ])
+        .await;
+    assert_eq!(mixed.len(), 4);
+    assert!(mixed[0].is_ok(), "b0 should evict: {:?}", mixed[0]);
+    assert!(
+        matches!(mixed[1], Err(NestError::Busy(_))),
+        "sole copy must be refused with Busy: {:?}",
+        mixed[1]
+    );
+    assert_eq!(
+        mixed[2],
+        Err(NestError::NotFound),
+        "stale gen must return NotFound: {:?}",
+        mixed[2]
+    );
+    assert!(mixed[3].is_ok(), "b1 should evict: {:?}", mixed[3]);
+    let mixed_max_syncs = hooks.iter().map(|h| h.stats().meta_fsyncs).max().unwrap();
+    assert_eq!(
+        mixed_max_syncs, 1,
+        "mixed batch of 2 valid + 2 refused items must share 1 Sync barrier"
+    );
+}
+
+/// Regression test for #1599 R3 [IMPORTANT] 2:
+/// Proves that for BOTH `import --move` hard-links (including read-only 0444
+/// files) AND adopted blobs (`adopt_local_at` via `import --move` and direct
+/// `adopt_local`):
+/// 1. Strict ordering holds on one unified causal timeline:
+///    `HardLink -> SyncObject & SyncDir -> Meta DiskWrite -> Meta SyncWal -> Raft SyncWal`
+///    before any source unlink.
+/// 2. Under a strict power-cut simulator that DROPS any object in `objects/`
+///    whose file and parent shard dir were not both fsynced (verified with a
+///    negative self-check), an immediate all-host power cut recovers 100%
+///    intact with `rep.lost() == 0` and zero `.lost+found` entries — even when
+///    voter 1's adopted hard-links are the sole surviving copies in the cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hard_linked_import_move_and_adopted_blobs_fsync_objects_and_dirs_before_barrier_and_survive_power_cut()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TimelineEvent {
+        Store(StoreEventKind),
+        Raft(HookEvent),
+    }
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    // Baseline durable state: pre-create two blobs solely on voter 2 under
+    // `/moved/blobs/` so voter 1 will adopt one via `import --move`
+    // (`adopt_local_at`) and one via direct `adopt_local`.
+    let base_payload = b"baseline-on-n1";
+    let base_id = write_stable_file(&c, 1, "base.bin", base_payload).await;
+    let moved_dir = c
+        .node(2)
+        .vfs
+        .mkdir(FileId::ROOT, b"moved", 0o755)
+        .await
+        .unwrap()
+        .id;
+    let blobs_dir = c
+        .node(2)
+        .vfs
+        .mkdir(moved_dir, b"blobs", 0o755)
+        .await
+        .unwrap()
+        .id;
+    let adopt_move_payload = b"adopted-via-import-move-hardlink-must-survive-power-cut";
+    let adopt_direct_payload = b"adopted-via-direct-adopt-local-must-survive-power-cut";
+    let adopt_move_id = write_stable_in(&c, 2, blobs_dir, "blob-move", adopt_move_payload).await;
+    let adopt_direct_id =
+        write_stable_in(&c, 2, blobs_dir, "blob-direct", adopt_direct_payload).await;
+    let adopt_move_key =
+        ObjectKey::new(adopt_move_id, c.attr(2, adopt_move_id).unwrap().generation);
+    let adopt_direct_key = ObjectKey::new(
+        adopt_direct_id,
+        c.attr(2, adopt_direct_id).unwrap().generation,
+    );
+    c.converge().await;
+
+    for id in 1..=3 {
+        c.stop(id).await;
+    }
+    let d0: Vec<_> = (1..=3).map(|id| c.save_disk(id)).collect();
+    let baseline_n1_objects = collect_object_keys(&d0[0]);
+    let baseline_n2_objects = collect_object_keys(&d0[1]);
+    c.restart_many(&[1, 2, 3]).await;
+    c.eventually("voters back", Duration::from_secs(15), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+    assert!(!c.node(1).data.store().exists(adopt_move_key));
+    assert!(!c.node(1).data.store().exists(adopt_direct_key));
+
+    // External source directory on same filesystem (`/tmp`) so `copy: false`
+    // uses real hard links (never staging copies).
+    let src_root = tempfile::tempdir().unwrap();
+    let src_dir = src_root.path().join("incoming");
+    std::fs::create_dir_all(src_dir.join("blobs")).unwrap();
+    let rw_payload = b"hardlinked-regular-file-payload-survives-power-cut";
+    let ro_payload = b"readonly-0444-hardlinked-file-payload-survives-power-cut";
+    std::fs::write(src_dir.join("weights.bin"), rw_payload).unwrap();
+    let ro_path = src_dir.join("readonly.bin");
+    std::fs::write(&ro_path, ro_payload).unwrap();
+    std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink("weights.bin", src_dir.join("current.bin")).unwrap();
+    std::fs::write(src_dir.join("blobs").join("blob-move"), adopt_move_payload).unwrap();
+    let direct_src = src_root.path().join("direct-blob.bin");
+    std::fs::write(&direct_src, adopt_direct_payload).unwrap();
+
+    // Partition voter 3 away so only bare majority {1, 2} sees the move/adopt.
+    c.partition(&[3], &[1, 2]);
+    let timeline: Arc<Mutex<Vec<TimelineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let h1 = HookGuard::register(c.state_dir(1));
+    let h2 = HookGuard::register(c.state_dir(2));
+    let s1 = StoreHookGuard::register(c.state_dir(1));
+    let s2 = StoreHookGuard::register(c.state_dir(2));
+    {
+        let tl = timeline.clone();
+        s1.set_observer(Some(Arc::new(move |ev| {
+            tl.lock().unwrap().push(TimelineEvent::Store(ev));
+        })));
+    }
+    let sources_still_present_at_barrier = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let tl = timeline.clone();
+        let src_check = src_dir.clone();
+        let seen_barrier = sources_still_present_at_barrier.clone();
+        let first_barrier = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        h1.set_observer(Some(Arc::new(move |ev| {
+            tl.lock().unwrap().push(TimelineEvent::Raft(ev));
+            if ev.db == DbKind::Meta
+                && ev.kind == EventKind::Fsync(FsyncKind::SyncWal)
+                && first_barrier.swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                let all_present = src_check.join("weights.bin").exists()
+                    && src_check.join("readonly.bin").exists()
+                    && src_check.join("current.bin").symlink_metadata().is_ok()
+                    && src_check.join("blobs").join("blob-move").exists();
+                seen_barrier.store(all_present, std::sync::atomic::Ordering::Release);
+            }
+        })));
+    }
+    h1.reset_stats();
+    h2.reset_stats();
+    s1.reset();
+    s2.reset();
+    timeline.lock().unwrap().clear();
+
+    // 1. Run `import --move` with `copy: false` (must hard-link, never copy).
+    let job = c.node(1).placer.import(ImportOptions {
+        src: src_dir.clone(),
+        dst: "/moved".into(),
+        r#move: true,
+        seal: SealMode::Auto,
+        copy: false,
+    });
+    c.eventually(
+        "hard-link import --move finished",
+        Duration::from_secs(15),
+        |c| {
+            c.node(1)
+                .placer
+                .import_progress(job)
+                .is_some_and(|p| p.finished)
+        },
+    )
+    .await;
+    let prog = c.node(1).placer.import_progress(job).unwrap();
+    assert!(prog.errors.is_empty(), "import errors: {prog:?}");
+    assert_eq!(prog.files, 2);
+    assert_eq!(prog.symlinks, 1);
+    assert_eq!(prog.adopted, 1);
+    assert_eq!(prog.copied_bytes, 0, "must use hard links, not copies");
+    assert!(!src_dir.exists(), "source tree must have been moved");
+    assert!(
+        sources_still_present_at_barrier.load(std::sync::atomic::Ordering::Acquire),
+        "all source entries must still exist on disk when sync_metadata barrier fires (unlink must happen strictly after Sync)"
+    );
+
+    // 2. Also adopt `blob-direct` via direct `vfs.adopt_local` + `sync_metadata`
+    //    + unlink source.
+    assert!(
+        c.node(1)
+            .vfs
+            .adopt_local(
+                adopt_direct_id,
+                &direct_src,
+                adopt_direct_payload.len() as u64
+            )
+            .await
+            .unwrap()
+    );
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    std::fs::remove_file(&direct_src).unwrap();
+
+    // Lookup the keys of the two newly hard-linked regular files.
+    let weights_id = c.lookup(1, moved_dir, "weights.bin").unwrap();
+    let readonly_id = c.lookup(1, moved_dir, "readonly.bin").unwrap();
+    let weights_key = ObjectKey::new(weights_id, c.attr(1, weights_id).unwrap().generation);
+    let readonly_key = ObjectKey::new(readonly_id, c.attr(1, readonly_id).unwrap().generation);
+    let all_keys = [
+        ("weights.bin", weights_key),
+        ("readonly.bin", readonly_key),
+        ("blob-move (adopt_local_at)", adopt_move_key),
+        ("blob-direct (adopt_local)", adopt_direct_key),
+    ];
+
+    // Assert ZERO staging copies occurred on voter 1 and strict causal order:
+    // (1) HardLink(k) -> (2) SyncObject(k) & SyncDir(shard) ->
+    // (3) Meta DiskWrite -> (4) Meta SyncWal -> (5) Raft SyncWal
+    let tl = timeline.lock().unwrap().clone();
+    assert!(
+        !tl.iter().any(|e| matches!(
+            e,
+            TimelineEvent::Store(StoreEventKind::CommitStaging { .. })
+        )),
+        "expected pure hard links without staging copies: {tl:?}"
+    );
+    let durable_n1_new = s1.durable_objects();
+    for (label, key) in all_keys {
+        let shard = (key.file.0 & 0xff) as u8;
+        assert!(
+            durable_n1_new.contains(&key),
+            "{label} ({key:?}) must be proven durable (SyncObject + SyncDir): {:?}",
+            s1.events()
+        );
+        let p_link = tl
+            .iter()
+            .position(|&e| e == TimelineEvent::Store(StoreEventKind::HardLink { key }))
+            .unwrap_or_else(|| panic!("{label}: missing HardLink({key:?}) in {tl:?}"));
+        let p_obj_sync = tl[p_link + 1..]
+            .iter()
+            .position(|&e| e == TimelineEvent::Store(StoreEventKind::SyncObject { key }))
+            .map(|o| p_link + 1 + o)
+            .unwrap_or_else(|| panic!("{label}: missing SyncObject({key:?}) after HardLink"));
+        let p_dir_sync = tl[p_link + 1..]
+            .iter()
+            .position(|&e| e == TimelineEvent::Store(StoreEventKind::SyncDir { shard }))
+            .map(|o| p_link + 1 + o)
+            .unwrap_or_else(|| panic!("{label}: missing SyncDir({shard:#04x}) after HardLink"));
+        let after_store_sync = p_obj_sync.max(p_dir_sync);
+        let p_meta_write = tl[after_store_sync + 1..]
+            .iter()
+            .position(|&e| {
+                e == TimelineEvent::Raft(HookEvent {
+                    db: DbKind::Meta,
+                    kind: EventKind::DiskWrite,
+                })
+            })
+            .map(|o| after_store_sync + 1 + o)
+            .unwrap_or_else(|| {
+                panic!("{label}: expected Meta DiskWrite after store SyncObject+SyncDir")
+            });
+        let p_meta_sync = tl[p_meta_write + 1..]
+            .iter()
+            .position(|&e| {
+                e == TimelineEvent::Raft(HookEvent {
+                    db: DbKind::Meta,
+                    kind: EventKind::Fsync(FsyncKind::SyncWal),
+                })
+            })
+            .map(|o| p_meta_write + 1 + o)
+            .unwrap_or_else(|| panic!("{label}: expected Meta SyncWal after Meta DiskWrite"));
+        let p_raft_sync = tl[p_meta_sync + 1..]
+            .iter()
+            .position(|&e| {
+                e == TimelineEvent::Raft(HookEvent {
+                    db: DbKind::Raft,
+                    kind: EventKind::Fsync(FsyncKind::SyncWal),
+                })
+            })
+            .map(|o| p_meta_sync + 1 + o)
+            .unwrap_or_else(|| panic!("{label}: expected Raft SyncWal after Meta SyncWal"));
+        assert!(
+            p_link < p_obj_sync
+                && p_link < p_dir_sync
+                && after_store_sync < p_meta_write
+                && p_meta_write < p_meta_sync
+                && p_meta_sync < p_raft_sync,
+            "{label}: invalid ordering"
+        );
+    }
+
+    // 3. Evict voter 2's copies of BOTH adopted blobs so voter 1's hard-linked
+    //    adopted objects are the SOLE surviving copies in the cluster!
+    assert!(c.node(2).vfs.evict_here(adopt_move_id).await.unwrap());
+    assert!(c.node(2).vfs.evict_here(adopt_direct_id).await.unwrap());
+    c.eventually(
+        "voter 2 copies of adopted blobs deleted",
+        Duration::from_secs(10),
+        |c| {
+            !c.node(2).data.store().exists(adopt_move_key)
+                && !c.node(2).data.store().exists(adopt_direct_key)
+        },
+    )
+    .await;
+
+    // 4. Negative self-check on the strict power-cut simulator: an un-fsynced
+    //    raw hard link in `objects/` MUST be dropped by `copy_durable_state_strict`.
+    {
+        let probe_src = tempfile::tempdir().unwrap();
+        let probe_dst = tempfile::tempdir().unwrap();
+        let fake_key = ObjectKey::new(FileId(0xdead_beef), Generation(1));
+        let shard_dir = probe_src.path().join("objects").join("ef");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        let unsynced_file = shard_dir.join("00000000deadbeef.1");
+        std::fs::write(&unsynced_file, b"unsynced-hardlink").unwrap();
+        copy_durable_state_strict(
+            probe_src.path(),
+            probe_dst.path(),
+            true,
+            true,
+            &HashSet::new(),
+        );
+        assert!(
+            !probe_dst
+                .path()
+                .join("objects/ef/00000000deadbeef.1")
+                .exists(),
+            "strict simulator must drop un-fsynced object links"
+        );
+        let mut with_key = HashSet::new();
+        with_key.insert(fake_key);
+        let probe_dst2 = tempfile::tempdir().unwrap();
+        copy_durable_state_strict(probe_src.path(), probe_dst2.path(), true, true, &with_key);
+        assert!(
+            probe_dst2
+                .path()
+                .join("objects/ef/00000000deadbeef.1")
+                .exists(),
+            "strict simulator must retain fsynced object links"
+        );
+    }
+
+    // 5. Simultaneous dirty power cut on ALL 3 hosts using the strict simulator
+    //    (keeps only baseline objects + StoreHookGuard-verified durable objects).
+    let mut keep_n1 = baseline_n1_objects;
+    keep_n1.extend(s1.durable_objects());
+    let mut keep_n2 = baseline_n2_objects;
+    keep_n2.extend(s2.durable_objects());
+
+    let snaps_dir = tempfile::tempdir().unwrap();
+    let snap1 = snaps_dir.path().join("n1");
+    let snap2 = snaps_dir.path().join("n2");
+    copy_durable_state_strict(
+        &c.state_dir(1),
+        &snap1,
+        h1.stats().meta_fsyncs > 0,
+        h1.stats().raft_fsyncs > 0,
+        &keep_n1,
+    );
+    copy_durable_state_strict(
+        &c.state_dir(2),
+        &snap2,
+        h2.stats().meta_fsyncs > 0,
+        h2.stats().raft_fsyncs > 0,
+        &keep_n2,
+    );
+
+    s1.set_observer(None);
+    h1.set_observer(None);
+    c.heal();
+    c.power_loss(1, Some(&snap1)).await;
+    c.power_loss(2, Some(&snap2)).await;
+    c.power_loss(3, Some(&d0[2])).await;
+
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.converge().await;
+
+    // 6. Verify 100% intact recovery: lost() == 0, zero lost+found, and exact
+    //    byte-for-byte payloads for all hard-linked files, adopted blobs, and
+    //    symlinks across every host!
+    for id in 1..=3 {
+        let rep = c.node(id).recovery.as_ref().expect("recovery fsck ran");
+        assert_eq!(
+            rep.lost(),
+            0,
+            "voter {id}: fsck reported data lost: {rep:?}"
+        );
+        assert!(
+            c.lookup(id, FileId::ROOT, ".lost+found").is_none(),
+            "voter {id}: hard-linked/adopted files must not land in lost+found"
+        );
+        assert_eq!(read_all_file(&c, id, base_id).await, base_payload);
+        let md = c.lookup(id, FileId::ROOT, "moved").unwrap();
+        let bd = c.lookup(id, md, "blobs").unwrap();
+        let wf = c.lookup(id, md, "weights.bin").unwrap();
+        let rf = c.lookup(id, md, "readonly.bin").unwrap();
+        let lf = c.lookup(id, md, "current.bin").unwrap();
+        let am = c.lookup(id, bd, "blob-move").unwrap();
+        let ad = c.lookup(id, bd, "blob-direct").unwrap();
+        assert_eq!(read_all_file(&c, id, wf).await, rw_payload);
+        assert_eq!(read_all_file(&c, id, rf).await, ro_payload);
+        assert_eq!(c.node(id).vfs.readlink(lf).unwrap(), b"weights.bin");
+        assert_eq!(read_all_file(&c, id, am).await, adopt_move_payload);
+        assert_eq!(read_all_file(&c, id, ad).await, adopt_direct_payload);
+    }
 }

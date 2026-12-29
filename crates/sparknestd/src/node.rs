@@ -943,7 +943,7 @@ impl Node {
             }
         } else if mark_clean {
             tracing::warn!(
-                "not recording a clean shutdown because flushing metadata/Raft WAL failed; next start will recover"
+                "not recording a clean shutdown because flushing metadata/Raft WAL failed; a reboot before next start will trigger dirty-host recovery (same-boot restart continues from page cache)"
             );
         }
     }

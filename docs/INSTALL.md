@@ -206,6 +206,11 @@ by default (live-configurable across the cluster via
   `meta.sqlite` and `raft.sqlite` WALs to be fsynced on a majority of voters
   (or locally before writing the clean-shutdown marker on stop), so they
   survive an all-host power cut even with `wal-checkpoint-secs` set to 3600.
+  Hard-linked store objects and their object directories are fsynced before
+  metadata commit and source removal. During a rolling upgrade, the full
+  all-host power-cut guarantee (`meta.sqlite` + `raft.sqlite` `Sync` barrier)
+  takes effect once every voter runs 0.11.4 or newer (an older voter still
+  syncs `raft.sqlite` only).
 - **Unsynced loss window:** unsynced metadata changes (names or attributes not
   followed by `fsync`/`fsyncdir`) from up to one `wal-checkpoint-secs` interval
   can be lost if every voter loses power at once (or if two voters fail in

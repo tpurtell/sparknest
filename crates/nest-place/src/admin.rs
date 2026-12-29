@@ -1248,10 +1248,11 @@ impl Admin {
     }
 
     async fn evict(&self, files: Vec<FileId>, store: StoreId) -> AdminResp {
+        let results = self.vfs.evict_from_batch(&files, store).await;
         let mut removed = 0;
         let mut refused = Vec::new();
-        for f in files {
-            match self.vfs.evict_from(f, store).await {
+        for (f, r) in files.into_iter().zip(results) {
+            match r {
                 Ok(true) => removed += 1,
                 Ok(false) => {}
                 Err(e) => refused.push((f, e.to_string())),
@@ -1459,10 +1460,12 @@ impl Handler for AdminService {
                     }
                 }
                 AdminReq::EvictExact { files, store } => {
+                    let items: Vec<_> = files.iter().map(|&(f, g)| (f, g, store)).collect();
+                    let results = a.vfs.evict_generations_batch(&items).await;
                     let mut removed = 0;
                     let mut refused = Vec::new();
-                    for (f, g) in files {
-                        match a.vfs.evict_generation(f, g, store).await {
+                    for ((f, _), r) in files.into_iter().zip(results) {
+                        match r {
                             Ok(()) => removed += 1,
                             Err(e) => refused.push((f, e.to_string())),
                         }

@@ -4283,7 +4283,13 @@ impl Vfs {
             let claim = Arc::new(self.d.claim(id, &st, key).await);
             match self.d.look(&claim, true).await? {
                 Found::Listed => return Ok(false),
-                Found::Unanswered => {}
+                Found::Unanswered => {
+                    let c = claim.clone();
+                    tokio::task::spawn_blocking(move || c.dest().sync_object_and_dir(key))
+                        .await
+                        .map_err(|e| NestError::Io(e.to_string()))?
+                        .map_err(|e| NestError::Io(e.to_string()))?;
+                }
                 Found::Nothing => {
                     let (c, src) = (claim.clone(), src.clone());
                     let linked = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -4752,10 +4758,11 @@ impl Vfs {
         if stores.iter().all(|s| *s == retiring) && self.refresh().await {
             stores = self.live_stores(a)?;
         }
+        let key = ObjectKey::new(a.id, a.generation);
         let mut failed = Vec::new();
         let mut candidates = Vec::new();
         for store in stores {
-            if store == retiring {
+            if store == retiring || self.retiring.lock().contains(&(store, key)) {
                 continue;
             }
             let hosts = match store.host() {
@@ -4815,6 +4822,101 @@ impl Vfs {
         self.evict_from(file, self.me().live_store()).await
     }
 
+    async fn evict_generation_chunk(
+        &self,
+        copies: &[(FileId, Generation, nest_types::StoreId)],
+    ) -> Vec<NestResult<()>> {
+        let mut results: Vec<Option<NestResult<()>>> = vec![None; copies.len()];
+        let mut prepared: Vec<(usize, Command, Retirement<'_>)> = Vec::with_capacity(copies.len());
+
+        // Phase 1: check current state, hold `retiring` marks across the whole
+        // group so no concurrent reader/placer can confirm a copy we are about
+        // to retire, bind each listing (ADR-107), and confirm another copy.
+        for (idx, &(file, generation, store)) in copies.iter().enumerate() {
+            let a = match self.raw_attr(file) {
+                Ok(a) => a,
+                Err(e) => {
+                    results[idx] = Some(Err(e));
+                    continue;
+                }
+            };
+            if a.generation != generation || a.gen_state != GenState::Stable {
+                results[idx] = Some(Err(NestError::NotFound));
+                continue;
+            }
+            let copy = (store, ObjectKey::new(file, generation));
+            if !self.retiring.lock().insert(copy) {
+                results[idx] = Some(Err(NestError::Busy("copy being evicted".into())));
+                continue;
+            }
+            let retiring = Retirement { vfs: self, copy };
+            // Bind the listing before looking for another copy: one published
+            // here meanwhile is not the one to remove (ADR-107).
+            let cmd = match self.q(|c| query::retirement(c, file, generation, store, false)) {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    results[idx] = Some(Err(e));
+                    continue;
+                }
+            };
+            if let Err(e) = self.confirm_other(&a, store).await {
+                results[idx] = Some(Err(e));
+                continue;
+            }
+            prepared.push((idx, cmd, retiring));
+        }
+
+        if !prepared.is_empty() {
+            // Phase 2: ensure every confirmed surviving copy's metadata listing
+            // is durable in `meta.sqlite` and `raft.sqlite` on a majority of
+            // voters via ONE barrier for the whole group before retiring and
+            // deleting any copy (ADR-123).
+            if let Err(e) = self.sync_metadata().await {
+                for (idx, _, _) in prepared {
+                    results[idx] = Some(Err(e.clone()));
+                }
+            } else if prepared.len() == 1 {
+                let (idx, cmd, _retiring) = prepared.pop().expect("one prepared");
+                results[idx] = Some(self.propose(cmd).await.map(|_| ()));
+            } else {
+                // Phase 3: propose all confirmed retirements in one batch while
+                // `Retirement` marks stay held until apply completes.
+                let mut indices = Vec::with_capacity(prepared.len());
+                let mut cmds = Vec::with_capacity(prepared.len());
+                let mut guards = Vec::with_capacity(prepared.len());
+                for (idx, cmd, retiring) in prepared {
+                    indices.push(idx);
+                    cmds.push(cmd);
+                    guards.push(retiring);
+                }
+                match self.propose(Command::Batch(cmds)).await {
+                    Ok(Reply::Batch(replies)) if replies.len() == indices.len() => {
+                        for (idx, r) in indices.into_iter().zip(replies) {
+                            results[idx] = Some(r.map(|_| ()));
+                        }
+                    }
+                    Ok(other) => {
+                        let e = NestError::Io(format!("unexpected {other:?}"));
+                        for idx in indices {
+                            results[idx] = Some(Err(e.clone()));
+                        }
+                    }
+                    Err(e) => {
+                        for idx in indices {
+                            results[idx] = Some(Err(e.clone()));
+                        }
+                    }
+                }
+                drop(guards);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.expect("every input item assigned a result"))
+            .collect()
+    }
+
     /// Remove `store`'s copy of exactly `generation` (a plan step): fails
     /// with `NotFound` if the file moved on since it was planned.
     pub async fn evict_generation(
@@ -4823,24 +4925,25 @@ impl Vfs {
         generation: Generation,
         store: nest_types::StoreId,
     ) -> NestResult<()> {
-        let a = self.raw_attr(file)?;
-        if a.generation != generation || a.gen_state != GenState::Stable {
-            return Err(NestError::NotFound);
+        self.evict_generation_chunk(&[(file, generation, store)])
+            .await
+            .pop()
+            .expect("one item")
+    }
+
+    /// Remove a batch of `(file, generation, store)` copies in groups of
+    /// [`EVICT_BATCH`], sharing one `sync_metadata()` barrier and one batched
+    /// retirement proposal per group while keeping `retiring` marks held across
+    /// the whole group.
+    pub async fn evict_generations_batch(
+        &self,
+        copies: &[(FileId, Generation, nest_types::StoreId)],
+    ) -> Vec<NestResult<()>> {
+        let mut out = Vec::with_capacity(copies.len());
+        for chunk in copies.chunks(EVICT_BATCH) {
+            out.extend(self.evict_generation_chunk(chunk).await);
         }
-        let copy = (store, ObjectKey::new(file, generation));
-        if !self.retiring.lock().insert(copy) {
-            return Err(NestError::Busy("copy being evicted".into()));
-        }
-        let _retiring = Retirement { vfs: self, copy };
-        // Bind the listing before looking for another copy: one published
-        // here meanwhile is not the one to remove (ADR-107).
-        let cmd = self.q(|c| query::retirement(c, file, generation, store, false))?;
-        self.confirm_other(&a, store).await?;
-        // Ensure the surviving copy's metadata listing is durable in
-        // `meta.sqlite` on a majority of voters before retiring and deleting
-        // `store`'s copy (ADR-123).
-        self.sync_metadata().await?;
-        self.propose(cmd).await.map(|_| ())
+        out
     }
 
     /// Remove `store`'s copy of `file` (refused for the last live copy).
@@ -4859,6 +4962,69 @@ impl Vfs {
         }
         self.evict_generation(file, a.generation, store).await?;
         Ok(true)
+    }
+
+    /// Remove `store`'s copy of each file in `files` in groups of
+    /// [`EVICT_BATCH`] actual evictions (refused for the last live copy;
+    /// `Ok(false)` if `store` holds no live copy of the file's current
+    /// generation).
+    pub async fn evict_from_batch(
+        &self,
+        files: &[FileId],
+        store: nest_types::StoreId,
+    ) -> Vec<NestResult<bool>> {
+        let mut out: Vec<Option<NestResult<bool>>> = vec![None; files.len()];
+        let mut pending_idx: Vec<usize> = Vec::with_capacity(EVICT_BATCH);
+        let mut pending_copies: Vec<(FileId, Generation, nest_types::StoreId)> =
+            Vec::with_capacity(EVICT_BATCH);
+
+        for (idx, &file) in files.iter().enumerate() {
+            let a = match self.raw_attr(file) {
+                Ok(a) => a,
+                Err(e) => {
+                    out[idx] = Some(Err(e));
+                    continue;
+                }
+            };
+            // Never hold open an object about to be removed here.
+            {
+                let key = ObjectKey::new(file, a.generation);
+                let mut m = self.serve_files.lock();
+                if m.get(&key).is_some_and(|e| e.store == store) {
+                    m.remove(&key);
+                }
+            }
+            match self.q(|c| query::has_live_replica(c, file, a.generation, store)) {
+                Ok(false) => {
+                    out[idx] = Some(Ok(false));
+                    continue;
+                }
+                Err(e) => {
+                    out[idx] = Some(Err(e));
+                    continue;
+                }
+                Ok(true) => {}
+            }
+            pending_idx.push(idx);
+            pending_copies.push((file, a.generation, store));
+            if pending_copies.len() >= EVICT_BATCH {
+                let res = self.evict_generation_chunk(&pending_copies).await;
+                for (i, r) in pending_idx.drain(..).zip(res) {
+                    out[i] = Some(r.map(|()| true));
+                }
+                pending_copies.clear();
+            }
+        }
+        if !pending_copies.is_empty() {
+            let res = self.evict_generation_chunk(&pending_copies).await;
+            for (i, r) in pending_idx.drain(..).zip(res) {
+                out[i] = Some(r.map(|()| true));
+            }
+        }
+
+        out.into_iter()
+            .map(|r| r.expect("every input file assigned a result"))
+            .collect()
     }
 
     /// Make this host's live store hold `a`'s generation when only one of
@@ -4978,6 +5144,10 @@ impl Vfs {
         Ok((cap, t.files + t.dirs))
     }
 }
+
+/// Number of replica evictions grouped behind one `sync_metadata()` barrier
+/// and one batched retirement proposal (ADR-123).
+pub const EVICT_BATCH: usize = 256;
 
 /// Transfers into one archive store at once.
 const ARCHIVE_TRANSFERS: usize = 2;

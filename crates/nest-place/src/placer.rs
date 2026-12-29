@@ -1646,11 +1646,14 @@ impl Placer {
                 .data()
                 .walk(move |c| query::store_inventory(c, id).map_err(sql))
                 .await?;
-            for (file, generation) in copies {
-                match self.vfs.evict_generation(file, generation, id).await {
-                    Ok(()) => forgot += 1,
-                    Err(NestError::NotFound) => {}
-                    Err(e) => return Err(e),
+            for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
+                let items: Vec<_> = chunk.iter().map(|&(f, g)| (f, g, id)).collect();
+                for r in self.vfs.evict_generations_batch(&items).await {
+                    match r {
+                        Ok(()) => forgot += 1,
+                        Err(NestError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
@@ -2123,16 +2126,28 @@ impl Placer {
         // This node's staging copies of files now held elsewhere go.
         let store = me.live_store();
         let small = self.small_kept().await?;
+        let mut to_evict: Vec<(FileId, u64)> = Vec::new();
         for (node, files) in &to {
             if !started.iter().any(|(n, _)| n == node) {
                 continue;
             }
-            for (f, size) in files {
-                if failed.contains(f) || small.contains(*f, store) || progress.lock().cancelled {
+            for &(f, size) in files {
+                if failed.contains(&f) || small.contains(f, store) {
                     progress.lock().kept_files += 1;
                     continue;
                 }
-                match self.vfs.evict_from(*f, store).await {
+                to_evict.push((f, size));
+            }
+        }
+        for chunk in to_evict.chunks(nest_data::vfs::EVICT_BATCH) {
+            if progress.lock().cancelled {
+                progress.lock().kept_files += chunk.len() as u64;
+                continue;
+            }
+            let ids: Vec<FileId> = chunk.iter().map(|&(f, _)| f).collect();
+            let results = self.vfs.evict_from_batch(&ids, store).await;
+            for (&(f, size), r) in chunk.iter().zip(results) {
+                match r {
                     Ok(_) => {
                         let mut p = progress.lock();
                         p.spread_files += 1;
@@ -4558,11 +4573,14 @@ impl Placer {
             .await?;
         tracing::warn!(host = %host.name, copies = copies.len(), "forgetting a lost host's copies");
         let (mut retired, mut kept) = (0, Vec::new());
-        for (file, generation, store) in copies {
-            match self.vfs.evict_generation(file, generation, store).await {
-                Ok(()) | Err(NestError::NotFound) => retired += 1,
-                Err(NestError::Busy(_) | NestError::Unavailable(_)) => kept.push(file),
-                Err(e) => return Err(e),
+        for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
+            let results = self.vfs.evict_generations_batch(chunk).await;
+            for (&(file, _, _), r) in chunk.iter().zip(results) {
+                match r {
+                    Ok(()) | Err(NestError::NotFound) => retired += 1,
+                    Err(NestError::Busy(_) | NestError::Unavailable(_)) => kept.push(file),
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok((retired, kept))

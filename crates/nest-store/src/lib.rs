@@ -17,6 +17,8 @@
 //! node's reconciliation pass (see `nest-data`), which is why most
 //! operations need no separate intent journal.
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod storage_hook;
 pub mod uring;
 
 use nest_types::{FileId, Generation};
@@ -337,6 +339,36 @@ impl ObjectStore {
         })
     }
 
+    /// Persist a linked or existing object's data and inode metadata (`fsync`).
+    pub fn sync_object(&self, k: ObjectKey) -> io::Result<()> {
+        File::open(self.path(k))?.sync_all()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_object(&self.root, k);
+        Ok(())
+    }
+
+    /// Persist directory entries in `<root>/objects/<shard:02x>` (`fsync` on
+    /// that single shard directory; never `syncfs`).
+    pub fn sync_shard_dir(&self, shard: u8) -> io::Result<()> {
+        let dir = self.objects.join(format!("{shard:02x}"));
+        File::open(&dir)?.sync_all()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_dir(&self.root, shard);
+        Ok(())
+    }
+
+    /// Persist directory entries in the shard directory holding `k`.
+    pub fn sync_object_dir(&self, k: ObjectKey) -> io::Result<()> {
+        self.sync_shard_dir((k.file.0 & 0xff) as u8)
+    }
+
+    /// Persist both object `k` (data + inode metadata) and its parent shard
+    /// directory.
+    pub fn sync_object_and_dir(&self, k: ObjectKey) -> io::Result<()> {
+        self.sync_object(k)?;
+        self.sync_object_dir(k)
+    }
+
     /// Move a completely written staging file into place. The data is made
     /// durable first; after this returns the object survives a crash.
     pub fn commit_staging(&self, mut s: Staging) -> io::Result<ObjectKey> {
@@ -346,9 +378,13 @@ impl ObjectStore {
             .as_ref()
             .expect("staging file present until commit")
             .sync_all()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_object(&self.root, s.key);
         // Dropping `s` removes the staging file if the rename fails (the
         // object already exists): nothing is left behind in staging.
         rename_noreplace(&s.path, &self.path(s.key))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_commit_staging(&self.root, s.key);
         drop(s.file.take());
         #[cfg(debug_assertions)]
         {
@@ -357,7 +393,7 @@ impl ObjectStore {
                 f();
             }
         }
-        sync_dir(&self.path(s.key))?;
+        self.sync_object_dir(s.key)?;
         Ok(s.key)
     }
 
@@ -373,6 +409,7 @@ impl ObjectStore {
             ));
         }
         rename_noreplace(src, &self.path(k))?;
+        self.sync_object_and_dir(k)?;
         Ok(md.len())
     }
 
@@ -382,6 +419,8 @@ impl ObjectStore {
     /// btrfs subvolume on the same disk refuses hard links but shares
     /// extents, so it is cloned instead, moving no data either. Fails with
     /// EXDEV across filesystems and EEXIST if the object exists.
+    /// Both the linked/cloned file and its object directory are fsynced before
+    /// returning.
     pub fn link_from(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         match self.hard_link_from(src, k) {
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -391,15 +430,36 @@ impl ObjectStore {
         }
     }
 
-    /// `link_from` with a hard link only (no clone).
+    /// `link_from` with a hard link only (no clone). Syncs both the linked
+    /// file and its parent object directory before returning.
     pub fn hard_link_from(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+        let len = self.hard_link_from_no_dir_sync(src, k)?;
+        if let Err(e) = self.sync_object_dir(k) {
+            let _ = fs::remove_file(self.path(k));
+            return Err(e);
+        }
+        Ok(len)
+    }
+
+    /// Hard-link `src` into place as `k` and fsync the linked file, deferring
+    /// the parent shard directory fsync (`sync_shard_dir`) so batch callers
+    /// can fsync each touched shard directory once per batch.
+    pub fn hard_link_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         let md = regular(src)?;
-        fs::hard_link(src, self.path(k))?;
+        let dst = self.path(k);
+        fs::hard_link(src, &dst)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_hard_link(&self.root, k);
+        if let Err(e) = self.sync_object(k) {
+            let _ = fs::remove_file(&dst);
+            return Err(e);
+        }
         Ok(md.len())
     }
 
     /// `link_from` anchored to an open directory descriptor (`dirfd`, never
     /// following symlinks) and verifying `(st_dev, st_ino)` when provided.
+    /// Syncs both the linked/cloned file and its parent object directory.
     pub fn link_from_at(
         &self,
         dirfd: std::os::fd::RawFd,
@@ -417,7 +477,25 @@ impl ObjectStore {
 
     /// `hard_link_from` anchored to an open directory descriptor (`dirfd`,
     /// never following symlinks) and verifying `(st_dev, st_ino)` when provided.
+    /// Syncs both the linked file and its parent object directory.
     pub fn hard_link_from_at(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        let len = self.hard_link_from_at_no_dir_sync(dirfd, name, expect_dev_ino, k)?;
+        if let Err(e) = self.sync_object_dir(k) {
+            let _ = fs::remove_file(self.path(k));
+            return Err(e);
+        }
+        Ok(len)
+    }
+
+    /// Fd-anchored hard link + linked-file fsync, deferring the parent shard
+    /// directory fsync (`sync_shard_dir`) to the batch caller.
+    pub fn hard_link_from_at_no_dir_sync(
         &self,
         dirfd: std::os::fd::RawFd,
         name: &std::ffi::CStr,
@@ -437,6 +515,8 @@ impl ObjectStore {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_hard_link(&self.root, k);
         // Post-link verification: confirm the newly linked object holds the
         // exact regular-file `(st_dev, st_ino)` verified before `linkat`
         // (catches concurrent same-directory name swaps between check and link).
@@ -452,12 +532,34 @@ impl ObjectStore {
                 ));
             }
         }
+        if let Err(e) = self.sync_object(k) {
+            let _ = fs::remove_file(&dst);
+            return Err(e);
+        }
         Ok(st.st_size as u64)
     }
 
     /// `reflink_from` anchored to an open directory descriptor (`dirfd`,
     /// opened with `O_NOFOLLOW`) and verifying `(st_dev, st_ino)` when provided.
+    /// Syncs both the cloned file and its parent object directory.
     pub fn reflink_from_at(
+        &self,
+        dirfd: std::os::fd::RawFd,
+        name: &std::ffi::CStr,
+        expect_dev_ino: Option<(u64, u64)>,
+        k: ObjectKey,
+    ) -> io::Result<u64> {
+        let len = self.reflink_from_at_no_dir_sync(dirfd, name, expect_dev_ino, k)?;
+        if let Err(e) = self.sync_object_dir(k) {
+            let _ = fs::remove_file(self.path(k));
+            return Err(e);
+        }
+        Ok(len)
+    }
+
+    /// Fd-anchored reflink + cloned-file fsync, deferring the parent shard
+    /// directory fsync (`sync_shard_dir`) to the batch caller.
+    pub fn reflink_from_at_no_dir_sync(
         &self,
         dirfd: std::os::fd::RawFd,
         name: &std::ffi::CStr,
@@ -496,14 +598,34 @@ impl ObjectStore {
             let _ = fs::remove_file(&path);
             return Err(e);
         }
-        to.sync_all()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_reflink(&self.root, k);
+        if let Err(e) = to.sync_all() {
+            drop(to);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_object(&self.root, k);
         Ok(st.st_size as u64)
     }
 
     /// `src` cloned into place as `k` (FICLONE): a new inode sharing the
     /// source's extents, no data copied. Fails where the filesystems differ
     /// or do not clone (EXDEV, EOPNOTSUPP); nothing is left behind then.
+    /// Syncs both the cloned file and its parent object directory.
     pub fn reflink_from(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
+        let len = self.reflink_from_no_dir_sync(src, k)?;
+        if let Err(e) = self.sync_object_dir(k) {
+            let _ = fs::remove_file(self.path(k));
+            return Err(e);
+        }
+        Ok(len)
+    }
+
+    /// Reflink + cloned-file fsync, deferring the parent shard directory fsync
+    /// (`sync_shard_dir`) to the batch caller.
+    pub fn reflink_from_no_dir_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         use std::os::fd::AsRawFd;
         let md = regular(src)?;
         let from = File::open(src)?;
@@ -523,7 +645,15 @@ impl ObjectStore {
             let _ = fs::remove_file(&path);
             return Err(e);
         }
-        to.sync_all()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_reflink(&self.root, k);
+        if let Err(e) = to.sync_all() {
+            drop(to);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        storage_hook::on_sync_object(&self.root, k);
         Ok(md.len())
     }
 
@@ -1115,6 +1245,76 @@ mod tests {
         drop(s);
         ObjectStore::open(dir.path()).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("staging")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hard_link_syncs_object_and_parent_dir_including_readonly_source() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use storage_hook::{StoreEventKind, StoreHookGuard};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let s = ObjectStore::open(&store_dir).unwrap();
+        let hook = StoreHookGuard::register(&store_dir);
+
+        // Read-only (0444) source via `hard_link_from`.
+        let ro_src = src_dir.join("readonly.bin");
+        fs::write(&ro_src, b"readonly-hardlink-payload").unwrap();
+        fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o444)).unwrap();
+        let k1 = k(0x105, 1);
+        assert_eq!(s.hard_link_from(&ro_src, k1).unwrap(), 25);
+
+        // Fd-anchored `hard_link_from_at`.
+        let at_src = src_dir.join("anchored.bin");
+        fs::write(&at_src, b"anchored-payload").unwrap();
+        let dir_file = File::open(&src_dir).unwrap();
+        let k2 = k(0x206, 1);
+        assert_eq!(
+            s.hard_link_from_at(dir_file.as_raw_fd(), c"anchored.bin", None, k2)
+                .unwrap(),
+            16
+        );
+
+        let durable = hook.durable_objects();
+        assert!(
+            durable.contains(&k1),
+            "k1 must be durable: {:?}",
+            hook.events()
+        );
+        assert!(
+            durable.contains(&k2),
+            "k2 must be durable: {:?}",
+            hook.events()
+        );
+
+        // Batch-friendly `*_no_dir_sync` syncs file immediately and stays
+        // non-durable until `sync_shard_dir` runs ONCE per shard.
+        hook.reset();
+        let b1 = src_dir.join("batch1.bin");
+        let b2 = src_dir.join("batch2.bin");
+        fs::write(&b1, b"b1").unwrap();
+        fs::write(&b2, b"b2").unwrap();
+        let k3 = k(0x00ab, 1);
+        let k4 = k(0x01ab, 1); // same shard 0xab
+        s.hard_link_from_no_dir_sync(&b1, k3).unwrap();
+        s.hard_link_from_no_dir_sync(&b2, k4).unwrap();
+        assert!(
+            hook.durable_objects().is_empty(),
+            "objects without dir sync must not be marked durable yet"
+        );
+        s.sync_shard_dir(0xab).unwrap();
+        let durable = hook.durable_objects();
+        assert!(durable.contains(&k3));
+        assert!(durable.contains(&k4));
+        let dir_syncs = hook
+            .events()
+            .into_iter()
+            .filter(|e| e.kind == StoreEventKind::SyncDir { shard: 0xab })
+            .count();
+        assert_eq!(dir_syncs, 1, "shared shard dir synced once per batch");
     }
 
     use std::os::unix::fs::FileExt;

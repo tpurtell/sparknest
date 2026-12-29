@@ -80,6 +80,8 @@ impl Stats {
     }
 }
 
+type EventObserver = Arc<dyn Fn(HookEvent) + Send + Sync>;
+
 struct HookState {
     id: u64,
     dir: PathBuf,
@@ -89,6 +91,7 @@ struct HookState {
     fail_checkpoint: AtomicBool,
     counters: Counters,
     events: Mutex<Vec<HookEvent>>,
+    observer: Mutex<Option<EventObserver>>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -113,6 +116,7 @@ impl HookGuard {
             fail_checkpoint: AtomicBool::new(false),
             counters: Counters::default(),
             events: Mutex::new(Vec::new()),
+            observer: Mutex::new(None),
         });
         let mut hooks = HOOKS.write();
         hooks.push(state.clone());
@@ -169,6 +173,12 @@ impl HookGuard {
 
     pub fn events(&self) -> Vec<HookEvent> {
         self.state.events.lock().clone()
+    }
+
+    /// Install an optional synchronous observer called in event order whenever
+    /// a matching Raft/meta storage event is recorded.
+    pub fn set_observer(&self, cb: Option<EventObserver>) {
+        *self.state.observer.lock() = cb;
     }
 
     pub fn reset_stats(&self) {
@@ -256,10 +266,14 @@ pub(crate) fn on_fsync(path: &Path, kind: FsyncKind) {
                 h.counters.promotion_fsyncs.fetch_add(1, Ordering::Relaxed);
             }
         }
-        h.events.lock().push(HookEvent {
+        let ev = HookEvent {
             db,
             kind: EventKind::Fsync(kind),
-        });
+        };
+        h.events.lock().push(ev);
+        if let Some(cb) = h.observer.lock().clone() {
+            cb(ev);
+        }
         max_delay = max_delay.max(h.fsync_delay_us.load(Ordering::Relaxed));
     }
     if max_delay > 0 {
@@ -285,10 +299,14 @@ pub(crate) fn on_disk_write(path: &Path) {
                 max_delay = max_delay.max(h.meta_write_delay_us.load(Ordering::Relaxed));
             }
         }
-        h.events.lock().push(HookEvent {
+        let ev = HookEvent {
             db,
             kind: EventKind::DiskWrite,
-        });
+        };
+        h.events.lock().push(ev);
+        if let Some(cb) = h.observer.lock().clone() {
+            cb(ev);
+        }
     }
     if max_delay > 0 {
         std::thread::sleep(Duration::from_micros(max_delay));

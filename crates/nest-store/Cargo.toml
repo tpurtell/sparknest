@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+test-hooks = []
+
 [dependencies]
 nest-types.workspace = true
 nix.workspace = true

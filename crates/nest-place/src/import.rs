@@ -187,6 +187,15 @@ struct Pending {
     seal: bool,
 }
 
+/// Source entry already committed into the namespace (symlink, adopted blob, or
+/// imported regular file) queued to share the batch `sync_metadata()` barrier
+/// and parent-dir `StageDir` unlink during `import --move`.
+struct DeferredUnlink {
+    path: PathBuf,
+    anchored: Option<AnchoredFile>,
+    mode_type: libc::mode_t,
+}
+
 fn cstring_bytes(bytes: &[u8], label: &Path) -> NestResult<CString> {
     CString::new(bytes).map_err(|_| {
         NestError::Invalid(format!(
@@ -778,23 +787,6 @@ impl StageDir {
     }
 }
 
-fn unlink_verified_entry(
-    parent: &Arc<VerifiedDir>,
-    name: &CStr,
-    display_path: &Path,
-    expect_dev: u64,
-    expect_ino: u64,
-    expect_mode_type: libc::mode_t,
-) -> NestResult<()> {
-    let stage = StageDir::create_in(parent.clone()).map_err(|e| {
-        NestError::Io(format!(
-            "creating unlink staging dir for {}: {e}",
-            display_path.display()
-        ))
-    })?;
-    stage.unlink_verified(name, display_path, expect_dev, expect_ino, expect_mode_type)
-}
-
 fn rmdir_verified_entry(
     parent: &VerifiedDir,
     name: &CStr,
@@ -1193,7 +1185,12 @@ async fn run_checked(
         in_blobs: false,
     }];
     let mut pending: Vec<Pending> = Vec::new();
+    let mut deferred_unlinks: Vec<DeferredUnlink> = Vec::new();
     let mut child_dirs_seen: Vec<(PathBuf, Vec<DirHop>)> = Vec::new();
+    // Tracks whether a `sync_metadata()` barrier has completed after the most
+    // recent directory/symlink/adopt/import metadata commit, avoiding a
+    // redundant barrier before rmdir while still syncing empty-dir moves.
+    let mut synced_since_last_walk_meta = false;
     while let Some(item) = stack.pop() {
         if progress.lock().cancelled {
             break;
@@ -1265,6 +1262,7 @@ async fn run_checked(
                 }
                 match ensure_dir(&vfs, item.id, &name).await {
                     Ok((child, created)) => {
+                        synced_since_last_walk_meta = false;
                         if created {
                             progress.lock().dirs += 1;
                         }
@@ -1294,22 +1292,33 @@ async fn run_checked(
                 };
                 match r {
                     Ok(_) => {
+                        synced_since_last_walk_meta = false;
                         progress.lock().symlinks += 1;
                         if opts.r#move {
-                            vfs.sync_metadata().await?;
-                            let (p_fd, n_c, p_path) = (dir_fd.clone(), name_c, path);
-                            tokio::task::spawn_blocking(move || {
-                                unlink_verified_entry(
-                                    &p_fd,
-                                    &n_c,
-                                    &p_path,
-                                    edev,
-                                    eino,
-                                    libc::S_IFLNK,
+                            deferred_unlinks.push(DeferredUnlink {
+                                path,
+                                anchored: Some(AnchoredFile {
+                                    dir: dir_fd.clone(),
+                                    name: name_c,
+                                    dev: edev,
+                                    ino: eino,
+                                }),
+                                mode_type: libc::S_IFLNK,
+                            });
+                            if full(&pending, deferred_unlinks.len())
+                                && flush(
+                                    &vfs,
+                                    &mut pending,
+                                    &mut deferred_unlinks,
+                                    opts.r#move,
+                                    opts.copy,
+                                    None,
+                                    &progress,
                                 )
-                            })
-                            .await
-                            .map_err(|e| NestError::Io(e.to_string()))??;
+                                .await?
+                            {
+                                synced_since_last_walk_meta = true;
+                            }
                         }
                     }
                     Err(NestError::Exists) => progress.lock().skipped += 1,
@@ -1348,6 +1357,7 @@ async fn run_checked(
                         };
                         match r {
                             Ok(adopted) => {
+                                synced_since_last_walk_meta = false;
                                 {
                                     let mut p = progress.lock();
                                     if adopted {
@@ -1358,20 +1368,30 @@ async fn run_checked(
                                     }
                                 }
                                 if opts.r#move {
-                                    vfs.sync_metadata().await?;
-                                    let (p_fd, n_c, p_path) = (dir_fd.clone(), name_c, path);
-                                    tokio::task::spawn_blocking(move || {
-                                        unlink_verified_entry(
-                                            &p_fd,
-                                            &n_c,
-                                            &p_path,
-                                            edev,
-                                            eino,
-                                            libc::S_IFREG,
+                                    deferred_unlinks.push(DeferredUnlink {
+                                        path,
+                                        anchored: Some(AnchoredFile {
+                                            dir: dir_fd.clone(),
+                                            name: name_c,
+                                            dev: edev,
+                                            ino: eino,
+                                        }),
+                                        mode_type: libc::S_IFREG,
+                                    });
+                                    if full(&pending, deferred_unlinks.len())
+                                        && flush(
+                                            &vfs,
+                                            &mut pending,
+                                            &mut deferred_unlinks,
+                                            opts.r#move,
+                                            opts.copy,
+                                            None,
+                                            &progress,
                                         )
-                                    })
-                                    .await
-                                    .map_err(|e| NestError::Io(e.to_string()))??;
+                                        .await?
+                                    {
+                                        synced_since_last_walk_meta = true;
+                                    }
                                 }
                             }
                             Err(err) => progress
@@ -1405,22 +1425,45 @@ async fn run_checked(
                         _ => false,
                     },
                 });
-                if full(&pending) {
-                    flush(&vfs, &mut pending, opts.r#move, opts.copy, None, &progress).await?;
+                if full(&pending, deferred_unlinks.len())
+                    && flush(
+                        &vfs,
+                        &mut pending,
+                        &mut deferred_unlinks,
+                        opts.r#move,
+                        opts.copy,
+                        None,
+                        &progress,
+                    )
+                    .await?
+                {
+                    synced_since_last_walk_meta = true;
                 }
             } else {
                 progress.lock().skipped += 1;
             }
         }
     }
-    flush(&vfs, &mut pending, opts.r#move, opts.copy, None, &progress).await?;
+    if flush(
+        &vfs,
+        &mut pending,
+        &mut deferred_unlinks,
+        opts.r#move,
+        opts.copy,
+        None,
+        &progress,
+    )
+    .await?
+    {
+        synced_since_last_walk_meta = true;
+    }
     if progress.lock().cancelled {
         return Err(NestError::Io(
             "cancelled; what was imported stays, the rest of the source is untouched".into(),
         ));
     }
     if opts.r#move {
-        if !child_dirs_seen.is_empty() || root_parent.is_some() {
+        if !synced_since_last_walk_meta && (!child_dirs_seen.is_empty() || root_parent.is_some()) {
             vfs.sync_metadata().await?;
         }
         // Remove now-empty source directories deepest-first, verifying each
@@ -1465,13 +1508,26 @@ async fn run_checked(
     Ok(())
 }
 
-fn full(pending: &[Pending]) -> bool {
-    pending.len() >= BATCH || pending.iter().map(|p| p.size).sum::<u64>() >= COPY_BATCH_BYTES
+fn full(pending: &[Pending], deferred_unlinks: usize) -> bool {
+    pending.len() + deferred_unlinks >= BATCH
+        || pending.iter().map(|p| p.size).sum::<u64>() >= COPY_BATCH_BYTES
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceKind {
+    /// Linked or reflinked with file data/inode already fsynced; caller must
+    /// fsync the deduplicated touched object shard directory once per batch
+    /// before publishing metadata.
+    NeedsDirSync,
+    /// Copied via `commit_staging` (both object file and shard dir synced).
+    Copied,
+    /// Linked via fallback path (both object file and shard dir synced).
+    SyncedLink,
 }
 
 /// One file into whichever of `stores` (a host's own: primary, then its
 /// disks) can link it, else with `copy` a copy into `stores[copy_into]`.
-/// Returns the index of the store that took it and whether it was copied.
+/// Returns the index of the store that took it and how it was placed.
 fn place_any(
     stores: &[Arc<nest_store::ObjectStore>],
     copy_into: usize,
@@ -1480,23 +1536,31 @@ fn place_any(
     key: ObjectKey,
     copy: bool,
     progress: &Mutex<ImportProgress>,
-) -> Result<(usize, bool), String> {
+) -> Result<(usize, PlaceKind), String> {
     // A hard link where one can be made (the store on the source's own
     // filesystem), then a clone (another subvolume of the same btrfs).
+    // Each linked/cloned file is fsynced immediately; the batch caller fsyncs
+    // each touched object shard directory once per batch before publishing.
     for clone in [false, true] {
         for (i, st) in stores.iter().enumerate() {
             let r = match (clone, anchored) {
-                (false, Some(a)) => {
-                    st.hard_link_from_at(a.dir.as_raw_fd(), &a.name, Some((a.dev, a.ino)), key)
-                }
-                (true, Some(a)) => {
-                    st.reflink_from_at(a.dir.as_raw_fd(), &a.name, Some((a.dev, a.ino)), key)
-                }
-                (false, None) => st.hard_link_from(src, key),
-                (true, None) => st.reflink_from(src, key),
+                (false, Some(a)) => st.hard_link_from_at_no_dir_sync(
+                    a.dir.as_raw_fd(),
+                    &a.name,
+                    Some((a.dev, a.ino)),
+                    key,
+                ),
+                (true, Some(a)) => st.reflink_from_at_no_dir_sync(
+                    a.dir.as_raw_fd(),
+                    &a.name,
+                    Some((a.dev, a.ino)),
+                    key,
+                ),
+                (false, None) => st.hard_link_from_no_dir_sync(src, key),
+                (true, None) => st.reflink_from_no_dir_sync(src, key),
             };
             match r {
-                Ok(_) => return Ok((i, false)),
+                Ok(_) => return Ok((i, PlaceKind::NeedsDirSync)),
                 // Another filesystem, or one that does not clone.
                 Err(e)
                     if matches!(
@@ -1511,10 +1575,26 @@ fn place_any(
         }
     }
     match anchored {
-        Some(a) => {
-            place_at(&stores[copy_into], a, src, key, copy, progress).map(|c| (copy_into, c))
-        }
-        None => place(&stores[copy_into], src, key, copy, progress).map(|c| (copy_into, c)),
+        Some(a) => place_at(&stores[copy_into], a, src, key, copy, progress).map(|c| {
+            (
+                copy_into,
+                if c {
+                    PlaceKind::Copied
+                } else {
+                    PlaceKind::SyncedLink
+                },
+            )
+        }),
+        None => place(&stores[copy_into], src, key, copy, progress).map(|c| {
+            (
+                copy_into,
+                if c {
+                    PlaceKind::Copied
+                } else {
+                    PlaceKind::SyncedLink
+                },
+            )
+        }),
     }
 }
 
@@ -1650,195 +1730,235 @@ fn place(
     }
 }
 
+/// Flush pending regular-file imports and any queued symlink/adopted-blob
+/// source unlinks. Returns `Ok(true)` if a `sync_metadata()` barrier ran.
 async fn flush(
     vfs: &Vfs,
     pending: &mut Vec<Pending>,
+    deferred_unlinks: &mut Vec<DeferredUnlink>,
     mv: bool,
     copy: bool,
     archive: Option<&Arc<Archive>>,
     progress: &Arc<Mutex<ImportProgress>>,
-) -> NestResult<()> {
-    if pending.is_empty() {
-        return Ok(());
+) -> NestResult<bool> {
+    if pending.is_empty() && deferred_unlinks.is_empty() {
+        return Ok(false);
     }
-    let batch: Vec<Pending> = std::mem::take(pending);
-    let meta = vfs.data().meta().clone();
-    let first = match meta
-        .propose(Command::ReserveFileIds {
-            count: batch.len() as u64,
-        })
-        .await?
-    {
-        Reply::FileIds(f) => f,
-        other => return Err(NestError::Io(format!("unexpected {other:?}"))),
-    };
-    let me = vfs.data().id();
-    // Where the files can go: an archive's objects, or this host's own
-    // stores, each file linked into whichever shares its filesystem (a
-    // quant written on a disk links into that disk's store, ADR-077).
-    let (stores, ids): (Vec<Arc<nest_store::ObjectStore>>, Vec<StoreId>) = match archive {
-        Some(a) => (vec![a.store.clone()], vec![a.id]),
-        None => {
-            let d = vfs.data();
-            std::iter::once((d.store().clone(), me.live_store()))
-                .chain(d.disks().into_iter().map(|x| (x.store.clone(), x.id)))
-                .unzip()
-        }
-    };
-    // Files that must be copied go where new files go.
-    let copy_into = match archive {
-        Some(_) => 0,
-        None => {
-            let d = vfs.data().clone();
-            let pick = tokio::task::spawn_blocking(move || d.pick_new_store())
-                .await
-                .expect("blocking task");
-            ids.iter().position(|s| *s == pick).unwrap_or(0)
-        }
-    };
-    let srcs: Vec<(PathBuf, Option<AnchoredFile>)> = batch
-        .iter()
-        .map(|p| (p.src.clone(), p.anchored.clone()))
-        .collect();
-    let pr = progress.clone();
-    let (sts, d, on) = (stores, vfs.data().clone(), ids.clone());
-    type Linked = Result<(usize, bool, Arc<Claim>), String>;
-    let linked: Vec<Linked> = tokio::task::spawn_blocking(move || {
-        srcs.iter()
-            .enumerate()
-            .map(|(i, (s, anchored))| {
+    let mut to_unlink: Vec<DeferredUnlink> = Vec::new();
+    if !pending.is_empty() {
+        let batch: Vec<Pending> = std::mem::take(pending);
+        let meta = vfs.data().meta().clone();
+        let first = match meta
+            .propose(Command::ReserveFileIds {
+                count: batch.len() as u64,
+            })
+            .await?
+        {
+            Reply::FileIds(f) => f,
+            other => return Err(NestError::Io(format!("unexpected {other:?}"))),
+        };
+        let me = vfs.data().id();
+        // Where the files can go: an archive's objects, or this host's own
+        // stores, each file linked into whichever shares its filesystem (a
+        // quant written on a disk links into that disk's store, ADR-077).
+        let (stores, ids): (Vec<Arc<nest_store::ObjectStore>>, Vec<StoreId>) = match archive {
+            Some(a) => (vec![a.store.clone()], vec![a.id]),
+            None => {
+                let d = vfs.data();
+                std::iter::once((d.store().clone(), me.live_store()))
+                    .chain(d.disks().into_iter().map(|x| (x.store.clone(), x.id)))
+                    .unzip()
+            }
+        };
+        // Files that must be copied go where new files go.
+        let copy_into = match archive {
+            Some(_) => 0,
+            None => {
+                let d = vfs.data().clone();
+                let pick = tokio::task::spawn_blocking(move || d.pick_new_store())
+                    .await
+                    .expect("blocking task");
+                ids.iter().position(|s| *s == pick).unwrap_or(0)
+            }
+        };
+        let srcs: Vec<(PathBuf, Option<AnchoredFile>)> = batch
+            .iter()
+            .map(|p| (p.src.clone(), p.anchored.clone()))
+            .collect();
+        let pr = progress.clone();
+        let (sts, d, on) = (stores, vfs.data().clone(), ids.clone());
+        type Linked = Result<(usize, PlaceKind, Arc<Claim>), String>;
+        let linked: Vec<Linked> = tokio::task::spawn_blocking(move || {
+            let mut out: Vec<Linked> = Vec::with_capacity(srcs.len());
+            let mut dirs_to_sync: std::collections::BTreeSet<(usize, u8)> =
+                std::collections::BTreeSet::new();
+            for (i, (s, anchored)) in srcs.iter().enumerate() {
                 let key = ObjectKey::new(FileId(first.0 + i as u64), nest_types::Generation(1));
                 let mut claims: Vec<Claim> = on
                     .iter()
                     .zip(&sts)
                     .map(|(id, st)| d.try_claim(*id, st, key).expect("a new file id"))
                     .collect();
-                let (into, copied) =
-                    place_any(&sts, copy_into, s, anchored.as_ref(), key, copy, &pr)?;
-                let claim = claims.swap_remove(into);
-                claim.installed();
-                Ok((into, copied, Arc::new(claim)))
-            })
-            .collect()
-    })
-    .await
-    .expect("blocking task");
-    let now = Timestamp::now();
-    let mut cmds = Vec::new();
-    let mut idx = Vec::new();
-    for (i, (p, l)) in batch.iter().zip(&linked).enumerate() {
-        match l {
-            Ok((into, _, claim)) => {
-                let file = FileId(first.0 + i as u64);
-                let into = ids[*into];
-                let import = Command::Import {
-                    parent: p.parent,
-                    name: p.name.clone(),
-                    file,
-                    perm: p.perm,
-                    size: p.size,
-                    mtime: p.mtime,
-                    node: me,
-                    sealed: p.seal,
-                    now,
-                };
-                let cmd = if into == me.live_store() {
-                    import
-                } else {
-                    // Import records a copy on this host's primary; in the
-                    // same step the copy where the file really is (an
-                    // archive's objects, or one of this host's disks)
-                    // replaces it, so the entry is never without its one
-                    // real copy. Existing commands only: hosts of any
-                    // version apply it.
-                    Command::Batch(vec![
-                        import,
-                        Command::PublishReplica {
-                            file,
-                            generation: nest_types::Generation(1),
-                            store: into,
-                        },
-                        Command::RetireReplica {
-                            file,
-                            generation: nest_types::Generation(1),
-                            store: me.live_store(),
-                            allow_last: false,
-                        },
-                    ])
-                };
-                cmds.push((claim.clone(), cmd));
-                idx.push(i);
-            }
-            Err(e) => progress.lock().errors.push(e.clone()),
-        }
-    }
-    if cmds.is_empty() {
-        return Ok(());
-    }
-    // Refused ones are deleted; without an answer all stay, since the
-    // commit may still come.
-    let results = vfs.data().publish(cmds).await?;
-    let mut to_unlink: Vec<(PathBuf, Option<AnchoredFile>)> = Vec::new();
-    {
-        let mut pr = progress.lock();
-        for (r, i) in results.into_iter().zip(idx) {
-            let p = &batch[i];
-            let copied = matches!(linked[i], Ok((_, true, _)));
-            match r {
-                Ok(_) => {
-                    pr.files += 1;
-                    // Copies were counted as they were written.
-                    if !copied {
-                        pr.bytes += p.size;
+                match place_any(&sts, copy_into, s, anchored.as_ref(), key, copy, &pr) {
+                    Ok((into, kind)) => {
+                        let claim = claims.swap_remove(into);
+                        claim.installed();
+                        if kind == PlaceKind::NeedsDirSync {
+                            dirs_to_sync.insert((into, (key.file.0 & 0xff) as u8));
+                        }
+                        out.push(Ok((into, kind, Arc::new(claim))));
                     }
-                    if mv {
-                        to_unlink.push((p.src.clone(), p.anchored.clone()));
+                    Err(e) => out.push(Err(e)),
+                }
+            }
+            // Fsync every touched object parent shard directory ONCE per batch
+            // (deduplicated; never `syncfs`) strictly before publishing
+            // metadata or unlinking sources (ADR-123).
+            for (store_idx, shard) in dirs_to_sync {
+                if let Err(e) = sts[store_idx].sync_shard_dir(shard) {
+                    for (i, item) in out.iter_mut().enumerate() {
+                        let key_shard = ((first.0 + i as u64) & 0xff) as u8;
+                        if matches!(
+                            item,
+                            Ok((into, PlaceKind::NeedsDirSync, _))
+                                if *into == store_idx && key_shard == shard
+                        ) {
+                            *item = Err(format!(
+                                "{}: syncing object directory: {e}",
+                                srcs[i].0.display()
+                            ));
+                        }
                     }
                 }
-                Err(NestError::Exists) => pr.skipped += 1,
-                Err(e) => pr.errors.push(format!("{}: {e}", p.src.display())),
             }
-        }
-    }
-    if !to_unlink.is_empty() {
-        // Make imported metadata durable in `meta.sqlite` across a majority of
-        // voters before unlinking any `--move` source files (ADR-123).
-        vfs.sync_metadata().await?;
-        tokio::task::spawn_blocking(move || {
-            // Group by parent `VerifiedDir` fd so each directory gets one
-            // short-lived private `StageDir` (at most one extra fd open at a
-            // time), then drop it immediately after unlinking that dir's entries.
-            type UnlinkGroup = (Arc<VerifiedDir>, Vec<(PathBuf, AnchoredFile)>);
-            let mut by_dir: Vec<UnlinkGroup> = Vec::new();
-            let mut dir_idx: HashMap<RawFd, usize> = HashMap::new();
-            for (s, anchored) in to_unlink {
-                let Some(a) = anchored else {
-                    return Err(NestError::Invalid(format!(
-                        "refusing import --move: missing verified directory fd for {}",
-                        s.display()
-                    )));
-                };
-                let raw = a.dir.as_raw_fd();
-                if let Some(&idx) = dir_idx.get(&raw) {
-                    by_dir[idx].1.push((s, a));
-                } else {
-                    dir_idx.insert(raw, by_dir.len());
-                    by_dir.push((a.dir.clone(), vec![(s, a)]));
-                }
-            }
-            for (dir, items) in by_dir {
-                let stage = StageDir::create_in(dir)
-                    .map_err(|e| NestError::Io(format!("creating unlink staging dir: {e}")))?;
-                for (s, a) in items {
-                    stage.unlink_verified(&a.name, &s, a.dev, a.ino, libc::S_IFREG)?;
-                }
-            }
-            Ok::<_, NestError>(())
+            out
         })
         .await
-        .map_err(|e| NestError::Io(e.to_string()))??;
+        .expect("blocking task");
+        let now = Timestamp::now();
+        let mut cmds = Vec::new();
+        let mut idx = Vec::new();
+        for (i, (p, l)) in batch.iter().zip(&linked).enumerate() {
+            match l {
+                Ok((into, _, claim)) => {
+                    let file = FileId(first.0 + i as u64);
+                    let into = ids[*into];
+                    let import = Command::Import {
+                        parent: p.parent,
+                        name: p.name.clone(),
+                        file,
+                        perm: p.perm,
+                        size: p.size,
+                        mtime: p.mtime,
+                        node: me,
+                        sealed: p.seal,
+                        now,
+                    };
+                    let cmd = if into == me.live_store() {
+                        import
+                    } else {
+                        // Import records a copy on this host's primary; in the
+                        // same step the copy where the file really is (an
+                        // archive's objects, or one of this host's disks)
+                        // replaces it, so the entry is never without its one
+                        // real copy. Existing commands only: hosts of any
+                        // version apply it.
+                        Command::Batch(vec![
+                            import,
+                            Command::PublishReplica {
+                                file,
+                                generation: nest_types::Generation(1),
+                                store: into,
+                            },
+                            Command::RetireReplica {
+                                file,
+                                generation: nest_types::Generation(1),
+                                store: me.live_store(),
+                                allow_last: false,
+                            },
+                        ])
+                    };
+                    cmds.push((claim.clone(), cmd));
+                    idx.push(i);
+                }
+                Err(e) => progress.lock().errors.push(e.clone()),
+            }
+        }
+        if !cmds.is_empty() {
+            // Refused ones are deleted; without an answer all stay, since the
+            // commit may still come.
+            let results = vfs.data().publish(cmds).await?;
+            let mut pr = progress.lock();
+            for (r, i) in results.into_iter().zip(idx) {
+                let p = &batch[i];
+                let copied = matches!(linked[i], Ok((_, PlaceKind::Copied, _)));
+                match r {
+                    Ok(_) => {
+                        pr.files += 1;
+                        // Copies were counted as they were written.
+                        if !copied {
+                            pr.bytes += p.size;
+                        }
+                        if mv {
+                            to_unlink.push(DeferredUnlink {
+                                path: p.src.clone(),
+                                anchored: p.anchored.clone(),
+                                mode_type: libc::S_IFREG,
+                            });
+                        }
+                    }
+                    Err(NestError::Exists) => pr.skipped += 1,
+                    Err(e) => pr.errors.push(format!("{}: {e}", p.src.display())),
+                }
+            }
+        }
     }
-    Ok(())
+    if mv {
+        to_unlink.extend(std::mem::take(deferred_unlinks));
+    } else {
+        deferred_unlinks.clear();
+    }
+    if to_unlink.is_empty() {
+        return Ok(false);
+    }
+    // Make imported regular-file, symlink, and adopted-blob metadata durable in
+    // `meta.sqlite` and `raft.sqlite` across a majority of voters via ONE
+    // barrier per batch before unlinking any `--move` sources (ADR-123).
+    vfs.sync_metadata().await?;
+    tokio::task::spawn_blocking(move || {
+        // Group by parent `VerifiedDir` fd so each directory gets one
+        // short-lived private `StageDir` (at most one extra fd open at a
+        // time), then drop it immediately after unlinking that dir's entries.
+        type UnlinkGroup = (Arc<VerifiedDir>, Vec<(PathBuf, AnchoredFile, libc::mode_t)>);
+        let mut by_dir: Vec<UnlinkGroup> = Vec::new();
+        let mut dir_idx: HashMap<RawFd, usize> = HashMap::new();
+        for item in to_unlink {
+            let Some(a) = item.anchored else {
+                return Err(NestError::Invalid(format!(
+                    "refusing import --move: missing verified directory fd for {}",
+                    item.path.display()
+                )));
+            };
+            let raw = a.dir.as_raw_fd();
+            if let Some(&idx) = dir_idx.get(&raw) {
+                by_dir[idx].1.push((item.path, a, item.mode_type));
+            } else {
+                dir_idx.insert(raw, by_dir.len());
+                by_dir.push((a.dir.clone(), vec![(item.path, a, item.mode_type)]));
+            }
+        }
+        for (dir, items) in by_dir {
+            let stage = StageDir::create_in(dir)
+                .map_err(|e| NestError::Io(format!("creating unlink staging dir: {e}")))?;
+            for (s, a, mode_type) in items {
+                stage.unlink_verified(&a.name, &s, a.dev, a.ino, mode_type)?;
+            }
+        }
+        Ok::<_, NestError>(())
+    })
+    .await
+    .map_err(|e| NestError::Io(e.to_string()))??;
+    Ok(true)
 }
 
 /// `adopt_local` for an archive: `src` becomes the archive's copy of
@@ -2047,11 +2167,32 @@ pub async fn import_entries(
             mtime: Timestamp(md.mtime() * 1_000_000_000 + md.mtime_nsec()),
             seal: e.seal,
         });
-        if full(&pending) {
-            flush(vfs, &mut pending, mv, copy, archive, progress).await?;
+        if full(&pending, 0) {
+            let mut empty_unlinks = Vec::new();
+            flush(
+                vfs,
+                &mut pending,
+                &mut empty_unlinks,
+                mv,
+                copy,
+                archive,
+                progress,
+            )
+            .await?;
         }
     }
-    flush(vfs, &mut pending, mv, copy, archive, progress).await
+    let mut empty_unlinks = Vec::new();
+    flush(
+        vfs,
+        &mut pending,
+        &mut empty_unlinks,
+        mv,
+        copy,
+        archive,
+        progress,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

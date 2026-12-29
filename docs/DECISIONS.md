@@ -4710,18 +4710,24 @@ durability gaps that a longer (30 s–3600 s) interval widens:
    and `MIN_FATAL_ERROR_DURATION = 60 s` in ~60 s even when
    `wal-checkpoint-secs` is set to 300 s or 3600 s.
 5. **End-to-end durable `Sync` barrier (`meta.sqlite` + `raft.sqlite`) for
-   `fsync`, evictions, and `--move` imports.** On `MetaReq::Sync(want)`, each
-   voter waits until `want` is both present in its Raft log (or purged after
-   apply) AND applied into `meta.sqlite`, then fsyncs `meta.sqlite` (`-wal`,
-   main DB, and parent dir) FIRST and `raft.sqlite` (`-wal`, main DB, and
-   parent dir) SECOND before acknowledging. `sync_barrier` includes
-   `meta.sqlite`'s committed `last_applied` alongside Raft metrics so changes
-   already visible to local SQLite readers are never excluded. Both
-   `Vfs::evict_generation` (before proposing `RetireReplica`) and
-   `import --move` (before unlinking any source file, symlink, adopted blob, or
-   empty source directory, alongside `hf import --move` and app
-   `fsync`/`fsyncdir`) take this barrier so their prerequisite metadata
-   survives an all-host power cut at any `wal-checkpoint-secs` setting.
+   `fsync`, batched evictions, and `--move` imports, plus hard-link object
+   fsyncing.** On `MetaReq::Sync(want)`, each voter waits until `want` is both
+   present in its Raft log (or purged after apply) AND applied into
+   `meta.sqlite`, then fsyncs `meta.sqlite` (`-wal`, main DB, and parent dir)
+   FIRST and `raft.sqlite` (`-wal`, main DB, and parent dir) SECOND before
+   acknowledging. `sync_barrier` includes `meta.sqlite`'s committed
+   `last_applied` alongside Raft metrics so changes already visible to local
+   SQLite readers are never excluded. Replica evictions
+   (`Vfs::evict_generations_batch` / `Vfs::evict_from_batch`, grouping by 256
+   while holding `retiring` marks across confirm → barrier → batched
+   retirement) and `import --move` (batching regular files, symlinks, and
+   adopted blobs together in groups of 256, alongside `hf import --move` and
+   app `fsync`/`fsyncdir`) take this barrier so their prerequisite metadata
+   survives an all-host power cut at any `wal-checkpoint-secs` setting without
+   per-file WAL sync amplification. Hard-linked and adopted store objects are
+   fsynced along with their deduplicated parent object shard directories
+   (never `syncfs`) strictly before metadata commit, the `Sync` barrier, and
+   source unlink.
 6. **Orderly voter shutdown flushes both WALs before the clean marker.**
    `flush_on_shutdown` runs for both voters and learners, syncing
    `meta.sqlite` first and `raft.sqlite` second; `Node::shutdown` writes the
@@ -4767,5 +4773,7 @@ durability, and `choose_seed` compares `meta.sqlite`'s `last_applied`).
   reliably once per configured interval.
 - **Compatibility:** fully backward-compatible on the wire and on disk (reuses
   `Command::SetSetting` and `MetaReq::Sync`; no Raft format or SQLite schema
-  changes). All voters should run the upgraded build before relying on the
-  stronger `Sync` barrier across all-host outages.
+  changes). The full all-host power-cut guarantee (`meta.sqlite` + `raft.sqlite`
+  `Sync` barrier) takes effect once **every voter runs 0.11.4 or newer** (an
+  older voter handles `MetaReq::Sync` by fsyncing `raft.sqlite` only, leaving
+  `meta.sqlite` un-fsynced until its next checkpoint).
