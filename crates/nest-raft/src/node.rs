@@ -191,7 +191,9 @@ impl Handler for MetaService {
     }
 }
 
-/// Wait until the local log holds exactly `want`, then fsync the log.
+/// Wait until the local log holds `want` (or purged past it after apply) AND
+/// the state machine has applied it into `meta.sqlite`, then fsync both
+/// `meta.sqlite` and `raft.sqlite` WALs.
 async fn sync_to(
     raft: &Raft,
     log: &LogStore,
@@ -200,27 +202,52 @@ async fn sync_to(
 ) -> Result<(), String> {
     let deadline = Instant::now() + wait;
     loop {
+        let applied = raft.metrics().borrow_watched().last_applied;
         let log2 = log.clone();
         let here = tokio::task::spawn_blocking(move || log2.log_id_at(want.index()))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        if here == Some(want) {
+        let applied_covers = applied.is_some_and(|a| {
+            if a.index() == want.index() {
+                a == want
+            } else {
+                a.index() > want.index()
+                    && a.committed_leader_id().term >= want.committed_leader_id().term
+            }
+        });
+        let log_covers = here == Some(want)
+            || (here.is_none()
+                && applied_covers
+                && log.purged_next.load(Ordering::Acquire) > want.index());
+        if applied_covers && log_covers {
             return log.sync().await.map_err(|e| e.to_string());
         }
-        // Not here yet (lagging) or superseded locally by the leader soon:
-        // wait for more log, then look again.
+        // Not here yet (lagging), not yet applied to meta.sqlite, or
+        // superseded locally by the leader soon: wait, then look again.
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("entry did not arrive in time".into());
+            return Err(if here == Some(want) {
+                "entry was not applied in time".into()
+            } else {
+                "entry did not arrive in time".into()
+            });
         }
-        let _ = raft
-            .wait(Some(left.min(Duration::from_millis(100))))
-            .log_index_at_least(Some(want.index()), "sync barrier")
-            .await;
-        if here.is_some() {
-            // Present but different: give the leader a moment to repair it.
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let step = left.min(Duration::from_millis(100));
+        if here == Some(want) {
+            let _ = raft
+                .wait(Some(step))
+                .applied_index_at_least(Some(want.index()), "sync barrier apply")
+                .await;
+        } else {
+            let _ = raft
+                .wait(Some(step))
+                .log_index_at_least(Some(want.index()), "sync barrier")
+                .await;
+            if here.is_some() {
+                // Present but different: give the leader a moment to repair it.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 }
@@ -914,17 +941,33 @@ impl MetaNode {
         resp.0
     }
 
-    /// Durability barrier (ADR-026): return once a majority of voters have
-    /// fsynced their Raft log up to everything this node has applied. Behind
-    /// an application's fsync, so metadata it depends on survives a full
-    /// power outage even though commits are not fsynced by default.
+    /// Durability barrier (ADR-026, ADR-123): return once a majority of voters
+    /// have applied everything this node has seen to `meta.sqlite` and fsynced
+    /// both `meta.sqlite` and `raft.sqlite` WALs. Behind an application's
+    /// `fsync`/`fsyncdir`, replica evictions, and `--move` imports so metadata
+    /// they depend on survives an all-host power outage at any checkpoint
+    /// interval.
     pub async fn sync_barrier(&self) -> Result<(), NestError> {
+        // Also read `meta.sqlite`'s committed `last_applied` so metadata
+        // already visible to local SQLite readers (a moment before openraft
+        // refreshes `metrics.last_applied`) is always included in the barrier.
+        let db_applied = {
+            let path = self.meta_path.clone();
+            tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<crate::LogId>> {
+                let c = nest_meta::open_read(&path)?;
+                crate::state_machine::last_applied(&c)
+            })
+            .await
+            .map_err(|e| NestError::Io(e.to_string()))?
+            .map_err(|e| NestError::Io(e.to_string()))?
+        };
         let m = self.metrics();
-        let Some(want) = m.last_applied else {
+        let Some(want) = m.last_applied.max(db_applied) else {
             return Ok(());
         };
-        let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
-        let need = voters.len() / 2 + 1;
+        let membership = m.membership_config.membership().clone();
+        let voters: Vec<u64> = membership.voter_ids().collect();
+        let joint = membership.get_joint_config();
         let body: Bytes = nest_rpc::encode(&MetaReq::Sync(want))
             .map_err(|e| NestError::Io(e.to_string()))?
             .into();
@@ -934,18 +977,25 @@ impl MetaNode {
             self.learn_addr(NodeId(v));
             let timeout = self.cfg.propose_deadline;
             calls.push(async move {
-                rpc.call(NodeId(v), service::META, body, timeout)
+                let resp = rpc
+                    .call(NodeId(v), service::META, body, timeout)
                     .await
                     .ok()
-                    .and_then(|b| nest_rpc::decode::<MetaResp>(&b).ok())
+                    .and_then(|b| nest_rpc::decode::<MetaResp>(&b).ok());
+                (v, resp)
             });
         }
         use futures::StreamExt;
-        let mut acks = 0;
-        while let Some(r) = calls.next().await {
+        let mut acked = BTreeSet::new();
+        while let Some((v, r)) = calls.next().await {
             if matches!(r, Some(MetaResp::Synced)) {
-                acks += 1;
-                if acks >= need {
+                acked.insert(v);
+                let quorum = !joint.is_empty()
+                    && joint.iter().all(|cfg| {
+                        let hits = cfg.iter().filter(|id| acked.contains(id)).count();
+                        hits > cfg.len() / 2
+                    });
+                if quorum {
                     return Ok(());
                 }
             }

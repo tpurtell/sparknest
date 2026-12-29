@@ -894,7 +894,7 @@ impl Node {
         const FATAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
         match &exit {
             Exit::Fatal(reason) => {
-                if tokio::time::timeout(FATAL_SHUTDOWN_TIMEOUT, self.shutdown())
+                if tokio::time::timeout(FATAL_SHUTDOWN_TIMEOUT, self.shutdown_inner(false))
                     .await
                     .is_err()
                 {
@@ -919,6 +919,10 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_inner(true).await;
+    }
+
+    async fn shutdown_inner(&self, mark_clean: bool) {
         if let Some(t) = self.api_task.lock().take() {
             t.abort();
         }
@@ -931,10 +935,16 @@ impl Node {
             l.shutdown();
         }
         self.data.shutdown();
-        self.meta.shutdown().await;
+        let flushed = self.meta.shutdown().await;
         self.rpc.shutdown();
-        if let Err(e) = self.runstate.lock().end_clean() {
-            tracing::warn!(error = %e, "could not record a clean shutdown");
+        if mark_clean && flushed {
+            if let Err(e) = self.runstate.lock().end_clean() {
+                tracing::warn!(error = %e, "could not record a clean shutdown");
+            }
+        } else if mark_clean {
+            tracing::warn!(
+                "not recording a clean shutdown because flushing metadata/Raft WAL failed; next start will recover"
+            );
         }
     }
 }

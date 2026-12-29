@@ -194,9 +194,26 @@ all hosts together.
 
 ## Power loss and fsck
 
-Metadata commits are not fsynced (ADR-026); an application's `fsync` still
-makes its file and the metadata it depends on durable on a majority. A host
-that went down while running (it notices from the kernel boot id) catches
+Metadata commits are not fsynced per write (ADR-026, ADR-123); instead, voters
+checkpoint their `meta.sqlite` and `raft.sqlite` WALs periodically every **30 s**
+by default (live-configurable across the cluster via
+`nest config set wal-checkpoint-secs <N>`, bounds `1..=3600` seconds, with a
+32 MiB active-WAL size backstop).
+
+- **Durable at any `wal-checkpoint-secs` setting:** an application's
+  `fsync`/`fsyncdir`, replica evictions, `nest import --move`,
+  `nest hf import --move`, and orderly daemon shutdowns wait for both
+  `meta.sqlite` and `raft.sqlite` WALs to be fsynced on a majority of voters
+  (or locally before writing the clean-shutdown marker on stop), so they
+  survive an all-host power cut even with `wal-checkpoint-secs` set to 3600.
+- **Unsynced loss window:** unsynced metadata changes (names or attributes not
+  followed by `fsync`/`fsyncdir`) from up to one `wal-checkpoint-secs` interval
+  can be lost if every voter loses power at once (or if two voters fail in
+  sequence within one interval and the second loses its unsynced Raft tail).
+  File data written before `fsync`/finalize stays on disk and unknown objects
+  are quarantined into `/.lost+found`.
+
+A host that went down while running (it notices from the kernel boot id) catches
 up with the cluster before it mounts, and checks its objects against the
 metadata: copies it lost are retired, damaged copies are replaced from
 another host, and files no host holds any more are logged as lost. If most

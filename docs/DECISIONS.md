@@ -4647,22 +4647,41 @@ source holds were not changed: `push-incast-mib` stays at 8 (ADR-086).
 
 ## ADR-123 — Voter SQLite WAL checkpoint interval defaults to 30 s and is a live cluster setting (2026-12-29; amends ADR-026)
 
-**Context.** ADR-026 checkpointed every voter's `raft.sqlite` and
-`meta.sqlite` WAL once per second whenever commits landed (every host renews
-its session every few seconds, so both WALs stayed perpetually dirty). Each
-periodic passive checkpoint fsyncs the WAL and main database, and SQLite's
-next writer commit restarts the WAL with another fsync. Under busy local
-disk writes (such as NVMe/btrfs model writes), per-second checkpoint +
-WAL-restart fsyncs added unnecessary I/O stalls on voters while full-cluster
-simultaneous power outages remain rare.
+**Context.** ADR-026 ran a periodic voter WAL checkpoint thread on `raft.sqlite`
+and `meta.sqlite` every 1 s. Because the original thread skipped whenever the
+`-wal` file byte length was unchanged (`len == last`), it checkpointed every
+1 s while the WAL grew past its prior size, yet after a burst allocated a
+larger `-wal` file (still `<= WAL_LIMIT = 8 MiB`) and restarted the WAL in
+place, subsequent small commits left the file length unchanged and were
+silently skipped until new writes grew past the old file length. Lengthening
+the voter periodic interval to 30 s — while tracking `(len, mtime)` so
+in-place WAL restarts are actually checkpointed on schedule — makes the
+loss-window-vs-I/O trade-off explicit and configurable, and closes three
+durability gaps that a longer (30 s–3600 s) interval widens:
+1. The majority `Sync` barrier (`sync_barrier`) previously synced only
+   `raft.sqlite-wal`, without waiting for `meta.sqlite` apply or syncing
+   `meta.sqlite-wal`; on a simultaneous power cut on all hosts, recovery
+   re-founds from the furthest `meta.sqlite` and sets aside `raft.sqlite`
+   unread, losing an `fsync`ed file (or `hf import --move` metadata).
+2. Destructive replica/source removals (`evict_generation` and
+   `import --move`) previously proceeded without waiting for the surviving
+   metadata record to become durable in `meta.sqlite` on a majority, so a
+   simultaneous power cut after `copy n1 -> n2` + `evict n1` left the file
+   listed only on `n1` with its object deleted (`data LOST` in fsck).
+3. Orderly voter shutdown (`flush_on_shutdown`) previously returned early for
+   non-learners before writing the clean-shutdown marker (`run.json`), so a
+   power cut soon after `systemctl stop` counted as clean and skipped recovery
+   while unsynced WAL frames vanished.
 
 **Decision.**
 1. **Default voter interval raised from 1 s to 30 s**
    (`nest_raft::checkpoint::INTERVAL`). Both `raft.sqlite` and `meta.sqlite`
    keep `PRAGMA synchronous = NORMAL`, `wal_autocheckpoint = 0`, and
-   `journal_size_limit = WAL_LIMIT` (8 MiB). Votes (`save_vote`), file data
-   `fdatasync`, explicit `fsync`/`fsyncdir` majority barriers (`sync_wal`),
-   and clean-shutdown flushes remain unchanged.
+   `journal_size_limit = WAL_LIMIT` (8 MiB). Periodic ticks track both `-wal`
+   byte length and modification time (`WalStat { len, modified }`) and verify
+   active frames via read-only `PRAGMA wal_checkpoint(NOOP)`, fixing the old
+   length-only skip after WAL restart while keeping zero fsyncs on idle DBs.
+   Votes (`save_vote`) and file data `fdatasync` remain unchanged.
 2. **Live ADR-056 cluster setting `wal-checkpoint-secs`** (`Setting::WalCheckpointSecs`,
    unit `s`, default `30`, inclusive bounds `1..=3600`). Exposed through
    `GET /v1/settings`, `PUT /v1/settings/wal-checkpoint-secs`,
@@ -4674,27 +4693,79 @@ simultaneous power outages remain rare.
    learners keep their `#1460` mode (`raft.sqlite` paused in `MemLog`,
    `meta.sqlite` on `LEARNER_WAL_THRESHOLD = 64 MiB`) and pick up the current
    cluster setting automatically if promoted to voter.
-3. **Voter active-WAL size backstop (`VOTER_WAL_BACKSTOP = 32 MiB`).** Even
-   during a long periodic interval (for example 30 s or 300 s), a voter checks
-   every second whether active uncheckpointed WAL frames (via read-only
+3. **Voter active-WAL size backstop (`VOTER_WAL_BACKSTOP = 32 MiB`) and
+   blocked-checkpoint retry (`INCOMPLETE_RETRY_INTERVAL = 1 s`).** Even during
+   a long periodic interval (for example 30 s or 3600 s), a voter checks every
+   second whether active uncheckpointed WAL frames (via read-only
    `PRAGMA wal_checkpoint(NOOP)`, strictly above `WAL_LIMIT = 8 MiB` so a
    retained `-wal` file after WAL restart never causes one-shot checkpoint
    storms) have reached 32 MiB, and runs a passive checkpoint promptly if so.
+   If a `PRAGMA wal_checkpoint(PASSIVE)` is incomplete (`busy > 0` or
+   `checkpointed < log`, e.g. blocked by an older SQLite reader) or hits
+   `SQLITE_BUSY`, the thread retries after `min(interval, 1 s)` instead of
+   resetting the timer for a full `wal-checkpoint-secs` interval.
 4. **Bounded error retry cadence (`ERROR_RETRY_INTERVAL = 1 s`).** Once a
    non-busy checkpoint error occurs, retries stay capped at `min(interval, 1 s)`
    so a failing disk still satisfies `CONSECUTIVE_ERROR_STOP_THRESHOLD = 5`
    and `MIN_FATAL_ERROR_DURATION = 60 s` in ~60 s even when
    `wal-checkpoint-secs` is set to 300 s or 3600 s.
+5. **End-to-end durable `Sync` barrier (`meta.sqlite` + `raft.sqlite`) for
+   `fsync`, evictions, and `--move` imports.** On `MetaReq::Sync(want)`, each
+   voter waits until `want` is both present in its Raft log (or purged after
+   apply) AND applied into `meta.sqlite`, then fsyncs `meta.sqlite` (`-wal`,
+   main DB, and parent dir) FIRST and `raft.sqlite` (`-wal`, main DB, and
+   parent dir) SECOND before acknowledging. `sync_barrier` includes
+   `meta.sqlite`'s committed `last_applied` alongside Raft metrics so changes
+   already visible to local SQLite readers are never excluded. Both
+   `Vfs::evict_generation` (before proposing `RetireReplica`) and
+   `import --move` (before unlinking any source file, symlink, adopted blob, or
+   empty source directory, alongside `hf import --move` and app
+   `fsync`/`fsyncdir`) take this barrier so their prerequisite metadata
+   survives an all-host power cut at any `wal-checkpoint-secs` setting.
+6. **Orderly voter shutdown flushes both WALs before the clean marker.**
+   `flush_on_shutdown` runs for both voters and learners, syncing
+   `meta.sqlite` first and `raft.sqlite` second; `Node::shutdown` writes the
+   clean-shutdown marker (`run.json`) only when that flush succeeds.
 
 **Alternatives.** Leaving the interval compiled in at 30 s (no live escape
 hatch when an operator wants tighter 1–5 s loss windows or quieter 5 m runs
 during bulk writes); making it a per-host `node.toml` knob (drifts across
 hosts and requires rolling restarts); weakening `synchronous` to `OFF`
-(rejected: risks database corruption on a single-host crash).
+(rejected: risks database corruption on a single-host crash); replaying the
+committed Raft log tail during recovery instead of syncing `meta.sqlite` on
+`Sync` (rejected: `raft.sqlite`'s `committed` marker lags under relaxed
+durability, and `choose_seed` compares `meta.sqlite`'s `last_applied`).
 
-**Consequences.** Worst-case metadata loss window on a simultaneous power
-outage of every voter rises from ~1 s to 30 s by default (unless an
-application calls `fsync`, which still takes the majority `sync_wal`
-barrier), while steady-state voter checkpoint fsyncs drop ~30×. Fully
-backward-compatible on the wire and on disk (reuses `Command::SetSetting`;
-no Raft format or SQLite schema changes).
+**Consequences.**
+- **What stays durable at any interval (`1..=3600 s`):** application
+  `fsync`/`fsyncdir`, replica evictions (`evict_generation`), `import --move`,
+  `hf import --move`, and orderly daemon shutdowns survive a simultaneous power
+  cut on all hosts without data loss. Remaining delete paths that do not yet
+  take the barrier (such as rewrites and rename-over) are tracked as a
+  follow-up item.
+- **Unsynced all-host power-cut window:** unsynced metadata changes (names or
+  attributes not followed by `fsync`/`fsyncdir`) from up to one
+  `wal-checkpoint-secs` interval (30 s by default) can be lost if every voter
+  loses power simultaneously; any unknown object bytes remain on disk and are
+  quarantined into `/.lost+found` by recovery fsck.
+- **Raft two-failure window (pre-existing ADR-026 trade-off, widened with the
+  interval):** if voters `A` and `B` acknowledge an unsynced Raft entry while
+  voter `C` lags, `B` loses power and drops its unsynced `raft.sqlite` tail
+  within the checkpoint interval, and `A` then fails before `B` catches back
+  up, `B` and `C` form a majority and can elect a leader without that entry;
+  under `allow_log_reversion = true` (ADR-026), `A` silently truncates its
+  reverted tail upon rejoining. Entries covered by the majority `Sync` barrier
+  (`fsync`, `evict_generation`, `--move` imports) are fsynced on a majority
+  before returning and are not exposed to this window.
+- **Checkpoint fsync behavior:** under continuously growing WAL writes, raising
+  the periodic interval from 1 s to 30 s reduces periodic checkpoints by up to
+  30× (each active checkpoint cycle performs WAL + DB checkpoint fsyncs plus
+  the subsequent WAL-restart fsync, and 0 fsyncs when idle). Under small
+  steady commits inside an already-allocated `-wal` file after a burst
+  (`<= WAL_LIMIT`), the pre-ADR-123 length-only check skipped checkpointing
+  altogether (leaving an unbounded loss window), whereas ADR-123 checkpoints
+  reliably once per configured interval.
+- **Compatibility:** fully backward-compatible on the wire and on disk (reuses
+  `Command::SetSetting` and `MetaReq::Sync`; no Raft format or SQLite schema
+  changes). All voters should run the upgraded build before relying on the
+  stronger `Sync` barrier across all-host outages.

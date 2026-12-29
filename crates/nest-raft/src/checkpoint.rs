@@ -11,7 +11,10 @@
 //! (measured via read-only `PRAGMA wal_checkpoint(NOOP)` active frames) so a
 //! metadata burst during a long interval never lets WAL grow unboundedly.
 //! Writers set `journal_size_limit` (`WAL_LIMIT`) so the WAL file is cut back
-//! when it restarts. On non-busy checkpoint errors, retries stay bounded by
+//! when it restarts. When a `PASSIVE` checkpoint is incomplete (blocked by an
+//! older reader or transient `SQLITE_BUSY`), retries stay bounded by
+//! [`INCOMPLETE_RETRY_INTERVAL`] (1 s) instead of waiting another full periodic
+//! interval. On non-busy checkpoint errors, retries stay bounded by
 //! [`ERROR_RETRY_INTERVAL`] (1 s) so a failing disk still triggers fatal stop
 //! in ~[`MIN_FATAL_ERROR_DURATION`] (60 s) regardless of the normal periodic
 //! interval.
@@ -49,6 +52,11 @@ pub const LEARNER_WAL_THRESHOLD: u64 = 64 << 20;
 /// is active, so a failing disk still reaches fatal stop in
 /// ~[`MIN_FATAL_ERROR_DURATION`] even under long voter checkpoint intervals.
 pub const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum retry interval when a voter `PRAGMA wal_checkpoint(PASSIVE)` is
+/// incomplete (blocked by an older reader or transient `SQLITE_BUSY`), so a
+/// blocked tick retries promptly instead of waiting another full periodic
+/// interval.
+pub const INCOMPLETE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum polling cadence for checking the voter active-WAL size backstop.
 const BACKSTOP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum polling cadence for checking the learner active-WAL threshold.
@@ -378,6 +386,7 @@ pub fn start_with_fatal_after(
             let mut prev_mode = MODE_PERIODIC;
             let mut last_periodic_at = Instant::now();
             let mut last_probe_at = last_periodic_at;
+            let mut retry_incomplete = false;
             'run: loop {
                 let (cur_mode, periodic_due, retry_due, backstop_bytes) = loop {
                     if weak.upgrade().is_none() || stopped_bg.load(Ordering::Acquire) {
@@ -386,6 +395,7 @@ pub fn start_with_fatal_after(
                     let cur_mode = mode_bg.load(Ordering::Acquire);
                     if cur_mode != prev_mode {
                         last = None;
+                        retry_incomplete = false;
                         prev_mode = cur_mode;
                         errors_bg.reset();
                         let now = Instant::now();
@@ -405,8 +415,13 @@ pub fn start_with_fatal_after(
                         #[cfg(not(any(test, feature = "test-hooks")))]
                         let backstop_bytes = VOTER_WAL_BACKSTOP;
                         let in_error = errors_bg.consecutive() > 0;
-                        if in_error {
-                            let retry_wait = cur_interval.min(ERROR_RETRY_INTERVAL);
+                        if in_error || retry_incomplete {
+                            let retry_cap = if in_error {
+                                ERROR_RETRY_INTERVAL
+                            } else {
+                                INCOMPLETE_RETRY_INTERVAL
+                            };
+                            let retry_wait = cur_interval.min(retry_cap);
                             if now.saturating_duration_since(last_probe_at) >= retry_wait {
                                 last_probe_at = now;
                                 break (cur_mode, false, true, backstop_bytes);
@@ -446,14 +461,11 @@ pub fn start_with_fatal_after(
                 };
                 let run_periodic = periodic_due || retry_due;
                 let Some(stat) = stat else {
-                    if cur_mode == MODE_PERIODIC {
-                        if periodic_due {
-                            last_periodic_at = Instant::now();
-                        }
-                        if run_periodic {
-                            last = None;
-                            errors_bg.reset();
-                        }
+                    if cur_mode == MODE_PERIODIC && run_periodic {
+                        last = None;
+                        retry_incomplete = false;
+                        last_periodic_at = Instant::now();
+                        errors_bg.reset();
                     }
                     continue;
                 };
@@ -461,6 +473,7 @@ pub fn start_with_fatal_after(
                 let active_threshold = if cur_mode == MODE_PERIODIC {
                     if run_periodic {
                         if !retry_due && Some(stat) == last {
+                            retry_incomplete = false;
                             last_periodic_at = Instant::now();
                             continue;
                         }
@@ -486,8 +499,9 @@ pub fn start_with_fatal_after(
                 let c = match Connection::open(&path) {
                     Ok(c) => c,
                     Err(e) => {
-                        if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
-                            last_periodic_at = Instant::now();
+                        if is_busy(&e) && cur_mode == MODE_PERIODIC {
+                            retry_incomplete = true;
+                            last_probe_at = Instant::now();
                         }
                         errors_bg.record_sqlite_error(&path, "checkpoint open", &e);
                         continue;
@@ -497,8 +511,9 @@ pub fn start_with_fatal_after(
                 // Always sync the WAL and main DB safely during checkpointing
                 // so a crash mid-checkpoint never corrupts the main database.
                 if let Err(e) = c.pragma_update(None, "synchronous", "NORMAL") {
-                    if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
-                        last_periodic_at = Instant::now();
+                    if is_busy(&e) && cur_mode == MODE_PERIODIC {
+                        retry_incomplete = true;
+                        last_probe_at = Instant::now();
                     }
                     errors_bg.record_sqlite_error(&path, "checkpoint synchronous=NORMAL", &e);
                     continue;
@@ -514,8 +529,9 @@ pub fn start_with_fatal_after(
                     }) {
                         Ok(pair) => pair,
                         Err(e) => {
-                            if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
-                                last_periodic_at = Instant::now();
+                            if is_busy(&e) && cur_mode == MODE_PERIODIC {
+                                retry_incomplete = true;
+                                last_probe_at = Instant::now();
                             }
                             errors_bg.record_sqlite_error(&path, "WAL checkpoint(NOOP)", &e);
                             continue;
@@ -534,6 +550,7 @@ pub fn start_with_fatal_after(
                     if cur_mode == MODE_PERIODIC {
                         last = Some(stat);
                         if run_periodic {
+                            retry_incomplete = false;
                             last_periodic_at = Instant::now();
                         }
                     }
@@ -552,6 +569,10 @@ pub fn start_with_fatal_after(
                                 continue;
                             }
                             Err(e) => {
+                                if is_busy(&e) && cur_mode == MODE_PERIODIC {
+                                    retry_incomplete = true;
+                                    last_probe_at = Instant::now();
+                                }
                                 errors_bg.record_sqlite_error(
                                     &path,
                                     "checkpoint page_size query",
@@ -612,16 +633,22 @@ pub fn start_with_fatal_after(
                                 if busy == 0 && checkpointed == log {
                                     drop(c);
                                     last = Some(stat);
+                                    retry_incomplete = false;
                                     last_periodic_at = Instant::now();
-                                } else if run_periodic {
-                                    last_periodic_at = Instant::now();
+                                } else {
+                                    // An older reader or concurrent writer prevented
+                                    // backfilling all frames; retry after 1 s instead
+                                    // of waiting another full periodic interval.
+                                    retry_incomplete = true;
+                                    last_probe_at = Instant::now();
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        if is_busy(&e) && cur_mode == MODE_PERIODIC && run_periodic {
-                            last_periodic_at = Instant::now();
+                        if is_busy(&e) && cur_mode == MODE_PERIODIC {
+                            retry_incomplete = true;
+                            last_probe_at = Instant::now();
                         }
                         errors_bg.record_sqlite_error(&path, "WAL checkpoint(PASSIVE)", &e);
                     }
@@ -1081,6 +1108,7 @@ mod tests {
             "expected WAL_LIMIT ({WAL_LIMIT}) < VOTER_WAL_BACKSTOP ({VOTER_WAL_BACKSTOP}) < LEARNER_WAL_THRESHOLD ({LEARNER_WAL_THRESHOLD})"
         );
         assert_eq!(ERROR_RETRY_INTERVAL, Duration::from_secs(1));
+        assert_eq!(INCOMPLETE_RETRY_INTERVAL, Duration::from_secs(1));
     }
 
     #[test]
@@ -1419,5 +1447,185 @@ mod tests {
 
         drop(ckpt);
         drop(w);
+    }
+
+    /// Regression test for #1599 R2 (blocked PASSIVE retry): when an older
+    /// SQLite read snapshot blocks `PRAGMA wal_checkpoint(PASSIVE)` at a
+    /// periodic tick (`busy > 0` / `checkpointed < log`), the thread must retry
+    /// after `INCOMPLETE_RETRY_INTERVAL` (1 s) instead of resetting the timer
+    /// for a full `wal-checkpoint-secs` interval (e.g. 30 s or 3600 s). Once
+    /// the retry completes, the full periodic interval resumes cleanly.
+    #[test]
+    fn blocked_passive_checkpoint_retries_after_1s_not_full_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.sqlite");
+        let w = Connection::open(&db).unwrap();
+        w.pragma_update(None, "page_size", 4096).unwrap();
+        w.pragma_update(None, "journal_mode", "WAL").unwrap();
+        w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        w.pragma_update(None, "journal_size_limit", WAL_LIMIT)
+            .unwrap();
+        w.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+             INSERT INTO t VALUES (1, 0);",
+        )
+        .unwrap();
+        // Start from a clean, fully checkpointed database.
+        w.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+
+        let hook = HookGuard::register(dir.path());
+        // Hold an older read snapshot at frame 0 across the first periodic tick.
+        let r = Connection::open(&db).unwrap();
+        r.execute_batch("BEGIN;").unwrap();
+        let seen: i64 = r
+            .query_row("SELECT v FROM t WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, 0);
+
+        let ckpt = start(&db, Duration::from_secs(2));
+        w.execute("UPDATE t SET v = 1 WHERE id = 1", []).unwrap();
+
+        // Wait past the 2 s periodic tick while the reader blocks PASSIVE.
+        std::thread::sleep(Duration::from_millis(2_300));
+        assert_eq!(
+            hook.stats().checkpoint_fsyncs,
+            0,
+            "held reader snapshot must block PASSIVE checkpoint"
+        );
+        let (log_blocked, ckpt_blocked) = noop_frames(&db);
+        assert!(
+            log_blocked > ckpt_blocked,
+            "WAL must still have uncheckpointed frames while reader is held"
+        );
+
+        // Raise the periodic interval to 30 s: if the blocked tick had reset
+        // `last_periodic_at`, the next attempt would wait 30 s instead of 1 s.
+        ckpt.set_periodic_interval(Duration::from_secs(30));
+
+        // Release the reader and assert completion arrives on the 1 s retry.
+        let t_release = Instant::now();
+        r.execute_batch("COMMIT;").unwrap();
+        drop(r);
+        wait_for(
+            "1 s incomplete-checkpoint retry after reader release",
+            Duration::from_secs(3),
+            || hook.stats().checkpoint_fsyncs == 1,
+        );
+        let retry_elapsed = t_release.elapsed();
+        assert!(
+            retry_elapsed < Duration::from_millis(2_500),
+            "incomplete PASSIVE must complete on ~1 s retry, not 30 s interval (took {retry_elapsed:?})"
+        );
+        let (log_after, ckpt_after) = noop_frames(&db);
+        assert_eq!(
+            log_after, ckpt_after,
+            "retry must backfill entire WAL once reader closes"
+        );
+
+        // Once the blocked retry completes, the full 30 s interval resumes cleanly.
+        w.execute("UPDATE t SET v = 2 WHERE id = 1", []).unwrap();
+        std::thread::sleep(Duration::from_millis(1_400));
+        assert_eq!(
+            hook.stats().checkpoint_fsyncs,
+            1,
+            "after incomplete retry completes, normal 30 s periodic cadence must resume"
+        );
+        assert_eq!(ckpt.errors(), 0);
+
+        drop(ckpt);
+        drop(w);
+    }
+
+    /// Verifies and measures post-burst small commits inside an already-allocated
+    /// `-wal` file (`<= WAL_LIMIT`, unchanged byte length after WAL restart):
+    /// tracking `(len, modified)` ensures periodic checkpoints actually run on
+    /// schedule (whereas the pre-ADR-123 length-only check skipped them with 0
+    /// checkpoints), while a longer interval defers them cleanly.
+    #[test]
+    fn post_burst_small_commits_checkpoint_on_schedule_and_measure_fsyncs() {
+        let run_case = |interval: Duration| -> (u64, u64, u64, u64) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("meta.sqlite");
+            let w = Connection::open(&db).unwrap();
+            w.pragma_update(None, "page_size", 4096).unwrap();
+            w.pragma_update(None, "journal_mode", "WAL").unwrap();
+            w.pragma_update(None, "synchronous", "NORMAL").unwrap();
+            w.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            w.pragma_update(None, "journal_size_limit", WAL_LIMIT)
+                .unwrap();
+            w.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+                 INSERT INTO t VALUES (1, 0);",
+            )
+            .unwrap();
+
+            // 2 MiB burst (<= WAL_LIMIT = 8 MiB), checkpoint, then restart WAL
+            // in place so `-wal` stays ~2 MiB with constant physical byte length.
+            let mut n = 0i64;
+            while wal_len(&db) < (2 << 20) {
+                n += 1;
+                w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+            }
+            w.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+                .unwrap();
+            n += 1;
+            w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+            let len_before = wal_len(&db);
+            assert!(len_before >= (2 << 20) && len_before <= WAL_LIMIT as u64);
+
+            let hook = HookGuard::register(dir.path());
+            let ckpt = start(&db, interval);
+            let pending = ckpt.wal_restart_pending();
+            let start_t = Instant::now();
+            while start_t.elapsed() < Duration::from_millis(1_150) {
+                n += 1;
+                crate::storage_hook::maybe_wal_restart_fsync(&w, &db, &pending);
+                w.execute("UPDATE t SET v = ?1 WHERE id = 1", [n]).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let len_after = wal_len(&db);
+            let st = hook.stats();
+            drop(ckpt);
+            drop(w);
+            (
+                len_before,
+                len_after,
+                st.checkpoint_fsyncs,
+                st.wal_restart_fsyncs,
+            )
+        };
+
+        let (fast_before, fast_after, fast_ckpt, fast_restart) =
+            run_case(Duration::from_millis(200));
+        let (slow_before, slow_after, slow_ckpt, slow_restart) = run_case(Duration::from_secs(3));
+        eprintln!(
+            "POST_BURST_MEASUREMENT: 200ms=(len {}->{}, ckpt={}, wal_restart={}) 3s=(len {}->{}, ckpt={}, wal_restart={})",
+            fast_before,
+            fast_after,
+            fast_ckpt,
+            fast_restart,
+            slow_before,
+            slow_after,
+            slow_ckpt,
+            slow_restart
+        );
+        assert_eq!(
+            fast_before, fast_after,
+            "post-burst small commits stay inside the same physical -wal file length"
+        );
+        assert_eq!(
+            slow_before, slow_after,
+            "post-burst small commits stay inside the same physical -wal file length"
+        );
+        assert!(
+            fast_ckpt >= 3 && fast_restart >= 2,
+            "200 ms interval must checkpoint in-place WAL writes on schedule (ckpt={fast_ckpt}, restart={fast_restart})"
+        );
+        assert_eq!(
+            slow_ckpt, 0,
+            "3 s interval must defer periodic checkpoints across 1.15 s window"
+        );
     }
 }

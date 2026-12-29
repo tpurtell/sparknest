@@ -114,7 +114,7 @@ fn read_state<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-fn last_applied(c: &Connection) -> rusqlite::Result<Option<LogId>> {
+pub(crate) fn last_applied(c: &Connection) -> rusqlite::Result<Option<LogId>> {
     Ok(read_state(c, "last_applied")?.flatten())
 }
 
@@ -573,7 +573,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         self.handler.on_event(&SmEvent::Resync { index });
         if is_voter {
             let path = self.meta_path.clone();
-            tokio::task::spawn_blocking(move || crate::checkpoint::sync_wal(&path))
+            tokio::task::spawn_blocking(move || crate::durability::sync_db_and_wal(&path))
                 .await
                 .map_err(io::Error::other)??;
         } else if is_learner {

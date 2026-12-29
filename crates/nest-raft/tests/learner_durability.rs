@@ -322,7 +322,7 @@ async fn learner_orderly_shutdown_syncs_meta_before_raft() {
     // MemLog to raft.sqlite.
     hook.reset_stats();
     let n4 = nodes.remove(&4).unwrap();
-    n4.meta.shutdown().await;
+    assert!(n4.meta.shutdown().await);
     n4.rpc.shutdown();
     let st = hook.stats();
     assert!(
@@ -330,6 +330,90 @@ async fn learner_orderly_shutdown_syncs_meta_before_raft() {
         "orderly learner shutdown must sync meta and flush/sync raft: {st:?}"
     );
     assert_meta_synced_before_raft(&hook.events(), "orderly learner shutdown");
+
+    for (_, n) in nodes {
+        n.meta.shutdown().await;
+        n.rpc.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voter_orderly_shutdown_syncs_meta_before_raft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let rpc = Rpc::bind(RpcConfig {
+            node: NodeId(id),
+            cluster: "test".into(),
+            secret: b"secret".to_vec(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_millis(500),
+        })
+        .await
+        .unwrap();
+        let mut cfg = MetaNodeConfig::new(NodeId(id), dir.path().join(format!("n{id}")), "test");
+        cfg.heartbeat_ms = 50;
+        cfg.election_min_ms = 200;
+        cfg.election_max_ms = 400;
+        cfg.propose_deadline = Duration::from_secs(5);
+        cfg.checkpoint_interval = Duration::from_secs(3600);
+        let meta = MetaNode::start(cfg, rpc.clone(), Arc::new(|_: &SmEvent| {}))
+            .await
+            .unwrap();
+        nodes.insert(id, MiniNode { meta, rpc });
+    }
+    let members: BTreeMap<u64, BasicNode> = nodes
+        .iter()
+        .map(|(&id, n)| {
+            (
+                id,
+                BasicNode {
+                    addr: n.rpc.local_addr().to_string(),
+                },
+            )
+        })
+        .collect();
+    assert!(nodes[&1].meta.bootstrap(members).await.unwrap());
+    let leader = wait_leader(&nodes).await;
+    let follower = (1..=3).find(|&id| id != leader).unwrap();
+    assert!(!nodes[&follower].meta.is_learner_durability());
+
+    let hook = HookGuard::register(dir.path().join(format!("n{follower}")));
+    for i in 0..10u64 {
+        nodes[&leader]
+            .meta
+            .propose(Command::SetSetting {
+                name: format!("voter-shutdown-{i}"),
+                value: Some(i),
+            })
+            .await
+            .unwrap();
+    }
+    let target = nodes[&leader].meta.applied_index();
+    wait_until("follower voter applied", || {
+        nodes[&follower].meta.applied_index() >= target
+    })
+    .await;
+    assert_eq!(
+        hook.stats().checkpoint_fsyncs,
+        0,
+        "3600 s interval must not checkpoint before shutdown"
+    );
+
+    // Orderly voter shutdown must sync meta.sqlite BEFORE raft.sqlite.
+    hook.reset_stats();
+    let v = nodes.remove(&follower).unwrap();
+    assert!(
+        v.meta.shutdown().await,
+        "voter shutdown flush must succeed cleanly"
+    );
+    v.rpc.shutdown();
+    let st = hook.stats();
+    assert!(
+        st.meta_fsyncs >= 1 && st.raft_fsyncs >= 1 && st.sync_wal_fsyncs >= 2,
+        "orderly voter shutdown must sync both meta.sqlite and raft.sqlite WALs: {st:?}"
+    );
+    assert_meta_synced_before_raft(&hook.events(), "orderly voter shutdown");
 
     for (_, n) in nodes {
         n.meta.shutdown().await;

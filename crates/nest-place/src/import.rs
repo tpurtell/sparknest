@@ -1296,6 +1296,7 @@ async fn run_checked(
                     Ok(_) => {
                         progress.lock().symlinks += 1;
                         if opts.r#move {
+                            vfs.sync_metadata().await?;
                             let (p_fd, n_c, p_path) = (dir_fd.clone(), name_c, path);
                             tokio::task::spawn_blocking(move || {
                                 unlink_verified_entry(
@@ -1357,6 +1358,7 @@ async fn run_checked(
                                     }
                                 }
                                 if opts.r#move {
+                                    vfs.sync_metadata().await?;
                                     let (p_fd, n_c, p_path) = (dir_fd.clone(), name_c, path);
                                     tokio::task::spawn_blocking(move || {
                                         unlink_verified_entry(
@@ -1418,6 +1420,9 @@ async fn run_checked(
         ));
     }
     if opts.r#move {
+        if !child_dirs_seen.is_empty() || root_parent.is_some() {
+            vfs.sync_metadata().await?;
+        }
         // Remove now-empty source directories deepest-first, verifying each
         // directory chain from `root_dir` and removing via `unlinkat(AT_REMOVEDIR)`.
         // Abort on tamper/identity-mismatch (`NestError::Invalid`), but ignore
@@ -1796,6 +1801,9 @@ async fn flush(
         }
     }
     if !to_unlink.is_empty() {
+        // Make imported metadata durable in `meta.sqlite` across a majority of
+        // voters before unlinking any `--move` source files (ADR-123).
+        vfs.sync_metadata().await?;
         tokio::task::spawn_blocking(move || {
             // Group by parent `VerifiedDir` fd so each directory gets one
             // short-lived private `StageDir` (at most one extra fd open at a

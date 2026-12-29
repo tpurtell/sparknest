@@ -121,7 +121,8 @@ pub fn build(meta: &Path, out: &Path, refound: &str) -> anyhow::Result<String> {
     let tmp = out.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     {
-        let src = Connection::open_with_flags(meta, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let src = nest_meta::schema::open_existing(meta)?
+            .ok_or_else(|| anyhow::anyhow!("missing {}", meta.display()))?;
         src.execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
     }
     {

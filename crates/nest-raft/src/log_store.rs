@@ -319,7 +319,8 @@ impl LogStore {
         Ok(b.map(|b| dec::<Entry>(&b)).transpose()?.map(|e| e.log_id))
     }
 
-    /// Make every entry appended so far durable (fsync the WAL).
+    /// Make every entry appended and applied so far durable (fsync
+    /// `meta.sqlite` first, then `raft.sqlite`).
     pub async fn sync(&self) -> io::Result<()> {
         self.role.flush_for_sync().await
     }

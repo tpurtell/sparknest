@@ -3031,8 +3031,9 @@ impl Vfs {
         self.sync_metadata().await
     }
 
-    /// Make every namespace change this node has seen durable on a majority
-    /// (`fsync` on a directory, and the tail of a file `fsync`).
+    /// Make every namespace change this node has seen durable in `meta.sqlite`
+    /// and `raft.sqlite` on a majority of voters (`fsync`/`fsyncdir`, replica
+    /// evictions, and `--move` imports).
     pub async fn sync_metadata(&self) -> NestResult<()> {
         self.d.meta().sync_barrier().await
     }
@@ -4835,6 +4836,10 @@ impl Vfs {
         // here meanwhile is not the one to remove (ADR-107).
         let cmd = self.q(|c| query::retirement(c, file, generation, store, false))?;
         self.confirm_other(&a, store).await?;
+        // Ensure the surviving copy's metadata listing is durable in
+        // `meta.sqlite` on a majority of voters before retiring and deleting
+        // `store`'s copy (ADR-123).
+        self.sync_metadata().await?;
         self.propose(cmd).await.map(|_| ())
     }
 

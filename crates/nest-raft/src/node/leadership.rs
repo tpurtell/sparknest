@@ -417,7 +417,10 @@ impl MetaNode {
             .await;
     }
 
-    pub async fn shutdown(&self) {
+    /// Shut down Raft, stop background checkpointers, and durably flush both
+    /// `meta.sqlite` (first) and `raft.sqlite` (second) on voters and learners
+    /// alike. Returns `true` iff the final durability flush succeeded.
+    pub async fn shutdown(&self) -> bool {
         self.lead.stopping.store(true, Ordering::Relaxed);
         let budget = self.cfg.handoff.shutdown_wait + Duration::from_millis(500);
         if tokio::time::timeout(budget, self.hand_off_on_shutdown())
@@ -427,9 +430,13 @@ impl MetaNode {
             tracing::info!("leadership handoff took too long; stopping anyway");
         }
         let _ = self.raft.shutdown().await;
-        if let Err(e) = self.role.flush_on_shutdown().await {
-            tracing::warn!(error = %e, "flushing learner state on shutdown failed");
-        }
         self.role.stop_checkpointers();
+        match self.role.flush_on_shutdown().await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "flushing metadata/Raft WAL on shutdown failed");
+                false
+            }
+        }
     }
 }

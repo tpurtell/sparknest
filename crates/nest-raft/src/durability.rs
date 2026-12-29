@@ -129,13 +129,21 @@ fn interval_ns(d: Duration) -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
+fn sync_parent_dir(path: &std::path::Path) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
     sync_wal(db)?;
     match std::fs::File::open(db) {
-        Ok(f) => f.sync_data(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Ok(f) => f.sync_data()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    sync_parent_dir(db)
 }
 
 fn sql(e: rusqlite::Error) -> io::Error {
@@ -609,14 +617,49 @@ impl RoleState {
         Ok(())
     }
 
-    /// Flush any buffered learner log entries to `raft.sqlite` and fsync its
-    /// WAL (called by `LogStore::sync()` / `sync_barrier`). Does not alter the
+    /// Flush any buffered learner log entries to `raft.sqlite` and fsync both
+    /// `meta.sqlite` (first) and `raft.sqlite` (second) WALs + DB files
+    /// (called by `LogStore::sync()` / `sync_barrier`). Does not alter the
     /// active durability mode.
     pub(crate) async fn flush_for_sync(&self) -> io::Result<()> {
-        let Some(log) = self.log.get().cloned() else {
+        let log = self.log.get().cloned();
+        let meta = self.meta.get().cloned();
+        // Fast path for strict voters: hold shared transition lock so
+        // concurrent Raft appends/reads are not blocked during fsync while
+        // still fencing out mode transitions.
+        {
+            let _guard = self.transition.read().await;
+            let mem_active = log.as_ref().is_some_and(|l| l.mem.lock().active);
+            if !mem_active {
+                let meta_path = meta.as_ref().map(|m| m.path.clone());
+                let log_path = log.as_ref().map(|l| l.path.clone());
+                return tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    if let Some(p) = meta_path {
+                        sync_db_and_wal(&p)?;
+                    }
+                    if let Some(p) = log_path {
+                        sync_db_and_wal(&p)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(io::Error::other)?;
+            }
+        }
+        let _guard = self.transition.write().await;
+        if let Some(meta) = meta {
+            let path = meta.path.clone();
+            tokio::task::spawn_blocking(move || sync_db_and_wal(&path))
+                .await
+                .map_err(io::Error::other)??;
+        }
+        let Some(log) = log else {
             return Ok(());
         };
-        let _guard = self.transition.write().await;
+        self.flush_log_locked(&log).await
+    }
+
+    async fn flush_log_locked(&self, log: &LogDb) -> io::Result<()> {
         let snap = {
             let m = log.mem.lock();
             if !m.active {
@@ -637,10 +680,13 @@ impl RoleState {
             }
         };
         let Some(snap) = snap else {
-            let path = log.path.clone();
-            return tokio::task::spawn_blocking(move || sync_wal(&path))
-                .await
-                .map_err(io::Error::other)?;
+            let log2 = log.clone();
+            return tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let _c = log2.db.lock();
+                sync_db_and_wal(&log2.path)
+            })
+            .await
+            .map_err(io::Error::other)?;
         };
         let new_disk_end = snap
             .entries
@@ -679,7 +725,7 @@ impl RoleState {
                 }
                 tx.commit().map_err(sql)?;
             }
-            sync_wal(&log2.path)
+            sync_db_and_wal(&log2.path)
         })
         .await
         .map_err(io::Error::other)??;
@@ -691,15 +737,15 @@ impl RoleState {
         Ok(())
     }
 
-    /// Persist buffered learner state on orderly shutdown so restart avoids
-    /// unnecessary replay or snapshot transfer.
+    /// Persist all committed metadata and Raft log state on orderly shutdown
+    /// (for both voters and learners) before writing the clean-shutdown marker.
     ///
     /// Syncs `meta.sqlite` BEFORE `raft.sqlite` so a power cut mid-shutdown
-    /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`.
+    /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`, and a power
+    /// cut immediately after orderly stop never loses uncheckpointed WAL frames
+    /// while `run.json` records a clean shutdown.
     pub(crate) async fn flush_on_shutdown(&self) -> io::Result<()> {
-        if !self.is_learner() {
-            return Ok(());
-        }
+        let _guard = self.transition.write().await;
         if let Some(meta) = self.meta.get().cloned() {
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _c = meta.db.lock();
@@ -708,17 +754,8 @@ impl RoleState {
             .await
             .map_err(io::Error::other)??;
         }
-        self.flush_for_sync().await?;
         if let Some(log) = self.log.get().cloned() {
-            tokio::task::spawn_blocking(move || -> io::Result<()> {
-                match std::fs::File::open(&log.path) {
-                    Ok(f) => f.sync_data(),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(io::Error::other)??;
+            self.flush_log_locked(&log).await?;
         }
         Ok(())
     }
