@@ -137,6 +137,10 @@ pub struct ObjectStore {
     /// Tests: run after an object got another generation's key.
     #[cfg(debug_assertions)]
     pub after_rekey: Hook,
+    /// Tests: run after staging a clone/copy and before its atomic rename into
+    /// `objects/<xx>/<key>`.
+    #[cfg(debug_assertions)]
+    pub before_clone_commit: Hook,
 }
 
 /// Something a test runs at one point in here; not in a release build.
@@ -203,6 +207,8 @@ impl ObjectStore {
             before_delete: Hook::default(),
             #[cfg(debug_assertions)]
             after_rekey: Hook::default(),
+            #[cfg(debug_assertions)]
+            before_clone_commit: Hook::default(),
         })
     }
 
@@ -239,6 +245,8 @@ impl ObjectStore {
             before_delete: Hook::default(),
             #[cfg(debug_assertions)]
             after_rekey: Hook::default(),
+            #[cfg(debug_assertions)]
+            before_clone_commit: Hook::default(),
         })
     }
 
@@ -416,52 +424,68 @@ impl ObjectStore {
         ))
     }
 
-    /// Create a brand-new private object `to` with the exact bytes of `from`,
-    /// leaving `from` completely untouched on disk: uses O(1) CoW reflink
-    /// (`FICLONE`) when supported, or a free-space-checked staged copy on
-    /// non-reflink filesystems. Fails with `EEXIST` if `to` already exists.
-    pub fn clone_or_copy_object(
-        &self,
-        from: ObjectKey,
-        to: ObjectKey,
-    ) -> io::Result<IsolateOutcome> {
-        use std::io::Read;
-        match self.reflink_from(&self.path(from), to) {
-            Ok(_) => Ok(IsolateOutcome::Reflinked),
-            Err(e) if is_reflink_unsupported(&e) => {
-                let mut src = self.open_read(from)?;
-                let md = src.metadata()?;
-                let size = md.len();
-                let mtime = md.modified().ok();
-                let cap = self.capacity()?;
-                if cap.free < size.saturating_add(self.reserve()) {
-                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
-                }
-                self.reserve_room(size)?;
-                let st = self.begin_staging(to)?;
-                let mut buf = vec![0u8; 1 << 20];
-                let mut off = 0u64;
-                loop {
-                    let n = src.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    st.write_all_at(&buf[..n], off)?;
-                    off = off.saturating_add(n as u64);
-                }
-                if off != size {
-                    return Err(io::Error::other(format!(
-                        "object size changed during clone copy (expected {size}, copied {off})"
-                    )));
-                }
-                if let Some(mt) = mtime {
-                    let _ = st.file().set_times(fs::FileTimes::new().set_modified(mt));
-                }
-                self.commit_staging(st)?;
-                Ok(IsolateOutcome::Copied { bytes: off })
-            }
-            Err(e) => Err(e),
+    /// Create a brand-new private object `to` with the exact bytes of `from`
+    /// via a free-space-checked staged copy on non-reflink filesystems,
+    /// leaving `from` completely untouched on disk. Atomically renames from
+    /// `staging/` into `objects/` without fsyncing `to` or its shard dir
+    /// (callers must sync `to` and its shard dir before deleting `from` or
+    /// finalizing `to` as stable). Fails with `EEXIST` if `to` already exists.
+    pub fn copy_object_no_sync(&self, from: ObjectKey, to: ObjectKey) -> io::Result<u64> {
+        use std::io::{Read, Write};
+        let path = self.path(to);
+        if path.exists() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
+        let mut src = self.open_read(from)?;
+        let md = src.metadata()?;
+        let size = md.len();
+        let mtime = md.modified().ok();
+        let cap = self.capacity()?;
+        if cap.free < size.saturating_add(self.reserve()) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        self.reserve_room(size)?;
+        let tmp_path = self.staging.join(format!(
+            "{}.clone.{:016x}",
+            object_name(to),
+            rand::random::<u64>()
+        ));
+        let mut guard = TempPathGuard::new(tmp_path.clone());
+        let mut tmp = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut off = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tmp.write_all(&buf[..n])?;
+            off = off.saturating_add(n as u64);
+        }
+        if off != size {
+            return Err(io::Error::other(format!(
+                "object size changed during clone copy (expected {size}, copied {off})"
+            )));
+        }
+        if let Some(mt) = mtime {
+            let _ = tmp.set_times(fs::FileTimes::new().set_modified(mt));
+        }
+        drop(tmp);
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_clone_commit.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        rename_noreplace(&tmp_path, &path)?;
+        guard.disarm();
+        Ok(off)
     }
 
     /// Size and modification time of an object.
@@ -822,8 +846,10 @@ impl ObjectStore {
     }
 
     /// Fd-anchored reflink without fsyncing the cloned file or its parent shard
-    /// directory. Batch callers MUST invoke `sync_object(k)` and
-    /// `sync_shard_dir(shard)` before publishing metadata or removing the source.
+    /// directory. Clones into a staging file first and atomically renames into
+    /// place so a kill mid-`FICLONE` never leaves a truncated object at `k`.
+    /// Batch callers MUST invoke `sync_object(k)` and `sync_shard_dir(shard)`
+    /// before publishing metadata or removing the source.
     pub fn reflink_from_at_no_sync(
         &self,
         dirfd: std::os::fd::RawFd,
@@ -848,16 +874,31 @@ impl ObjectStore {
         let from = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         let st = fstat_regular(&from, expect_dev_ino)?;
         let path = self.path(k);
+        if path.exists() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        let tmp_path = self.staging.join(format!(
+            "{}.clone.{:016x}",
+            object_name(k),
+            rand::random::<u64>()
+        ));
+        let mut guard = TempPathGuard::new(tmp_path.clone());
         let to = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
-        if let Err(e) = ficlone(&from, &to) {
-            drop(to);
-            let _ = fs::remove_file(&path);
-            return Err(e);
+            .open(&tmp_path)?;
+        ficlone(&from, &to)?;
+        drop(to);
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_clone_commit.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
         }
+        rename_noreplace(&tmp_path, &path)?;
+        guard.disarm();
         #[cfg(any(test, feature = "test-hooks"))]
         storage_hook::on_reflink(&self.root, k);
         Ok(st.st_size as u64)
@@ -894,22 +935,42 @@ impl ObjectStore {
     }
 
     /// Reflink without fsyncing the cloned file or its parent shard directory.
-    /// Batch callers MUST invoke `sync_object(k)` and `sync_shard_dir(shard)`
-    /// before publishing metadata or removing `src`.
+    /// Clones into a staging file first and atomically renames into place so a
+    /// kill mid-`FICLONE` never leaves a truncated object at `k`. Batch callers
+    /// MUST invoke `sync_object(k)` and `sync_shard_dir(shard)` before
+    /// publishing metadata or removing `src`.
     pub fn reflink_from_no_sync(&self, src: &Path, k: ObjectKey) -> io::Result<u64> {
         let md = regular(src)?;
         let from = File::open(src)?;
         let path = self.path(k);
+        if path.exists() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        let tmp_path = self.staging.join(format!(
+            "{}.clone.{:016x}",
+            object_name(k),
+            rand::random::<u64>()
+        ));
+        let mut guard = TempPathGuard::new(tmp_path.clone());
         let to = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
-        if let Err(e) = ficlone(&from, &to) {
-            drop(to);
-            let _ = fs::remove_file(&path);
-            return Err(e);
+            .open(&tmp_path)?;
+        ficlone(&from, &to)?;
+        if let Ok(mt) = md.modified() {
+            let _ = to.set_times(fs::FileTimes::new().set_modified(mt));
         }
+        drop(to);
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_clone_commit.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        rename_noreplace(&tmp_path, &path)?;
+        guard.disarm();
         #[cfg(any(test, feature = "test-hooks"))]
         storage_hook::on_reflink(&self.root, k);
         Ok(md.len())
@@ -1738,6 +1799,84 @@ mod tests {
             .write_all_at(b"TMPFS-MUTATED", 0)
             .unwrap();
         assert_eq!(fs::read(&shm_ext).unwrap(), payload);
+    }
+
+    #[test]
+    fn reflink_and_copy_stage_before_atomic_rename_and_open_cleans_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let s = ObjectStore::open(&store_dir).unwrap();
+        let from = k(10, 1);
+        let to = k(10, 2);
+        let payload = vec![0xab; 1 << 20];
+        s.create(from).unwrap().write_all(&payload).unwrap();
+
+        // Check whether FICLONE is supported on this FS; exercise staged
+        // reflink if supported, and always exercise staged copy too.
+        let staging_dir = store_dir.join("staging");
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dest_present_early = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(debug_assertions)]
+        {
+            let staging_dir2 = staging_dir.clone();
+            let dest_path = s.path(to);
+            let obs = observed.clone();
+            let early = dest_present_early.clone();
+            *s.before_clone_commit.0.lock().unwrap() = Some(Box::new(move || {
+                let staged: Vec<_> = fs::read_dir(&staging_dir2)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().contains(".clone."))
+                    .collect();
+                obs.store(!staged.is_empty(), std::sync::atomic::Ordering::SeqCst);
+                early.store(dest_path.exists(), std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        match s.reflink_from_no_sync(&s.path(from), to) {
+            Ok(n) => assert_eq!(n, payload.len() as u64),
+            Err(e) if is_reflink_unsupported(&e) => {
+                assert_eq!(
+                    s.copy_object_no_sync(from, to).unwrap(),
+                    payload.len() as u64
+                );
+            }
+            Err(e) => panic!("unexpected clone error: {e}"),
+        }
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                observed.load(std::sync::atomic::Ordering::SeqCst),
+                "clone must stage inside staging/ before rename"
+            );
+            assert!(
+                !dest_present_early.load(std::sync::atomic::Ordering::SeqCst),
+                "final object path must not exist before atomic rename"
+            );
+        }
+        assert_eq!(fs::read(s.path(to)).unwrap(), payload);
+        assert_eq!(fs::read(s.path(from)).unwrap(), payload);
+        assert!(
+            fs::read_dir(&staging_dir).unwrap().next().is_none(),
+            "staging dir must be clean after rename"
+        );
+
+        // Also test copy_object_no_sync explicitly.
+        let to_copy = k(10, 3);
+        assert_eq!(
+            s.copy_object_no_sync(from, to_copy).unwrap(),
+            payload.len() as u64
+        );
+        assert_eq!(fs::read(s.path(to_copy)).unwrap(), payload);
+
+        // Simulate a SIGKILL mid-clone leaving a truncated orphan in staging/:
+        // reopening ObjectStore must sweep staging/ without touching objects/.
+        let orphan = staging_dir.join(format!("{}.clone.deadbeef", object_name(k(10, 4))));
+        fs::write(&orphan, &payload[..4096]).unwrap();
+        assert!(orphan.exists());
+        let s2 = ObjectStore::open(&store_dir).unwrap();
+        assert!(!orphan.exists(), "open() must sweep orphan staging clone");
+        assert!(!s2.exists(k(10, 4)));
+        assert_eq!(fs::read(s2.path(from)).unwrap(), payload);
     }
 
     use std::os::unix::fs::FileExt;

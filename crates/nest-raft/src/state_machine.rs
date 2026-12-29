@@ -118,6 +118,12 @@ pub(crate) fn last_applied(c: &Connection) -> rusqlite::Result<Option<LogId>> {
     Ok(read_state(c, "last_applied")?.flatten())
 }
 
+/// Highest Raft log index recorded as applied inside the given `meta.sqlite`
+/// connection or transaction snapshot.
+pub fn last_applied_index(c: &Connection) -> rusqlite::Result<u64> {
+    Ok(last_applied(c)?.map_or(0, |l| l.index()))
+}
+
 fn read_applied(c: &Connection) -> rusqlite::Result<Applied> {
     Ok((
         last_applied(c)?,
@@ -199,8 +205,29 @@ impl StateMachine {
         let persisted_wal_ckpt =
             nest_meta::query::setting(&c, nest_types::Setting::WalCheckpointSecs)?;
         role.apply_wal_checkpoint_setting(persisted_wal_ckpt);
-        let startup_applied = last_applied(&c)?.map_or(0, |l| l.index());
-        role.init_meta_indices(startup_applied);
+        let (startup_applied_id, startup_membership) = read_applied(&c)?;
+        let startup_applied = startup_applied_id.map_or(0, |l| l.index());
+        let is_confirmed_learner = startup_membership.log_id().is_some()
+            && is_non_voting_learner_in(startup_membership.membership(), node);
+        if is_confirmed_learner {
+            // A non-voting learner never counts toward voter durability quorum;
+            // record its applied index without fsyncing or claiming durability.
+            role.record_meta_applied(startup_applied);
+        } else {
+            // Before advertising `startup_applied` as locally durable after a
+            // daemon kill/restart, fsync `meta.sqlite` + `-wal` + parent dir so
+            // an un-fsynced WAL living only in page cache can never be reported
+            // as durable (#1603 R2).
+            if startup_applied > 0 {
+                crate::durability::sync_db_and_wal(&meta_path).map_err(|e| {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                        Some(format!("syncing {} on startup: {e}", meta_path.display())),
+                    )
+                })?;
+            }
+            role.init_meta_indices(startup_applied);
+        }
         // Pick up the newest local snapshot so it can be served to lagging peers.
         let mut current = None;
         if let Ok(rd) = std::fs::read_dir(&snap_dir) {

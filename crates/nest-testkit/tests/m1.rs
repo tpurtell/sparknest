@@ -274,9 +274,10 @@ async fn restarted_node_reconciles_before_serving() {
     drop(store3);
 
     c.restart(3).await;
-    // Reconciliation removed junk before start() returned; the stale copy is
-    // never servable, and goes as soon as the invalidation is caught up.
-    assert!(!c.node(3).data.store().exists(junk));
+    // Startup scan fenced junk and routed its unlink through checkpoint-gated
+    // held deletes (#1603 R2); neither junk nor the stale copy is servable, and
+    // both unlink once metadata durability catches up.
+    assert!(!c.node(3).data.servable(junk));
     assert!(!c.node(3).data.servable(old));
     c.eventually("caught up", Duration::from_secs(3), |c| {
         c.node(3).data.caught_up()
@@ -284,9 +285,11 @@ async fn restarted_node_reconciles_before_serving() {
     .await;
     assert!(!c.node(3).data.servable(old));
     c.node(1).vfs.sync_metadata().await.unwrap();
-    c.eventually("stale replica deleted", Duration::from_secs(3), |c| {
-        !c.node(3).data.store().exists(old)
-    })
+    c.eventually(
+        "junk and stale replica deleted",
+        Duration::from_secs(3),
+        |c| !c.node(3).data.store().exists(junk) && !c.node(3).data.store().exists(old),
+    )
     .await;
 }
 
@@ -718,6 +721,9 @@ async fn heal_by_snapshot(c: &TestCluster) {
         c.node(n).meta.compact_now().await.unwrap();
         at = at.min(c.node(n).meta.metrics().snapshot.unwrap().index());
     }
+    // Make the snapshot's metadata durable across voters {1, 2} so node 3's
+    // post-snapshot reconciliation can delete unlisted objects immediately.
+    c.node(1).vfs.sync_metadata().await.unwrap();
     c.heal();
     c.eventually("the snapshot", Duration::from_secs(8), |c| {
         let s = c.node(3).meta.metrics().snapshot;
@@ -820,12 +826,9 @@ async fn second_check_waits_for_the_writer(after_start: bool) {
         write_and_remove(&c, 3, "warm").await.unwrap();
     }
     let st = c.node(3).data.store().clone();
-    // Something for the first check to delete, where it is stopped.
-    drop(
-        st.create(ObjectKey::new(FileId(1 << 40), Generation(1)))
-            .unwrap(),
-    );
-    let (first, go_first) = pause(&st.before_delete);
+    // Pause the first check under its exclusive `work` lock so a second
+    // snapshot and a writer overlap with it.
+    let (first, go_first) = pause(&c.node(3).data.before_reconcile);
     snapshot_to_3(&c, "a").await;
     // A request sent while cut off may take 5 s to fail.
     tokio::time::timeout(Duration::from_secs(15), first)

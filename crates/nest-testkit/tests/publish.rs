@@ -224,10 +224,15 @@ async fn an_unanswered_copy_nothing_lists_goes_at_the_next_start() {
     c.stop(n).await;
     c.heal();
     c.restart(n).await;
-    c.eventually("swept", Duration::from_secs(10), |c| {
-        c.node(n).data.caught_up() && !object(c, n, f, live)
+    c.eventually("caught up", Duration::from_secs(10), |c| {
+        c.node(n).data.caught_up()
     })
     .await;
+    // Startup scan routes unlisted deletes through checkpoint-gated held
+    // deletes (#1603 R2); once voter metadata is durable, the sweep completes.
+    c.node(leader).vfs.sync_metadata().await.unwrap();
+    c.eventually("swept", Duration::from_secs(10), |c| !object(c, n, f, live))
+        .await;
     assert!(c.node(n).vfs.replicate_into(f, live).await.is_ok());
     assert!(object(&c, n, f, live) && listed(&c, f, live));
 }

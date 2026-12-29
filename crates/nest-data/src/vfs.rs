@@ -502,10 +502,6 @@ enum Probe {
 pub struct Vfs {
     read_peers: remote::ReadPeers,
     retiring: Mutex<HashSet<(nest_types::StoreId, ObjectKey)>>,
-    /// Whole stores currently being retired on this host (for example via
-    /// `remove_disk --forget-copies`), refcounted so concurrent operations do
-    /// not clear each other's mark (#52724).
-    retiring_stores: Mutex<HashMap<nest_types::StoreId, usize>>,
     ending: std::sync::atomic::AtomicBool,
     // prepare_remote also runs on FUSE threads outside the runtime.
     rt: Option<tokio::runtime::Handle>,
@@ -612,25 +608,6 @@ impl Drop for Retirement<'_> {
     }
 }
 
-/// RAII guard marking every copy on `store` as retiring on this holder while
-/// `remove_disk --forget-copies` runs (#52724).
-pub struct RetiringStore {
-    vfs: Arc<Vfs>,
-    store: nest_types::StoreId,
-}
-
-impl Drop for RetiringStore {
-    fn drop(&mut self) {
-        let mut map = self.vfs.retiring_stores.lock();
-        if let Some(n) = map.get_mut(&self.store) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&self.store);
-            }
-        }
-    }
-}
-
 /// Decrements the in-flight read count for a file when dropped.
 struct Inflight<'a> {
     vfs: &'a Vfs,
@@ -728,7 +705,6 @@ impl Vfs {
         let vfs = Arc::new_cyclic(|weak| Vfs {
             read_peers: Default::default(),
             retiring: Default::default(),
-            retiring_stores: Default::default(),
             ending: Default::default(),
             rt: tokio::runtime::Handle::try_current().ok(),
             local_read_bytes: AtomicU64::new(0),
@@ -1678,9 +1654,6 @@ impl Vfs {
     }
 
     pub async fn seal(&self, file: FileId, sealed: bool) -> NestResult<FileAttr> {
-        if !sealed {
-            self.isolate_before_unseal(file).await?;
-        }
         Self::attr_reply(
             self.propose(Command::Seal {
                 file,
@@ -1689,117 +1662,6 @@ impl Vfs {
             })
             .await?,
         )
-    }
-
-    /// Before unsealing a file, ensure every live replica whose underlying
-    /// store object shares an inode (`st_nlink > 1`, for example a sealed
-    /// no-copy import per ADR-096) is atomically isolated into a private inode
-    /// (O(1) reflink on btrfs/XFS or free-space-checked copy on ext4/tmpfs)
-    /// and synced before writes become permitted (#52798).
-    async fn isolate_before_unseal(&self, file: FileId) -> NestResult<()> {
-        let a = self.raw_attr(file)?;
-        if a.kind != FileKind::Regular || !a.sealed || a.gen_state != GenState::Stable {
-            return Ok(());
-        }
-        let key = ObjectKey::new(file, a.generation);
-        let stores = self.live_stores(&a)?;
-        for store in stores {
-            if store.host() == Some(self.me()) {
-                self.isolate_local_replica(store, key).await?;
-            } else if let Some(peer) = store.host() {
-                self.isolate_remote_replica(peer, store, key).await?;
-            } else if let Some((_, cfg)) = self.d.archive_row(store) {
-                if cfg.gateways.contains(&self.me()) {
-                    self.isolate_local_replica(store, key).await?;
-                } else {
-                    let mut last = NestError::Unavailable(format!(
-                        "no reachable gateway to isolate archive store {store} before unsealing"
-                    ));
-                    let mut done = false;
-                    for g in cfg.gateways {
-                        match self.isolate_remote_replica(g, store, key).await {
-                            Ok(()) => {
-                                done = true;
-                                break;
-                            }
-                            Err(e @ NestError::Unavailable(_)) => last = e,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    if !done {
-                        return Err(last);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn isolate_local_replica(
-        &self,
-        store: nest_types::StoreId,
-        key: ObjectKey,
-    ) -> NestResult<()> {
-        if store.host().is_some_and(|h| h != self.me()) {
-            return Err(NestError::Invalid(format!(
-                "store {store} does not belong to node {}",
-                self.me()
-            )));
-        }
-        let st = self.d.store_for(store).ok_or_else(|| {
-            NestError::Unavailable(format!(
-                "store {store} is not mounted on node {}; cannot isolate before unseal",
-                self.me()
-            ))
-        })?;
-        let outcome = tokio::task::spawn_blocking(move || st.isolate_if_shared(key))
-            .await
-            .map_err(|e| NestError::Io(e.to_string()))?
-            .map_err(io)?;
-        if matches!(
-            outcome,
-            nest_store::IsolateOutcome::Reflinked | nest_store::IsolateOutcome::Copied { .. }
-        ) {
-            let mut m = self.serve_files.lock();
-            if m.get(&key).is_some_and(|e| e.store == store) {
-                m.remove(&key);
-            }
-        }
-        Ok(())
-    }
-
-    async fn isolate_remote_replica(
-        &self,
-        peer: NodeId,
-        store: nest_types::StoreId,
-        key: ObjectKey,
-    ) -> NestResult<()> {
-        let req = DataReq::IsolateReplica {
-            file: key.file,
-            generation: key.generation,
-            store,
-        };
-        let resp = match nest_rpc::typed::call(
-            self.rpc(),
-            peer,
-            nest_rpc::service::DATA,
-            &req,
-            self.cfg.copy_wait,
-        )
-        .await
-        {
-            Err(nest_rpc::RpcError::Remote(_)) => {
-                return Err(NestError::Unavailable(format!(
-                    "node {peer} does not support unseal inode isolation yet; upgrade it before unsealing"
-                )));
-            }
-            other => other.map_err(remote::rpc_err)?,
-        };
-        match resp {
-            DataResp::Done => Ok(()),
-            DataResp::Err(e) => Err(e),
-            other => Err(NestError::Io(format!("unexpected response {other:?}"))),
-        }
     }
 
     // ------------------------------------------------------------ ownership
@@ -2472,13 +2334,20 @@ impl Vfs {
                 }
                 me.fences.lock().remove(&(file, o.epoch));
             };
-            // A stable file must be durable on its holder (ADR-026).
+            // A stable file must be durable on its holder (ADR-026), including
+            // its shard directory entry when `Prepare` cloned without inline
+            // fsync on the first-write path (#1603 R2).
             let f = o.file.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || f.sync_data())
-                .await
-                .expect("blocking task")
+            let st_sync = o.store.clone();
+            let sync_key = o.key;
+            if let Err(e) = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                f.sync_data()?;
+                st_sync.sync_object_dir(sync_key)
+            })
+            .await
+            .expect("blocking task")
             {
-                tracing::error!(key = ?o.key, error = %e, "fdatasync before finalize failed");
+                tracing::error!(key = ?o.key, error = %e, "sync before finalize failed");
                 *open = true;
                 return;
             }
@@ -2545,39 +2414,60 @@ impl Vfs {
             }
         }
         o.activity.fetch_add(1, Ordering::SeqCst);
-        let f = o.file.clone();
-        let o2 = o.clone();
-        let resp = tokio::task::spawn_blocking(move || -> std::io::Result<DataResp> {
-            match op {
-                OwnerOp::Write {
-                    append: true, data, ..
-                } => {
-                    // The owner chooses an append's offset: the end, now.
-                    let _end = o2.append.lock();
-                    f.write_all_at(&data, f.metadata()?.len())?;
-                    Ok(DataResp::Written(data.len() as u32))
-                }
-                OwnerOp::Write { offset, data, .. } => {
-                    f.write_all_at(&data, offset)?;
-                    Ok(DataResp::Written(data.len() as u32))
-                }
-                OwnerOp::Truncate(size) => {
-                    f.set_len(size)?;
-                    Ok(DataResp::Done)
-                }
-                OwnerOp::Fsync { data_only } => {
-                    if data_only {
-                        f.sync_data()?;
-                    } else {
-                        f.sync_all()?;
+        let run_op = |op: OwnerOp| {
+            let f = o.file.clone();
+            let o2 = o.clone();
+            async move {
+                tokio::task::spawn_blocking(move || -> std::io::Result<DataResp> {
+                    match op {
+                        OwnerOp::Write {
+                            append: true, data, ..
+                        } => {
+                            // The owner chooses an append's offset: the end, now.
+                            let _end = o2.append.lock();
+                            let at = f.metadata()?.len();
+                            if let Err(e) = f.write_all_at(&data, at) {
+                                let _ = f.set_len(at);
+                                return Err(e);
+                            }
+                            Ok(DataResp::Written(data.len() as u32))
+                        }
+                        OwnerOp::Write { offset, data, .. } => {
+                            f.write_all_at(&data, offset)?;
+                            Ok(DataResp::Written(data.len() as u32))
+                        }
+                        OwnerOp::Truncate(size) => {
+                            f.set_len(size)?;
+                            Ok(DataResp::Done)
+                        }
+                        OwnerOp::Fsync { data_only } => {
+                            if data_only {
+                                f.sync_data()?;
+                            } else {
+                                f.sync_all()?;
+                            }
+                            Ok(DataResp::Done)
+                        }
                     }
-                    Ok(DataResp::Done)
-                }
+                })
+                .await
+                .expect("blocking task")
             }
-        })
-        .await
-        .expect("blocking task")
-        .map_err(io)?;
+        };
+        let resp = match run_op(op.clone()).await {
+            Ok(r) => r,
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOSPC)
+                    && matches!(op, OwnerOp::Write { .. })
+                    && self.d.has_held_deletes() =>
+            {
+                // Real filesystem ENOSPC (even when `reserve == 0`): flush
+                // held deletes and retry the write once before failing.
+                self.d.drain_ops().await;
+                run_op(op).await.map_err(io)?
+            }
+            Err(e) => return Err(io(e)),
+        };
         drop(guard);
         if writer.is_none() && matches!(resp, DataResp::Done) && o.participants.lock().is_empty() {
             // truncate(2) without a handle: nothing will close it.
@@ -2724,14 +2614,6 @@ impl Vfs {
                 .probe_replica(ObjectKey::new(file, generation), store, size)
                 .await
                 .map(DataResp::Data),
-            DataReq::IsolateReplica {
-                file,
-                generation,
-                store,
-            } => self
-                .isolate_local_replica(store, ObjectKey::new(file, generation))
-                .await
-                .map(|()| DataResp::Done),
             DataReq::PrepareOwner { file, generation } => match self.raw_attr(file) {
                 Ok(a)
                     if a.generation == generation
@@ -3819,6 +3701,12 @@ impl Vfs {
             return None;
         }
         if let Err(e) = o.store.reserve_room(data.len() as u64) {
+            if e.raw_os_error() == Some(libc::ENOSPC) && self.d.has_held_deletes() {
+                // Fall back to the async write path (`owner_mutate`) so held
+                // deletes can be flushed and unlinked to reclaim space before
+                // returning NoSpace (#1603 R2).
+                return None;
+            }
             return Some(Err(io(e)));
         }
         o.participants.lock().insert((self.me(), fh));
@@ -3826,12 +3714,22 @@ impl Vfs {
         let r = (|| {
             if h.append {
                 let _end = o.append.lock();
-                o.file.write_all_at(data, o.file.metadata()?.len())?;
+                let at = o.file.metadata()?.len();
+                if let Err(e) = o.file.write_all_at(data, at) {
+                    let _ = o.file.set_len(at);
+                    return Err(e);
+                }
             } else {
                 o.file.write_all_at(data, offset)?;
             }
             Ok::<_, std::io::Error>(data.len() as u32)
         })();
+        if let Err(e) = &r
+            && e.raw_os_error() == Some(libc::ENOSPC)
+            && self.d.has_held_deletes()
+        {
+            return None;
+        }
         Some(r.map_err(io))
     }
 
@@ -4844,28 +4742,6 @@ impl Vfs {
         }
     }
 
-    /// Mark every copy on `store` as retiring on this host until the returned
-    /// guard is dropped (#52724).
-    pub fn begin_retire_store(&self, store: nest_types::StoreId) -> RetiringStore {
-        *self.retiring_stores.lock().entry(store).or_insert(0) += 1;
-        RetiringStore {
-            vfs: self.arc(),
-            store,
-        }
-    }
-
-    /// True if `store` is currently marked retiring as a whole on this host.
-    pub fn is_store_retiring(&self, store: nest_types::StoreId) -> bool {
-        self.retiring_stores.lock().contains_key(&store)
-    }
-
-    /// True if `(store, key)` is currently marked retiring on this host
-    /// (either individually or because `store` as a whole is retiring).
-    pub fn is_retiring(&self, store: nest_types::StoreId, key: ObjectKey) -> bool {
-        self.retiring_stores.lock().contains_key(&store)
-            || self.retiring.lock().contains(&(store, key))
-    }
-
     // A normal Read may silently use another disk or even the archive
     // being evicted. Open the named object afresh, including for empty files.
     async fn probe_replica(
@@ -4874,7 +4750,7 @@ impl Vfs {
         store: nest_types::StoreId,
         size: u64,
     ) -> NestResult<Vec<u8>> {
-        if self.is_retiring(store, key) {
+        if self.retiring.lock().contains(&(store, key)) {
             return Err(NestError::Busy("copy being evicted".into()));
         }
         let d = self.d.clone();
@@ -4949,7 +4825,7 @@ impl Vfs {
         let mut failed = Vec::new();
         let mut candidates = Vec::new();
         for store in stores {
-            if store == retiring || self.is_retiring(store, key) {
+            if store == retiring || self.retiring.lock().contains(&(store, key)) {
                 continue;
             }
             let hosts = match store.host() {

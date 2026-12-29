@@ -872,10 +872,16 @@ async fn a_host_adopts_the_archive_in_its_own_folder() {
     for k in &keys {
         assert!(c.node(4).data.store().exists(*k));
     }
-    assert!(
-        !c.node(4).data.store().exists(stray),
-        "a released host kept a stray object"
-    );
+    // Startup scan holds unlisted deletes until voter metadata durability covers
+    // the applied index (#1603 R2).
+    assert!(!c.node(4).data.servable(stray));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    c.eventually(
+        "released host unlinks stray object",
+        Duration::from_secs(5),
+        |c| !c.node(4).data.store().exists(stray),
+    )
+    .await;
 }
 
 /// ADR-090: metadata backups go to hosts, into each one's own state dir:

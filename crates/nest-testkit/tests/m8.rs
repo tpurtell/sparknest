@@ -412,8 +412,11 @@ async fn crashed_minority_host_recovers_against_the_quorum() {
     let retired =
         find(&|i| matches!(i, Issue::Missing { file, .. } if *file == copied.0)).expect("copied");
     assert!(matches!(retired.action, Action::Retired), "{retired:?}");
-    // The deleted file's object went with the replayed delete.
+    // The deleted file's object is fenced immediately by the replayed delete
+    // and removed once voter metadata durability covers the unlink (#1603 R2).
     let k = nest_store::ObjectKey::new(doomed, Generation(1));
+    assert!(!c.node(3).data.servable(k));
+    v1.sync_metadata().await.unwrap();
     c.eventually("deleted object removed", Duration::from_secs(10), |c| {
         !c.node(3).data.store().exists(k)
     })

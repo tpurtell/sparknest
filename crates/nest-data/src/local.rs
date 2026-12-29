@@ -28,13 +28,21 @@ const REWRITE_COPY_THRESHOLD: u64 = 64 << 20;
 struct HeldDelete {
     index: u64,
     archive: bool,
+    /// Optional replacement object (e.g. a rewrite's new generation created
+    /// without inline fsync on the first-write path) that must be synced along
+    /// with its shard dir BEFORE this old generation is unlinked.
+    sync_before: Option<ObjectKey>,
 }
 
 #[derive(Debug)]
 enum ObjOp {
     /// Remove a fenced object (invalidated replica or dead working object)
     /// from one of this host's stores.
-    Delete(StoreId, ObjectKey),
+    Delete {
+        store: StoreId,
+        key: ObjectKey,
+        sync_before: Option<ObjectKey>,
+    },
     /// Make the owner's working object exist: clone/convert `from` or start
     /// empty. `index` is the Raft log index that granted ownership.
     Prepare {
@@ -175,6 +183,10 @@ pub struct DataNode {
     /// Tests: run before a lost copy is retired.
     #[cfg(debug_assertions)]
     pub before_retire: nest_store::Hook,
+    /// Tests: run at the start of a primary-store reconciliation pass (while
+    /// holding the exclusive `work` write lock).
+    #[cfg(debug_assertions)]
+    pub before_reconcile: nest_store::Hook,
     /// Tests: run by the next `walk` whose closure has this text in its type
     /// name, on its blocking thread, before it reads anything.
     #[cfg(debug_assertions)]
@@ -314,6 +326,8 @@ impl DataNode {
             starting: Mutex::new(Some(starting)),
             #[cfg(debug_assertions)]
             before_retire: Default::default(),
+            #[cfg(debug_assertions)]
+            before_reconcile: Default::default(),
             #[cfg(debug_assertions)]
             before_walk: Default::default(),
             #[cfg(debug_assertions)]
@@ -821,6 +835,12 @@ impl DataNode {
             Err(e) => anyhow::bail!("removing {}: {e}", hold.display()),
         }
         self.held.store(false, Ordering::SeqCst);
+        // Make committed metadata durable across a majority of voters before
+        // sweeping unlisted objects on explicit operator `release` (#1603 R2).
+        self.meta()
+            .sync_barrier()
+            .await
+            .map_err(|e| anyhow::anyhow!("syncing metadata before release sweep: {e}"))?;
         let r = self.reconcile().await?;
         tracing::warn!(
             removed = r.deleted.len(),
@@ -878,7 +898,11 @@ impl DataNode {
         let _ = self.meta.set(meta);
         let starting = self.starting.lock().take();
         let report = if trust_local {
-            self.scan().await?
+            // Startup scan runs before peers are necessarily reachable: route
+            // unlisted objects through `enqueue_delete` gated on `applied_index`
+            // without waiting on RPCs; `spawn_delete_releaser` releases them
+            // once a voter quorum confirms durability (#1603 R2).
+            self.scan(false).await?
         } else {
             self.admitted.store(false, Ordering::SeqCst);
             ReconcileReport::default()
@@ -912,7 +936,7 @@ impl DataNode {
 
     fn submit(&self, op: ObjOp) {
         let file = match &op {
-            ObjOp::Delete(_, k) | ObjOp::Prepare { key: k, .. } => k.file,
+            ObjOp::Delete { key: k, .. } | ObjOp::Prepare { key: k, .. } => k.file,
             ObjOp::Flush(_) => unreachable!("Flush is sent directly to each shard"),
         };
         let _ = self.shard(file).send(op);
@@ -977,11 +1001,24 @@ impl DataNode {
     /// `index` is already durable on a majority of voters) or hold it until
     /// checkpointing / sync advances past `index` (#1603).
     fn enqueue_delete(&self, store: StoreId, key: ObjectKey, index: u64, archive: bool) {
+        self.enqueue_delete_with_sync(store, key, index, archive, None);
+    }
+
+    /// Same as [`Self::enqueue_delete`], also ensuring `sync_before` (and its
+    /// parent shard directory) is fsynced on `store` before `key` is unlinked.
+    fn enqueue_delete_with_sync(
+        &self,
+        store: StoreId,
+        key: ObjectKey,
+        index: u64,
+        archive: bool,
+        sync_before: Option<ObjectKey>,
+    ) {
         if !archive {
             self.st.lock().fenced.insert((store, key));
         }
         if self.is_meta_durable(index) {
-            self.dispatch_delete(store, key, archive);
+            self.dispatch_delete(store, key, archive, sync_before);
             return;
         }
         let mut held = self.held_deletes.lock();
@@ -989,17 +1026,34 @@ impl DataNode {
             .and_modify(|h| {
                 h.index = h.index.max(index);
                 h.archive = archive;
+                if sync_before.is_some() {
+                    h.sync_before = sync_before;
+                }
             })
-            .or_insert(HeldDelete { index, archive });
+            .or_insert(HeldDelete {
+                index,
+                archive,
+                sync_before,
+            });
         drop(held);
         self.held_notify.notify_one();
     }
 
-    fn dispatch_delete(&self, store: StoreId, key: ObjectKey, archive: bool) {
+    fn dispatch_delete(
+        &self,
+        store: StoreId,
+        key: ObjectKey,
+        archive: bool,
+        sync_before: Option<ObjectKey>,
+    ) {
         if archive {
             self.spawn_archive_delete(store, key);
         } else {
-            self.submit(ObjOp::Delete(store, key));
+            self.submit(ObjOp::Delete {
+                store,
+                key,
+                sync_before,
+            });
         }
     }
 
@@ -1033,7 +1087,7 @@ impl DataNode {
         }
     }
 
-    fn take_ready_held_deletes(&self) -> Vec<(StoreId, ObjectKey, bool)> {
+    fn take_ready_held_deletes(&self) -> Vec<(StoreId, ObjectKey, HeldDelete)> {
         let durable = self
             .meta
             .get()
@@ -1046,9 +1100,13 @@ impl DataNode {
         let mut out = Vec::with_capacity(ready_keys.len());
         for k in ready_keys {
             if let Some(h) = held.remove(&k) {
-                out.push((k.0, k.1, h.archive));
+                out.push((k.0, k.1, h));
             }
         }
+        // Dispatch earlier commits / generations first so a chain of rewrites
+        // (`gen 1 -> gen 2 -> gen 3`) on the same file always syncs `gen 2`
+        // before unlinking `gen 1`, then syncs `gen 3` before unlinking `gen 2`.
+        out.sort_by_key(|(_, key, h)| (h.index, key.generation));
         out
     }
 
@@ -1063,10 +1121,10 @@ impl DataNode {
         (!held.is_empty()).then_some((min_idx, max_idx))
     }
 
-    fn dispatch_released(&self, released: Vec<(StoreId, ObjectKey, bool)>) -> usize {
+    fn dispatch_released(&self, released: Vec<(StoreId, ObjectKey, HeldDelete)>) -> usize {
         let n = released.len();
-        for (store, key, archive) in released {
-            self.dispatch_delete(store, key, archive);
+        for (store, key, h) in released {
+            self.dispatch_delete(store, key, h.archive, h.sync_before);
         }
         n
     }
@@ -1204,7 +1262,7 @@ impl DataNode {
             }
             if let Some(d) = weak.upgrade() {
                 d.checked.store(true, Ordering::SeqCst);
-                if let Err(e) = d.scan().await {
+                if let Err(e) = d.scan(true).await {
                     tracing::error!(error = %e, "reconcile failed");
                 }
             }
@@ -1244,21 +1302,18 @@ impl DataNode {
                 generation,
                 store,
             } => {
-                // Re-published after an earlier held invalidation: cancel any
-                // superseded held delete and clear its fence so the new copy
-                // can serve immediately.
+                // Re-published after an earlier invalidation: cancel any
+                // superseded held delete and unconditionally clear the fence
+                // immediately so the freshly published copy can serve even if
+                // an earlier `ObjOp::Delete` is still queued on a shard.
                 let key = ObjectKey::new(*file, *generation);
-                let removed = {
+                {
                     let mut held = self.held_deletes.lock();
-                    if held.get(&(*store, key)).is_some_and(|h| h.index < index) {
-                        held.remove(&(*store, key)).is_some()
-                    } else {
-                        false
+                    if held.get(&(*store, key)).is_some_and(|h| h.index <= index) {
+                        held.remove(&(*store, key));
                     }
-                };
-                if removed {
-                    self.st.lock().fenced.remove(&(*store, key));
                 }
+                self.st.lock().fenced.remove(&(*store, key));
             }
             // The archive is gone; its objects now belong to a host's store
             // and stay where they are (ADR-090).
@@ -1342,11 +1397,52 @@ impl DataNode {
         }
     }
 
+    /// Ensure replacement object `target` (and its shard directory) is durable
+    /// on `st` before deleting the superseded generation `old_key` (#1603 R2).
+    /// Returns `Ok(true)` if it is safe to proceed with unlinking `old_key`,
+    /// or `Ok(false)` if `old_key` must be kept on disk (fail safe).
+    fn sync_replacement_before_delete(
+        &self,
+        store: StoreId,
+        st: &ObjectStore,
+        target: ObjectKey,
+    ) -> std::io::Result<bool> {
+        match st.sync_object_and_dir(target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // If `target` is still listed or being written, refusing to
+                // unlink `old_key` preserves the previous generation safely.
+                if self.lists(store, target).unwrap_or(true) || self.writing(target) {
+                    return Ok(false);
+                }
+                // `target` was already superseded by a newer generation or file
+                // deletion; sync the current live generation if present on this
+                // store, otherwise sync the shard dir.
+                if let Ok(Some(a)) = self.with_reader(|c| query::getattr(c, target.file))
+                    && a.generation > target.generation
+                {
+                    let cur = ObjectKey::new(target.file, a.generation);
+                    if st.exists(cur) {
+                        st.sync_object_and_dir(cur)?;
+                        return Ok(true);
+                    }
+                }
+                st.sync_object_dir(target)?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Run one object operation. Idempotent: reconciliation and replayed
     /// effects may repeat work.
     fn run_op(&self, op: ObjOp) -> RunOutcome {
         match op {
-            ObjOp::Delete(store, key) => {
+            ObjOp::Delete {
+                store,
+                key,
+                sync_before,
+            } => {
                 let Some(st) = self.store_for(store) else {
                     // An unmounted disk: its startup reconciliation removes
                     // the object once it is back (nothing lists it).
@@ -1354,10 +1450,38 @@ impl DataNode {
                     self.st.lock().fenced.remove(&(store, key));
                     return RunOutcome::Done;
                 };
+                if let Some(target) = sync_before {
+                    match self.sync_replacement_before_delete(store, &st, target) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                ?key,
+                                ?target,
+                                %store,
+                                "replacement object missing while still referenced; keeping superseded object on disk"
+                            );
+                            return RunOutcome::Done;
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                ?key,
+                                ?target,
+                                %store,
+                                error = %e,
+                                "syncing replacement object before delete failed; keeping superseded object on disk"
+                            );
+                            return RunOutcome::Done;
+                        }
+                    }
+                }
                 match self.remove_unlisted(store, &st, key) {
                     // Somebody is putting this copy here again, or was as
                     // it was invalidated: look again when they are done.
-                    Ok(Removal::Claimed) => self.submit_later(ObjOp::Delete(store, key)),
+                    Ok(Removal::Claimed) => self.submit_later(ObjOp::Delete {
+                        store,
+                        key,
+                        sync_before: None,
+                    }),
                     Ok(Removal::Kept) => {
                         if !self.is_delete_held(store, key) {
                             self.st.lock().fenced.remove(&(store, key));
@@ -1393,19 +1517,27 @@ impl DataNode {
                     let durable = self.is_meta_durable(index);
                     let shared = st.nlink(from).unwrap_or(2) > 1;
                     if durable && !shared {
-                        st.rekey(from, key)
-                            .and_then(|()| st.sync_object_dir(key))
-                            .map(|_| Ok(true))
+                        // Atomic same-directory rename (zero fsync on the first
+                        // write path); if a crash rolls the rename back,
+                        // reconciliation/fsck recovers `key` from `from`.
+                        st.rekey(from, key).map(|_| Ok(true))
                     } else {
                         // Never remove or mutate `from` in place while `index`
                         // is not yet durable on a majority of voters (#1603)
                         // or while `from` shares its inode with another link
-                        // (#52798): O(1) CoW reflink first, then bounded copy,
-                        // leaving `from` intact in the held-delete queue until
-                        // metadata durably covers `index`.
-                        match st.reflink_from(&st.path(from), key) {
+                        // (#52798): O(1) staged CoW reflink first, then bounded
+                        // staged copy, with zero inline fsyncs on the first-write
+                        // path. `key` and its shard dir are synced asynchronously
+                        // before `from` is unlinked (and before `Finalize`).
+                        match st.reflink_from_no_sync(&st.path(from), key) {
                             Ok(_) => {
-                                self.enqueue_delete(store_id, from, index, false);
+                                self.enqueue_delete_with_sync(
+                                    store_id,
+                                    from,
+                                    index,
+                                    false,
+                                    Some(key),
+                                );
                                 Ok(Ok(true))
                             }
                             Err(e)
@@ -1416,9 +1548,15 @@ impl DataNode {
                             {
                                 let size = st.size(from).unwrap_or(u64::MAX);
                                 if shared || size <= REWRITE_COPY_THRESHOLD {
-                                    match st.clone_or_copy_object(from, key) {
+                                    match st.copy_object_no_sync(from, key) {
                                         Ok(_) => {
-                                            self.enqueue_delete(store_id, from, index, false);
+                                            self.enqueue_delete_with_sync(
+                                                store_id,
+                                                from,
+                                                index,
+                                                false,
+                                                Some(key),
+                                            );
                                             Ok(Ok(true))
                                         }
                                         Err(e)
@@ -1522,16 +1660,22 @@ impl DataNode {
         // until the scan is over.
         tokio::spawn(async move {
             let _alone = d.work.clone().write_owned().await;
-            d.scan().await
+            d.scan(true).await
         })
         .await?
     }
 
     /// [`DataNode::reconcile`] for a caller that has `work` to itself.
-    async fn scan(&self) -> anyhow::Result<ReconcileReport> {
+    async fn scan(&self, refresh_durable: bool) -> anyhow::Result<ReconcileReport> {
         let Some(d) = self.weak.upgrade() else {
             anyhow::bail!("shutting down");
         };
+        if refresh_durable {
+            let applied = self.meta().applied_index();
+            if applied > 0 && !self.is_meta_durable(applied) {
+                self.meta().refresh_cluster_durable_meta(applied).await;
+            }
+        }
         let me = self.id;
         let disks: Vec<Arc<Archive>> = self.disks();
         let held = self.held();
@@ -1773,9 +1917,17 @@ impl DataNode {
             for a in owned {
                 let key = ObjectKey::new(a.id, a.generation);
                 let (on, st) = self.working_store_id(key);
-                let (size, mtime) = match st.stat(key) {
-                    Ok(s) => s,
-                    Err(_) => (a.size, a.mtime),
+                let st_sync = st.clone();
+                let (size, mtime) = match tokio::task::spawn_blocking(move || {
+                    if st_sync.exists(key) {
+                        let _ = st_sync.sync_object_and_dir(key);
+                    }
+                    st_sync.stat(key)
+                })
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    _ => (a.size, a.mtime),
                 };
                 let r = meta
                     .propose(self.finalize_on(a.id, a.epoch, a.generation, size, mtime, on))
@@ -1833,10 +1985,18 @@ fn reconcile_blocking(
     elsewhere: &HashSet<ObjectKey>,
     held: bool,
 ) -> anyhow::Result<ReconcileReport> {
+    #[cfg(debug_assertions)]
+    {
+        let hook = d.before_reconcile.0.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
     let (store, me) = (&d.store, d.id);
     // One view of both: a copy turned into a working object is in either.
     let mut c = d.meta().open_reader()?;
     let c = c.transaction()?;
+    let applied_index = nest_raft::last_applied_index(&c)?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, me.live_store())?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
@@ -1847,6 +2007,7 @@ fn reconcile_blocking(
         store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut keep: HashSet<ObjectKey> = HashSet::new();
+    let durable = d.is_meta_durable(applied_index);
     for a in &owned {
         let key = ObjectKey::new(a.id, a.generation);
         keep.insert(key);
@@ -1858,9 +2019,34 @@ fn reconcile_blocking(
         // recorded size, which is 0 after a truncating acquire).
         let prev = ObjectKey::new(a.id, Generation(a.generation.0.saturating_sub(1)));
         if a.generation.0 > 1 && disk.contains_key(&prev) && !expected.contains(&prev) {
-            store.rekey(prev, key)?;
-            store.isolate_if_shared(key)?;
-            store.open_write(key)?.set_len(a.size)?;
+            let shared = store.nlink(prev).unwrap_or(2) > 1;
+            if durable && !shared {
+                store.rekey(prev, key)?;
+                store.open_write(key)?.set_len(a.size)?;
+            } else if a.size == 0 {
+                // Truncating rewrite before durable metadata: create empty
+                // working object and hold `prev` untouched until durable.
+                store.create(key)?;
+                d.enqueue_delete(me.live_store(), prev, applied_index, false);
+            } else {
+                // Non-truncating rewrite before durable metadata (or shared
+                // inode): clone `prev -> key` via staging, leaving `prev`
+                // intact on disk until metadata durably covers `applied_index`.
+                match store.reflink_from_no_sync(&store.path(prev), key) {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+                        ) =>
+                    {
+                        store.copy_object_no_sync(prev, key)?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                store.open_write(key)?.set_len(a.size)?;
+                d.enqueue_delete_with_sync(me.live_store(), prev, applied_index, false, Some(key));
+            }
             report.rekeyed.push(key);
         } else {
             let f = store.create(key)?;
@@ -1870,6 +2056,17 @@ fn reconcile_blocking(
             }
             report.recreated.push(key);
         }
+    }
+    let mut newest_for_file: HashMap<FileId, Generation> = HashMap::new();
+    for k in expected.iter().chain(keep.iter()) {
+        newest_for_file
+            .entry(k.file)
+            .and_modify(|g| {
+                if k.generation > *g {
+                    *g = k.generation;
+                }
+            })
+            .or_insert(k.generation);
     }
     for k in disk.keys() {
         if expected.contains(k) || keep.contains(k) {
@@ -1881,6 +2078,30 @@ fn reconcile_blocking(
         {
         } else if held {
             report.held += 1;
+        } else if !durable {
+            // Restart / post-snapshot scan before `applied_index` is proven
+            // durable across a majority of voters (#1603 R2): route unlisted
+            // deletes through `enqueue_delete` instead of unlinking at once.
+            if let Some(c) = d.try_claim(me.live_store(), store, *k) {
+                let unlisted = !c.unanswered()
+                    && !d.lists(me.live_store(), *k).unwrap_or(true)
+                    && !d.writing(*k);
+                drop(c);
+                if unlisted {
+                    let sync_before = newest_for_file
+                        .get(&k.file)
+                        .filter(|&&g| g > k.generation)
+                        .map(|&g| ObjectKey::new(k.file, g));
+                    d.enqueue_delete_with_sync(
+                        me.live_store(),
+                        *k,
+                        applied_index,
+                        false,
+                        sync_before,
+                    );
+                }
+            }
+            report.kept += 1;
         } else if d.remove_unlisted(me.live_store(), store, *k)? == Removal::Removed {
             report.deleted.push(*k);
         } else {
@@ -1930,6 +2151,7 @@ fn reconcile_disk(
 ) -> anyhow::Result<(ReconcileReport, Vec<ObjectKey>)> {
     let mut c = d.meta().open_reader()?;
     let c = c.transaction()?;
+    let applied_index = nest_raft::last_applied_index(&c)?;
     let expected: HashSet<ObjectKey> = query::store_inventory(&c, id)?
         .into_iter()
         .map(|(f, g)| ObjectKey::new(f, g))
@@ -1943,6 +2165,18 @@ fn reconcile_disk(
         store.scan()?.into_iter().map(|o| (o.key, o.size)).collect();
     let mut report = ReconcileReport::default();
     let mut working = Vec::new();
+    let durable = d.is_meta_durable(applied_index);
+    let mut newest_for_file: HashMap<FileId, Generation> = HashMap::new();
+    for k in expected.iter().chain(owned.iter()) {
+        newest_for_file
+            .entry(k.file)
+            .and_modify(|g| {
+                if k.generation > *g {
+                    *g = k.generation;
+                }
+            })
+            .or_insert(k.generation);
+    }
     for k in disk.keys() {
         if expected.contains(k) {
             report.kept += 1;
@@ -1951,6 +2185,23 @@ fn reconcile_disk(
             working.push(*k);
         } else if held {
             report.held += 1;
+        } else if !durable {
+            // Restart / post-snapshot scan before `applied_index` is proven
+            // durable across a majority of voters (#1603 R2): route unlisted
+            // disk deletes through `enqueue_delete` instead of immediate unlink.
+            if let Some(c) = d.try_claim(id, store, *k) {
+                let unlisted =
+                    !c.unanswered() && !d.lists(id, *k).unwrap_or(true) && !d.writing(*k);
+                drop(c);
+                if unlisted {
+                    let sync_before = newest_for_file
+                        .get(&k.file)
+                        .filter(|&&g| g > k.generation)
+                        .map(|&g| ObjectKey::new(k.file, g));
+                    d.enqueue_delete_with_sync(id, *k, applied_index, false, sync_before);
+                }
+            }
+            report.kept += 1;
         } else if d.remove_unlisted(id, store, *k)? == Removal::Removed {
             report.deleted.push(*k);
         } else {

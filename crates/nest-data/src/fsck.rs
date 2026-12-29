@@ -761,6 +761,9 @@ impl Vfs {
         report: &mut FsckReport,
     ) {
         let d = self.data();
+        if d.is_delete_held(live, key) {
+            return;
+        }
         let now = Timestamp::now();
         let recovery = opts.settle_owned;
         // Its age does not tell whether someone is putting it in place: a
@@ -783,6 +786,12 @@ impl Vfs {
         };
         if free.is_err() && !recovery {
             return; // It may be listed yet; a later run sees.
+        }
+        // Re-check under the claim in case an invalidation arrived while
+        // scanning: held-for-delete objects wait for durable metadata and are
+        // not orphans (#1603 R2).
+        if d.is_delete_held(live, key) {
+            return;
         }
         // Gone or listed by now, or unknown, or it cannot be told.
         let unknown = match (store.stat(key), d.lists(live, key)) {

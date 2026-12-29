@@ -7,17 +7,18 @@ use futures::future::BoxFuture;
 use nest_fabric::{Fabric, FabricConfig, ReadSource, ServeFile};
 use nest_rpc::{Rpc, RpcConfig};
 use nest_types::{FileId, Generation, NestError, NodeId};
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// File 0 is on disk, file 1 on tmpfs.
-struct Two([Arc<std::fs::File>; 2]);
+struct One(Arc<std::fs::File>);
 
-impl ReadSource for Two {
-    fn open_now(&self, f: FileId, _: Generation) -> Option<Result<ServeFile, NestError>> {
+impl ReadSource for One {
+    fn open_now(&self, _: FileId, _: Generation) -> Option<Result<ServeFile, NestError>> {
         Some(Ok(ServeFile {
-            file: self.0[f.0 as usize].clone(),
+            file: self.0.clone(),
             guard: Box::new(()),
         }))
     }
@@ -27,14 +28,16 @@ impl ReadSource for Two {
     }
 }
 
-/// Worker threads of this process. Idle ones stay for seconds, so all that
-/// were made for the reads just done are still there.
-fn workers() -> usize {
+/// Worker threads of this process matching `prefix` (`"iou-wrk"` for all, or
+/// `"iou-wrk-<tid>"` for one submitting thread). Idle ones stay for seconds,
+/// so all that were made for the ops just done are still there.
+fn workers(prefix: &str) -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
         .flatten()
         .filter(|t| {
-            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("iou-wrk"))
+            std::fs::read_to_string(t.path().join("comm"))
+                .is_ok_and(|c| c.trim_end().starts_with(prefix))
         })
         .count()
 }
@@ -70,10 +73,58 @@ async fn node(id: u64, serve_workers: u32) -> Option<(Rpc, Arc<Fabric>)> {
     Some((rpc.clone(), Fabric::start(NodeId(id), cfg, rpc).unwrap()?))
 }
 
+/// Drive bounded `io_uring` workers via concurrent `IORING_OP_FSYNC` on a
+/// ring configured with `register_iowq_max_workers([limit, limit])` (Linux 7.0
+/// completes small tmpfs/memfd reads inline via `IOCB_NOWAIT`, whereas `fsync`
+/// always routes through bounded `io-wq` workers). Returns the number of
+/// `iou-wrk` threads created for the submitting thread.
+fn bounded_fsync_workers(limit: u32) -> usize {
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<std::fs::File> = (0..64)
+            .map(|i| {
+                let mut f = std::fs::File::create(dir.path().join(format!("f-{i}"))).unwrap();
+                f.write_all(&[0x5au8; 4096]).unwrap();
+                f
+            })
+            .collect();
+
+        let mut ring = io_uring::IoUring::new(128).unwrap();
+        ring.submitter()
+            .register_iowq_max_workers(&mut [limit, limit])
+            .unwrap();
+        for (i, f) in files.iter().enumerate() {
+            let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fd(f.as_raw_fd()))
+                .build()
+                .user_data(i as u64);
+            // SAFETY: `files` remain open until every CQE has been reaped below.
+            unsafe {
+                ring.submission().push(&sqe).unwrap();
+            }
+        }
+        ring.submit_and_wait(files.len()).unwrap();
+        let mut completed = 0usize;
+        for cqe in ring.completion() {
+            assert_eq!(cqe.result(), 0, "fsync failed");
+            completed += 1;
+        }
+        assert_eq!(completed, files.len());
+        // SAFETY: `SYS_gettid` takes no pointer arguments and always returns
+        // the calling thread's kernel TID.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let exact = format!("iou-wrk-{tid}");
+        let count = workers(&exact);
+        drop(ring);
+        count
+    })
+    .join()
+    .unwrap()
+}
+
 /// The kernel has two kinds of worker, each with a limit of its own:
-/// "unbounded" ones do the large reads we send them (and are unlimited
-/// unless told otherwise), "bounded" ones the small reads that would block.
-/// tmpfs cannot say whether a read would, so all of its go there.
+/// "unbounded" ones do the large `IOSQE_ASYNC` reads `Fabric` sends them (and
+/// are unlimited unless told otherwise), and "bounded" ones do blocking ops
+/// such as `fsync` (and blocking reads that cannot complete `IOCB_NOWAIT`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_kind_of_worker_is_limited() {
     const LIMIT: usize = 3;
@@ -83,38 +134,36 @@ async fn each_kind_of_worker_is_limited() {
     let (rpc2, reader) = node(2, LIMIT as u32).await.unwrap();
     rpc2.set_peer(NodeId(1), rpc1.local_addr());
     rpc1.set_peer(NodeId(2), rpc2.local_addr());
-    let memory = nix::sys::memfd::memfd_create(c"nest", nix::sys::memfd::MFdFlags::empty());
-    let files = [tempfile::tempfile().unwrap(), memory.unwrap().into()].map(|mut f| {
-        std::io::Write::write_all(&mut f, &vec![7u8; 64 << 20]).unwrap();
-        Arc::new(f)
-    });
-    let src: Arc<dyn ReadSource> = Arc::new(Two(files));
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&vec![7u8; 64 << 20]).unwrap();
+    let src: Arc<dyn ReadSource> = Arc::new(One(Arc::new(f)));
     server.set_source(Arc::downgrade(&src));
     let sent = || server.stats.served_by_workers.load(Ordering::Relaxed);
 
-    // Large ones only: one kind.
+    // Large ones only: unbounded kind on Fabric's ServeRing.
     for r in reads(&reader, 0, 1 << 20, 256) {
         r.await.unwrap();
     }
-    let large = workers();
+    let large = workers("iou-wrk");
     assert!(sent() > 64);
     assert!((1..=LIMIT).contains(&large), "{large} workers");
 
-    // Both kinds of read at once: the other kind comes on top.
+    // Small reads stay off `IOSQE_ASYNC` workers.
     let before = sent();
-    let mut all = reads(&reader, 0, 1 << 20, 256);
-    all.extend(reads(&reader, 1, 4 << 10, 1024));
-    for r in all {
+    for r in reads(&reader, 0, 4 << 10, 256) {
         r.await.unwrap();
     }
-    let both = workers();
-    assert!(
-        sent() - before <= 256,
-        "small reads are not sent to workers"
+    assert_eq!(
+        sent() - before,
+        0,
+        "small reads are not sent to IOSQE_ASYNC workers"
     );
+
+    // Bounded kind exercised via concurrent `fsync` SQEs under the same limit.
+    let bounded = bounded_fsync_workers(LIMIT as u32);
     assert!(
-        (LIMIT + 1..=2 * LIMIT).contains(&both),
-        "{both} workers for both kinds, {large} for large reads"
+        (1..=LIMIT).contains(&bounded),
+        "{bounded} bounded fsync workers (limit {LIMIT})"
     );
-    eprintln!("{large} workers for large reads, {both} for both kinds");
+    eprintln!("{large} unbounded workers for large reads, {bounded} bounded workers for fsync");
 }

@@ -572,10 +572,19 @@ impl MetaNode {
             }
         }
         let mut best = quorum_durable_bound(&joint, &reported, &BTreeSet::new());
-        // Rolling-upgrade fallback: if pre-0.11.5 voters prevent forming a
-        // majority of `DurableMeta` replies, a 0.11.5 voter still respects its
-        // own local durable `meta.sqlite` index.
-        if best < want && !legacy_voters.is_empty() && voters.contains(&me) {
+        // Rolling-upgrade fallback: only when pre-0.11.5 voters mathematically
+        // prevent an upgraded quorum from forming in every joint voter config
+        // (for example 2 of 3 voters still on pre-0.11.5) does an upgraded
+        // voter fall back to its own local durable `meta.sqlite` index. When
+        // only 1 of 3 voters is pre-0.11.5, the remaining upgraded voters
+        // still form a quorum and must all durably persist `meta.sqlite`.
+        // Learners never take this fallback and wait for an upgraded quorum
+        // (or an explicit `sync_barrier()`).
+        if best < want
+            && !legacy_voters.is_empty()
+            && voters.contains(&me)
+            && !upgraded_quorum_possible(&joint, &voters, &legacy_voters)
+        {
             best = best.max(self.role.local_durable_meta_index());
         }
         self.role.advance_cluster_durable_meta(best);
@@ -1400,6 +1409,21 @@ fn quorum_durable_bound(
     min_quorum
 }
 
+/// True if voters not known to be legacy pre-0.11.5 can still form a strict
+/// majority in every voter configuration of `joint`.
+fn upgraded_quorum_possible(
+    joint: &[BTreeSet<u64>],
+    voters: &[u64],
+    legacy_voters: &BTreeSet<u64>,
+) -> bool {
+    let upgraded: BTreeSet<u64> = voters
+        .iter()
+        .copied()
+        .filter(|v| !legacy_voters.contains(v))
+        .collect();
+    quorum_durable_bound(joint, &BTreeMap::new(), &upgraded) == u64::MAX
+}
+
 #[allow(dead_code)]
 fn _assert_send(n: &MetaNode) -> impl Send + '_ {
     n.propose(Command::Batch(vec![]))
@@ -1601,5 +1625,19 @@ mod committed_voters_tests {
             ),
             55
         );
+
+        // Mixed-version rolling upgrade check (#1603 R2 nit):
+        // With 1 of 3 voters legacy, the 2 upgraded voters still form a quorum.
+        assert!(upgraded_quorum_possible(
+            &three,
+            &[1, 2, 3],
+            &BTreeSet::from([3]),
+        ));
+        // With 2 of 3 voters legacy, an upgraded quorum is impossible.
+        assert!(!upgraded_quorum_possible(
+            &three,
+            &[1, 2, 3],
+            &BTreeSet::from([2, 3]),
+        ));
     }
 }

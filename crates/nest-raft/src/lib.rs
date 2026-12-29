@@ -29,7 +29,7 @@ pub mod step;
 pub mod storage_hook;
 
 pub use node::{HandoffConfig, MetaNode, MetaNodeConfig, PeerHealth};
-pub use state_machine::{EffectHandler, SmEvent};
+pub use state_machine::{EffectHandler, SmEvent, last_applied_index};
 
 use nest_meta::{Command, Reply};
 use nest_types::NestError;

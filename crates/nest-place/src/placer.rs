@@ -1641,54 +1641,19 @@ impl Placer {
         let (id, _, _) = self.find_disk(name)?;
         let mut forgot = 0;
         if forget_copies {
-            let me = self.vfs.data().id();
-            match id.host() {
-                Some(h) if h == me => {
-                    forgot = self.admin.forget_disk_copies(id).await?;
-                }
-                Some(peer) => {
-                    // Run on the disk's holder so the holder marks the store
-                    // retiring immediately for any concurrent `ProbeReplica`
-                    // or eviction (#52724). Fall back to `EvictExact` on older
-                    // peers, or locally if the holder is offline/recovering
-                    // (an offline holder cannot confirm probes anyway).
-                    let req = AdminReq::ForgetDiskCopies { store: id };
-                    match nest_rpc::typed::call(
-                        self.rpc(),
-                        peer,
-                        nest_rpc::service::ADMIN,
-                        &req,
-                        Duration::from_secs(600),
-                    )
-                    .await
-                    {
-                        Ok(AdminResp::DiskCopiesForgotten(res)) => forgot = res?,
-                        Ok(other) => {
-                            return Err(NestError::Io(format!("unexpected {other:?}")));
-                        }
-                        Err(nest_rpc::RpcError::Remote(_)) => {
-                            forgot = self.forget_disk_copies_legacy_remote(peer, id).await?;
-                        }
-                        Err(
-                            e @ (nest_rpc::RpcError::Unreachable(..)
-                            | nest_rpc::RpcError::Timeout(..)
-                            | nest_rpc::RpcError::Lost(..)
-                            | nest_rpc::RpcError::NoService(..)
-                            | nest_rpc::RpcError::Refused(..)),
-                        ) => {
-                            tracing::info!(
-                                %peer,
-                                store = %id,
-                                error = %e,
-                                "disk holder unreachable; retiring disk copies from coordinator"
-                            );
-                            forgot = self.forget_disk_copies_local_fallback(id).await?;
-                        }
-                        Err(e) => return Err(NestError::Io(e.to_string())),
+            let copies = self
+                .vfs
+                .data()
+                .walk(move |c| query::store_inventory(c, id).map_err(sql))
+                .await?;
+            for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
+                let items: Vec<_> = chunk.iter().map(|&(f, g)| (f, g, id)).collect();
+                for r in self.vfs.evict_generations_batch(&items).await {
+                    match r {
+                        Ok(()) => forgot += 1,
+                        Err(NestError::NotFound) => {}
+                        Err(e) => return Err(e),
                     }
-                }
-                None => {
-                    forgot = self.forget_disk_copies_local_fallback(id).await?;
                 }
             }
         }
@@ -1697,57 +1662,6 @@ impl Placer {
             .meta()
             .propose(Command::DeleteStore { store: id })
             .await?;
-        Ok(forgot)
-    }
-
-    async fn forget_disk_copies_local_fallback(&self, id: StoreId) -> NestResult<u64> {
-        let copies = self
-            .vfs
-            .data()
-            .walk(move |c| query::store_inventory(c, id).map_err(sql))
-            .await?;
-        let mut forgot = 0;
-        for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
-            let items: Vec<_> = chunk.iter().map(|&(f, g)| (f, g, id)).collect();
-            for r in self.vfs.evict_generations_batch(&items).await {
-                match r {
-                    Ok(()) => forgot += 1,
-                    Err(NestError::NotFound) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(forgot)
-    }
-
-    async fn forget_disk_copies_legacy_remote(&self, peer: NodeId, id: StoreId) -> NestResult<u64> {
-        let copies = self
-            .vfs
-            .data()
-            .walk(move |c| query::store_inventory(c, id).map_err(sql))
-            .await?;
-        let mut forgot = 0;
-        for chunk in copies.chunks(nest_data::vfs::EVICT_BATCH) {
-            let req = AdminReq::EvictExact {
-                files: chunk.to_vec(),
-                store: id,
-            };
-            match admin::call(self.rpc(), peer, &req, Duration::from_secs(600)).await? {
-                AdminResp::Evicted { removed, refused } => {
-                    forgot += removed;
-                    for (_, why) in refused {
-                        if why == NestError::NotFound.to_string() {
-                            continue;
-                        }
-                        if why == NestError::Busy("last live copy".into()).to_string() {
-                            return Err(NestError::Busy("last live copy".into()));
-                        }
-                        return Err(NestError::Busy(why));
-                    }
-                }
-                other => return Err(NestError::Io(format!("unexpected {other:?}"))),
-            }
-        }
         Ok(forgot)
     }
 
