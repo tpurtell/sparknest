@@ -11,7 +11,7 @@
 //! it is only ever published again. What is never listed goes at the
 //! host's next start, like any unlisted object.
 
-use crate::local::{DataNode, is_archive};
+use crate::local::{DataNode, DeleteHold, is_archive};
 use nest_meta::{Command, Reply, query};
 use nest_store::{ObjectKey, ObjectStore};
 use nest_types::{NestError, NestResult, StoreId};
@@ -271,11 +271,19 @@ impl DataNode {
         let path = c.dest.path(c.key);
         if c.sole && clear {
             // Never unlink an object whose invalidating commit is still held
-            // waiting for durable metadata (#1603): make metadata durable first.
+            // waiting for durable metadata (#1603) or off-shard pre-delete
+            // replacement sync (#1626): flush both before unlinking.
             if self.is_delete_held(c.store, c.key) {
                 self.flush_held_deletes().await;
-                if self.is_delete_held(c.store, c.key) {
-                    return Err(NestError::NoQuorum);
+                match self.delete_hold(c.store, c.key) {
+                    None => {}
+                    Some(DeleteHold::Meta) => return Err(NestError::NoQuorum),
+                    Some(DeleteHold::ReplacementSync) => {
+                        return Err(NestError::Io(format!(
+                            "{}: replacement object could not be synced before deleting old copy",
+                            path.display()
+                        )));
+                    }
                 }
             }
             // The thread holds the claim until it is done: whoever asked

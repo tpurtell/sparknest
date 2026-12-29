@@ -183,9 +183,16 @@ async fn read_as_a_rewrite_starts(
 #[cfg(debug_assertions)]
 async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc::Sender<()> {
     let v = &c.node(owner).vfs;
-    while file(c, owner, "spare", b"x").await.0 % 8 != f.0 % 8 {
-        v.unlink(FileId::ROOT, b"spare").await.unwrap();
-    }
+    c.node(owner).data.drain_ops().await;
+    let mut seq = 0u64;
+    let (spare_id, spare_name) = loop {
+        seq += 1;
+        let name = format!("spare-{}-{seq}", f.0);
+        let id = file(c, owner, &name, b"x").await;
+        if id.0 % 8 == f.0 % 8 {
+            break (id, name);
+        }
+    };
     let (busy, is_busy) = tokio::sync::oneshot::channel();
     let (hold, held) = std::sync::mpsc::channel();
     let store = c.node(owner).data.store();
@@ -193,7 +200,12 @@ async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc:
         let _ = busy.send(());
         let _ = held.recv();
     }));
-    v.unlink(FileId::ROOT, b"spare").await.unwrap();
+    v.unlink(FileId::ROOT, spare_name.as_bytes()).await.unwrap();
+    c.eventually("spare deleted in metadata", Duration::from_secs(5), |c| {
+        c.attr(owner, spare_id).is_none()
+    })
+    .await;
+    v.sync_metadata().await.unwrap();
     is_busy.await.unwrap();
     hold
 }
@@ -221,6 +233,11 @@ async fn a_read_waits_for_the_owner_to_prepare_a_rewrite() {
         }
         let v = &c.node(owner).vfs;
         v.unlink(FileId::ROOT, b"weights").await.unwrap();
+        c.eventually("weights deleted in metadata", Duration::from_secs(5), |c| {
+            c.attr(owner, f).is_none()
+        })
+        .await;
+        c.node(owner).data.drain_ops().await;
     }
     assert!(failed.is_empty(), "(reader, result): {failed:?}");
 }

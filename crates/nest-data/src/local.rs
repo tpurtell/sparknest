@@ -13,6 +13,12 @@ use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, watch};
 /// run in apply order while different files proceed in parallel.
 const SHARDS: usize = 8;
 
+/// Pre-delete replacement `fsync` workers are sharded separately by file id so
+/// slow disk syncs never stall hot object writes (`ObjOp::Prepare`) or plain
+/// deletes on the 8 object-op shards, while preserving per-file rewrite-chain
+/// ordering (`gen 1 -> gen 2 -> gen 3`) and bounding concurrency (#1626).
+const SYNC_SHARDS: usize = 4;
+
 /// How long until a deletion that found its object claimed looks again.
 const CLAIMED_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -117,15 +123,152 @@ struct HeldDelete {
     sync_before: Option<ObjectKey>,
 }
 
+/// A local delete whose invalidating metadata is already durable on a voter
+/// majority, currently waiting for its replacement object (+ shard dir) to be
+/// durably synced off the 8 hot object-op shard queues (#1626).
+#[derive(Clone, Copy, Debug)]
+struct PendingSyncDelete {
+    index: u64,
+    target: ObjectKey,
+    seq: u64,
+}
+
+/// Why an object delete is currently gated from unlinking on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteHold {
+    /// Waiting for voter majority metadata durability (#1603).
+    Meta,
+    /// Waiting for off-shard replacement object fsync (#1626).
+    ReplacementSync,
+}
+
+/// Per-node gate tracking invalidated deletes waiting either for durable voter
+/// metadata (`held`) or for an off-shard replacement object fsync
+/// (`pending_sync`) before their `ObjOp::Delete` is dispatched to `shards`.
+///
+/// Keeping both maps under one mutex prevents lock-order inversions and makes
+/// transitions (`held` -> `pending_sync` + sync channel, `pending_sync` ->
+/// shard delete channel) atomic with respect to `drain_ops()`,
+/// `drain_in_flight()`, `is_delete_held()`, `reconcile()`, and `fsck()`.
+#[derive(Default)]
+struct DeleteGate {
+    held: HashMap<(StoreId, ObjectKey), HeldDelete>,
+    pending_sync: HashMap<(StoreId, ObjectKey), PendingSyncDelete>,
+    next_sync_seq: u64,
+}
+
+impl DeleteGate {
+    fn hold_state(&self, store: StoreId, key: ObjectKey) -> Option<DeleteHold> {
+        if self.held.contains_key(&(store, key)) {
+            Some(DeleteHold::Meta)
+        } else if self.pending_sync.contains_key(&(store, key)) {
+            Some(DeleteHold::ReplacementSync)
+        } else {
+            None
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.pending_sync.is_empty()
+    }
+
+    fn distinct_len(&self) -> usize {
+        self.held.len()
+            + self
+                .pending_sync
+                .keys()
+                .filter(|k| !self.held.contains_key(*k))
+                .count()
+    }
+
+    fn insert_held(
+        &mut self,
+        store: StoreId,
+        key: ObjectKey,
+        index: u64,
+        archive: bool,
+        sync_before: Option<ObjectKey>,
+    ) {
+        self.held
+            .entry((store, key))
+            .and_modify(|h| {
+                h.index = h.index.max(index);
+                h.archive = archive;
+                if let Some(target) = sync_before {
+                    h.sync_before = match h.sync_before {
+                        Some(prev) if prev.generation > target.generation => Some(prev),
+                        _ => Some(target),
+                    };
+                }
+            })
+            .or_insert(HeldDelete {
+                index,
+                archive,
+                sync_before,
+            });
+    }
+
+    fn begin_sync(
+        &mut self,
+        store: StoreId,
+        key: ObjectKey,
+        index: u64,
+        target: ObjectKey,
+    ) -> (ObjectKey, u64) {
+        let seq = self.next_sync_seq;
+        self.next_sync_seq = self.next_sync_seq.wrapping_add(1);
+        let (merged_index, merged_target) = match self.pending_sync.get(&(store, key)) {
+            Some(prev) => (
+                prev.index.max(index),
+                if target.generation >= prev.target.generation {
+                    target
+                } else {
+                    prev.target
+                },
+            ),
+            None => (index, target),
+        };
+        self.pending_sync.insert(
+            (store, key),
+            PendingSyncDelete {
+                index: merged_index,
+                target: merged_target,
+                seq,
+            },
+        );
+        (merged_target, seq)
+    }
+
+    /// Cancel any superseded held or pending-sync delete covered by a newer
+    /// `Effect::ReplicaPublished` at `index`. Returns `true` if a pending
+    /// replacement sync was cancelled.
+    fn cancel_on_publish(&mut self, store: StoreId, key: ObjectKey, index: u64) -> bool {
+        if self
+            .held
+            .get(&(store, key))
+            .is_some_and(|h| h.index <= index)
+        {
+            self.held.remove(&(store, key));
+        }
+        if self
+            .pending_sync
+            .get(&(store, key))
+            .is_some_and(|p| p.index <= index)
+        {
+            self.pending_sync.remove(&(store, key));
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ObjOp {
     /// Remove a fenced object (invalidated replica or dead working object)
-    /// from one of this host's stores.
-    Delete {
-        store: StoreId,
-        key: ObjectKey,
-        sync_before: Option<ObjectKey>,
-    },
+    /// from one of this host's stores. Any required replacement object fsync
+    /// has already completed on `sync_shards` (#1626).
+    Delete { store: StoreId, key: ObjectKey },
     /// Make the owner's working object exist: clone/convert `from` or start
     /// empty. `index` is the Raft log index that granted ownership.
     Prepare {
@@ -135,6 +278,23 @@ enum ObjOp {
     },
     /// Barrier acknowledged once every earlier operation on this shard has
     /// finished executing.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Debug)]
+enum SyncOp {
+    /// Ensure `target` (and its shard directory) is durable on `store` before
+    /// submitting `ObjOp::Delete { store, key }` to `shards` (#1626). `seq`
+    /// identifies the active [`PendingSyncDelete`] entry in `delete_gate`.
+    SyncAndDelete {
+        store: StoreId,
+        key: ObjectKey,
+        target: ObjectKey,
+        seq: u64,
+    },
+    /// Barrier acknowledged once every earlier sync operation on this sync
+    /// shard has finished executing (and submitted any resulting
+    /// `ObjOp::Delete`).
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -258,6 +418,9 @@ pub struct DataNode {
     pub(crate) store: Arc<ObjectStore>,
     pub(crate) meta: OnceLock<Arc<MetaNode>>,
     shards: Vec<mpsc::UnboundedSender<ObjOp>>,
+    /// Dedicated pre-delete replacement sync queues off the 8 hot object-op
+    /// shards (#1626).
+    sync_shards: Vec<mpsc::UnboundedSender<SyncOp>>,
     /// Object operations share it. A scan of the store has it alone, so one
     /// scan at a time, and none next to an operation.
     work: Arc<RwLock<()>>,
@@ -274,6 +437,10 @@ pub struct DataNode {
     /// name, on its blocking thread, before it reads anything.
     #[cfg(debug_assertions)]
     pub before_walk: Mutex<Option<(&'static str, nest_store::Hook)>>,
+    /// Tests: run on a pre-delete sync worker's blocking thread right before
+    /// `sync_replacement_before_delete` executes (#1626).
+    #[cfg(debug_assertions)]
+    pub before_pre_delete_sync: nest_store::Hook,
     /// Tests: how many of the next `try_writing` fail.
     #[cfg(debug_assertions)]
     pub failing_reads: AtomicU64,
@@ -283,10 +450,9 @@ pub struct DataNode {
     pub(crate) st: Mutex<State>,
     /// Who is at which unlisted object.
     pub(crate) claims: Arc<Claims>,
-    /// Invalidated local/archive objects held on disk until a majority of
-    /// voters has durably persisted `meta.sqlite` through their invalidating
-    /// Raft log index (#1603).
-    held_deletes: Mutex<HashMap<(StoreId, ObjectKey), HeldDelete>>,
+    /// Invalidated local/archive objects gated on voter metadata durability
+    /// (#1603) or off-shard pre-delete replacement sync (#1626).
+    delete_gate: Mutex<DeleteGate>,
     /// Per-object log rate limiter for persistent `sync_replacement_before_delete`
     /// retries (#1603 R4).
     sync_fault_log: Mutex<FaultLogLimiter>,
@@ -402,12 +568,20 @@ impl DataNode {
             senders.push(tx);
             receivers.push(rx);
         }
+        let mut sync_senders = Vec::with_capacity(SYNC_SHARDS);
+        let mut sync_receivers = Vec::with_capacity(SYNC_SHARDS);
+        for _ in 0..SYNC_SHARDS {
+            let (tx, rx) = mpsc::unbounded_channel();
+            sync_senders.push(tx);
+            sync_receivers.push(rx);
+        }
         let d = Arc::new_cyclic(|weak| DataNode {
             weak: weak.clone(),
             id,
             store,
             meta: OnceLock::new(),
             shards: senders,
+            sync_shards: sync_senders,
             work: work.clone(),
             starting: Mutex::new(Some(starting)),
             #[cfg(debug_assertions)]
@@ -417,12 +591,14 @@ impl DataNode {
             #[cfg(debug_assertions)]
             before_walk: Default::default(),
             #[cfg(debug_assertions)]
+            before_pre_delete_sync: Default::default(),
+            #[cfg(debug_assertions)]
             failing_reads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             failing_list: Mutex::new(None),
             st: Mutex::new(State::default()),
             claims: Arc::default(),
-            held_deletes: Mutex::new(HashMap::new()),
+            delete_gate: Mutex::new(DeleteGate::default()),
             sync_fault_log: Mutex::new(FaultLogLimiter::default()),
             held_notify: Arc::new(Notify::new()),
             ready_notify: Notify::new(),
@@ -448,6 +624,9 @@ impl DataNode {
         });
         for rx in receivers {
             tokio::spawn(worker(Arc::downgrade(&d), rx, work.clone()));
+        }
+        for rx in sync_receivers {
+            tokio::spawn(sync_worker(Arc::downgrade(&d), rx));
         }
         let h: Arc<dyn EffectHandler> = Arc::new(Handler(Arc::downgrade(&d)));
         (d, h)
@@ -1021,6 +1200,10 @@ impl DataNode {
         &self.shards[(file.0 as usize) % SHARDS]
     }
 
+    fn sync_shard(&self, file: FileId) -> &mpsc::UnboundedSender<SyncOp> {
+        &self.sync_shards[(file.0 as usize) % SYNC_SHARDS]
+    }
+
     fn submit(&self, op: ObjOp) {
         let file = match &op {
             ObjOp::Delete { key: k, .. } | ObjOp::Prepare { key: k, .. } => k.file,
@@ -1029,17 +1212,66 @@ impl DataNode {
         let _ = self.shard(file).send(op);
     }
 
+    fn submit_sync(&self, op: SyncOp) {
+        let file = match &op {
+            SyncOp::SyncAndDelete { key, .. } => key.file,
+            SyncOp::Flush(_) => unreachable!("Flush is sent directly to each sync shard"),
+        };
+        let _ = self.sync_shard(file).send(op);
+    }
+
+    fn enqueue_sync_delete_locked(
+        &self,
+        gate: &mut DeleteGate,
+        store: StoreId,
+        key: ObjectKey,
+        index: u64,
+        target: ObjectKey,
+    ) {
+        let (target, seq) = gate.begin_sync(store, key, index, target);
+        self.submit_sync(SyncOp::SyncAndDelete {
+            store,
+            key,
+            target,
+            seq,
+        });
+    }
+
+    fn is_sync_seq_active(&self, store: StoreId, key: ObjectKey, seq: u64) -> bool {
+        self.delete_gate
+            .lock()
+            .pending_sync
+            .get(&(store, key))
+            .is_some_and(|p| p.seq == seq)
+    }
+
     /// Wait until every `ObjOp` already queued on local object-operation
-    /// shards — including any checkpoint-gated held deletes (#1603) — has been
-    /// durably released and finished executing.
+    /// shards — including any checkpoint-gated held deletes (#1603) and any
+    /// off-shard pre-delete replacement syncs (#1626) — has been durably
+    /// released and finished executing.
     ///
-    /// Does not cover delayed retries re-enqueued via `submit_later` (such as
-    /// an `ObjOp::Delete` that hit `Removal::Claimed`), which fails safe for
-    /// callers like `hfimport --move` by leaving the source entry aside if a
-    /// later unlink advances `st_ctime`.
+    /// Does not cover delayed retries re-enqueued via `submit_later` or
+    /// `submit_sync_later` (such as an `ObjOp::Delete` that hit
+    /// `Removal::Claimed` or a replacement sync awaiting retry), which fails
+    /// safe for callers like `hfimport --move` by leaving the source entry
+    /// aside if a later unlink advances `st_ctime`.
     pub async fn drain_ops(&self) {
         self.flush_shards().await;
         self.flush_held_deletes().await;
+        self.flush_shards().await;
+    }
+
+    /// Wait for already-dispatched object ops and off-shard pre-delete
+    /// replacement syncs (plus any resulting `ObjOp::Delete` ops) without
+    /// issuing cluster metadata sync RPCs or releasing deletes still waiting
+    /// on voter majority durability.
+    ///
+    /// Used on orderly shutdown so in-flight pre-delete syncs and follow-up
+    /// unlinks finish cleanly before writing the clean-shutdown marker, while
+    /// still-held deletes remain intact on disk.
+    pub async fn drain_in_flight(&self) {
+        self.flush_shards().await;
+        self.flush_sync_shards().await;
         self.flush_shards().await;
     }
 
@@ -1048,6 +1280,19 @@ impl DataNode {
         for shard in &self.shards {
             let (tx, rx) = tokio::sync::oneshot::channel();
             if shard.send(ObjOp::Flush(tx)).is_ok() {
+                rxs.push(rx);
+            }
+        }
+        for rx in rxs {
+            let _ = rx.await;
+        }
+    }
+
+    async fn flush_sync_shards(&self) {
+        let mut rxs = Vec::with_capacity(self.sync_shards.len());
+        for shard in &self.sync_shards {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if shard.send(SyncOp::Flush(tx)).is_ok() {
                 rxs.push(rx);
             }
         }
@@ -1066,22 +1311,34 @@ impl DataNode {
                 .is_some_and(|m| m.cluster_durable_meta_index() >= index)
     }
 
+    /// Why `(store, key)` is currently gated from unlinking on disk, if at all.
+    pub(crate) fn delete_hold(&self, store: StoreId, key: ObjectKey) -> Option<DeleteHold> {
+        self.delete_gate.lock().hold_state(store, key)
+    }
+
     /// True if `(store, key)` is currently held on disk waiting for durable
-    /// metadata to cover its invalidating commit (#1603).
+    /// metadata (#1603) or an off-shard replacement object fsync (#1626).
     pub(crate) fn is_delete_held(&self, store: StoreId, key: ObjectKey) -> bool {
-        self.held_deletes.lock().contains_key(&(store, key))
+        self.delete_hold(store, key).is_some()
     }
 
     /// True if any object deletes are currently held waiting for durable
-    /// metadata (#1603).
+    /// metadata (#1603) or an off-shard replacement object fsync (#1626).
     pub fn has_held_deletes(&self) -> bool {
-        !self.held_deletes.lock().is_empty()
+        !self.delete_gate.lock().is_empty()
     }
 
-    /// Number of object deletes currently held waiting for durable metadata
-    /// (for tests and diagnostics).
+    /// Number of distinct object deletes currently held waiting for durable
+    /// metadata or off-shard pre-delete replacement sync (for tests and
+    /// diagnostics).
     pub fn held_delete_count(&self) -> usize {
-        self.held_deletes.lock().len()
+        self.delete_gate.lock().distinct_len()
+    }
+
+    /// Number of object deletes currently waiting on the off-shard pre-delete
+    /// replacement sync queue (#1626; for tests and diagnostics).
+    pub fn pending_sync_delete_count(&self) -> usize {
+        self.delete_gate.lock().pending_sync.len()
     }
 
     /// Fence `(store, key)` immediately and either dispatch its unlink now (if
@@ -1092,7 +1349,8 @@ impl DataNode {
     }
 
     /// Same as [`Self::enqueue_delete`], also ensuring `sync_before` (and its
-    /// parent shard directory) is fsynced on `store` before `key` is unlinked.
+    /// parent shard directory) is fsynced on `store` off the 8 object-op
+    /// shards before `key` is unlinked (#1603, #1626).
     fn enqueue_delete_with_sync(
         &self,
         store: StoreId,
@@ -1105,24 +1363,12 @@ impl DataNode {
             self.st.lock().fenced.insert((store, key));
         }
         if self.is_meta_durable(index) {
-            self.dispatch_delete(store, key, archive, sync_before);
+            self.dispatch_delete(store, key, index, archive, sync_before);
             return;
         }
-        let mut held = self.held_deletes.lock();
-        held.entry((store, key))
-            .and_modify(|h| {
-                h.index = h.index.max(index);
-                h.archive = archive;
-                if sync_before.is_some() {
-                    h.sync_before = sync_before;
-                }
-            })
-            .or_insert(HeldDelete {
-                index,
-                archive,
-                sync_before,
-            });
-        drop(held);
+        let mut gate = self.delete_gate.lock();
+        gate.insert_held(store, key, index, archive, sync_before);
+        drop(gate);
         self.held_notify.notify_one();
     }
 
@@ -1130,17 +1376,17 @@ impl DataNode {
         &self,
         store: StoreId,
         key: ObjectKey,
+        index: u64,
         archive: bool,
         sync_before: Option<ObjectKey>,
     ) {
         if archive {
             self.spawn_archive_delete(store, key);
+        } else if let Some(target) = sync_before {
+            let mut gate = self.delete_gate.lock();
+            self.enqueue_sync_delete_locked(&mut gate, store, key, index, target);
         } else {
-            self.submit(ObjOp::Delete {
-                store,
-                key,
-                sync_before,
-            });
+            self.submit(ObjOp::Delete { store, key });
         }
     }
 
@@ -1179,14 +1425,15 @@ impl DataNode {
             .meta
             .get()
             .map_or(0, |m| m.cluster_durable_meta_index());
-        let mut held = self.held_deletes.lock();
-        let ready_keys: Vec<(StoreId, ObjectKey)> = held
+        let mut gate = self.delete_gate.lock();
+        let ready_keys: Vec<(StoreId, ObjectKey)> = gate
+            .held
             .iter()
             .filter_map(|(&k, h)| (h.index <= durable).then_some(k))
             .collect();
         let mut ready = Vec::with_capacity(ready_keys.len());
         for k in ready_keys {
-            if let Some(h) = held.remove(&k) {
+            if let Some(h) = gate.held.remove(&k) {
                 ready.push((k.0, k.1, h));
             }
         }
@@ -1199,19 +1446,20 @@ impl DataNode {
         for (store, key, h) in ready {
             if h.archive {
                 archive_ops.push((store, key));
+            } else if let Some(target) = h.sync_before {
+                // Move into `pending_sync` and enqueue onto the unbounded sync
+                // channel while still holding `delete_gate` so a concurrent
+                // `drain_ops()` cannot see `held` empty and flush sync shards
+                // before the pre-delete sync is queued.
+                self.enqueue_sync_delete_locked(&mut gate, store, key, h.index, target);
             } else {
                 // Enqueue onto the unbounded shard channel while still holding
-                // `held_deletes` so a concurrent `drain_ops()` cannot see
-                // `held_deletes` empty and flush shards before the delete is
-                // queued.
-                self.submit(ObjOp::Delete {
-                    store,
-                    key,
-                    sync_before: h.sync_before,
-                });
+                // `delete_gate` so a concurrent `drain_ops()` cannot see
+                // `held` empty and flush shards before the delete is queued.
+                self.submit(ObjOp::Delete { store, key });
             }
         }
-        drop(held);
+        drop(gate);
         for (store, key) in archive_ops {
             self.spawn_archive_delete(store, key);
         }
@@ -1219,39 +1467,41 @@ impl DataNode {
     }
 
     fn held_index_bounds(&self) -> Option<(u64, u64)> {
-        let held = self.held_deletes.lock();
+        let gate = self.delete_gate.lock();
         let mut min_idx = u64::MAX;
         let mut max_idx = 0u64;
-        for h in held.values() {
+        for h in gate.held.values() {
             min_idx = min_idx.min(h.index);
             max_idx = max_idx.max(h.index);
         }
-        (!held.is_empty()).then_some((min_idx, max_idx))
+        (!gate.held.is_empty()).then_some((min_idx, max_idx))
     }
 
-    /// Ensure any currently held object deletes become durably covered and are
-    /// dispatched to shard workers (used by `drain_ops()`, space-pressure
-    /// reclamation on `ENOSPC`, and `Claim::look` before reusing a held key).
-    /// Returns the number of held deletes released.
+    /// Ensure any currently held object deletes become durably covered, wait
+    /// for off-shard pre-delete replacement syncs to finish, and dispatch the
+    /// resulting unlinks to shard workers (used by `drain_ops()`,
+    /// space-pressure reclamation on `ENOSPC`, and `Claim::look` before
+    /// reusing a held key). Returns the number of held deletes released.
     pub async fn flush_held_deletes(&self) -> usize {
         let mut released = self.release_ready_held_deletes();
-        let Some((_, max_idx)) = self.held_index_bounds() else {
-            return released;
-        };
-        let Some(meta) = self.meta.get() else {
-            return released;
-        };
-        // First check if voters have already checkpointed/synced past `max_idx`
-        // (zero fsyncs).
-        if meta.refresh_cluster_durable_meta(max_idx).await < max_idx {
-            // Still undurable: run one majority `Sync` barrier so we never
-            // unlink ahead of durable metadata, failing safe without blocking
-            // if quorum is unavailable.
-            if let Err(e) = meta.sync_barrier().await {
-                tracing::debug!(error = %e, "flush_held_deletes: sync_barrier failed; keeping deletes held");
+        if let Some((_, max_idx)) = self.held_index_bounds()
+            && let Some(meta) = self.meta.get()
+        {
+            // First check if voters have already checkpointed/synced past
+            // `max_idx` (zero fsyncs).
+            if meta.refresh_cluster_durable_meta(max_idx).await < max_idx {
+                // Still undurable: run one majority `Sync` barrier so we never
+                // unlink ahead of durable metadata, failing safe without
+                // blocking if quorum is unavailable.
+                if let Err(e) = meta.sync_barrier().await {
+                    tracing::debug!(error = %e, "flush_held_deletes: sync_barrier failed; keeping deletes held");
+                }
             }
+            released += self.release_ready_held_deletes();
         }
-        released += self.release_ready_held_deletes();
+        // Drain off-shard pre-delete replacement syncs so every sync that
+        // succeeded has submitted its follow-up `ObjOp::Delete` to `shards`.
+        self.flush_sync_shards().await;
         released
     }
 
@@ -1283,35 +1533,88 @@ impl DataNode {
                     }
                     drop(d);
                     tokio::select! {
-                        _ = notified => continue,
+                        biased;
                         _ = stop.wait_for(|s| *s) => return,
+                        _ = notified => continue,
                     }
                 };
-                let durable = meta.refresh_cluster_durable_meta(min_idx).await;
+                drop(d);
+                let durable = tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => return,
+                    durable = meta.refresh_cluster_durable_meta(min_idx) => durable,
+                };
+                if *stop.borrow() {
+                    return;
+                }
                 if durable >= min_idx {
-                    d.release_ready_held_deletes();
+                    if let Some(d) = weak.upgrade() {
+                        d.release_ready_held_deletes();
+                    }
                     continue;
                 }
                 let poll = (meta.voter_checkpoint_interval() / 4)
                     .min(std::time::Duration::from_secs(1))
                     .max(std::time::Duration::from_millis(50));
-                drop(d);
                 tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => return,
                     _ = local_rx.changed() => {}
                     _ = cluster_rx.changed() => {}
                     _ = tokio::time::sleep(poll) => {}
-                    _ = stop.wait_for(|s| *s) => return,
                 }
             }
         });
     }
 
     fn submit_later(&self, op: ObjOp) {
+        if *self.stopping.borrow() {
+            return;
+        }
         let weak = self.weak.clone();
+        let mut stop = self.stopping.subscribe();
         tokio::spawn(async move {
-            tokio::time::sleep(CLAIMED_RETRY).await;
-            if let Some(d) = weak.upgrade() {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                _ = tokio::time::sleep(CLAIMED_RETRY) => {}
+            }
+            if let Some(d) = weak.upgrade()
+                && !*d.stopping.borrow()
+            {
                 d.submit(op);
+            }
+        });
+    }
+
+    fn submit_sync_later(&self, store: StoreId, key: ObjectKey, target: ObjectKey, seq: u64) {
+        if *self.stopping.borrow() {
+            return;
+        }
+        let weak = self.weak.clone();
+        let mut stop = self.stopping.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                _ = tokio::time::sleep(CLAIMED_RETRY) => {}
+            }
+            if let Some(d) = weak.upgrade()
+                && !*d.stopping.borrow()
+            {
+                let gate = d.delete_gate.lock();
+                if gate
+                    .pending_sync
+                    .get(&(store, key))
+                    .is_some_and(|p| p.seq == seq)
+                {
+                    d.submit_sync(SyncOp::SyncAndDelete {
+                        store,
+                        key,
+                        target,
+                        seq,
+                    });
+                }
             }
         });
     }
@@ -1403,15 +1706,17 @@ impl DataNode {
                 store,
             } => {
                 // Re-published after an earlier invalidation: cancel any
-                // superseded held delete and unconditionally clear the fence
-                // immediately so the freshly published copy can serve even if
-                // an earlier `ObjOp::Delete` is still queued on a shard.
+                // superseded held or pre-delete-syncing delete and
+                // unconditionally clear the fence immediately so the freshly
+                // published copy can serve even if an earlier `ObjOp::Delete`
+                // is still queued on a shard.
                 let key = ObjectKey::new(*file, *generation);
-                {
-                    let mut held = self.held_deletes.lock();
-                    if held.get(&(*store, key)).is_some_and(|h| h.index <= index) {
-                        held.remove(&(*store, key));
-                    }
+                let cancelled_sync = self
+                    .delete_gate
+                    .lock()
+                    .cancel_on_publish(*store, key, index);
+                if cancelled_sync {
+                    self.sync_fault_log.lock().clear(*store, key);
                 }
                 self.st.lock().fenced.remove(&(*store, key));
             }
@@ -1534,89 +1839,131 @@ impl DataNode {
         }
     }
 
+    /// Run one off-shard pre-delete replacement sync (#1626). Only after
+    /// `target` (and its shard directory) is durable on disk does this submit
+    /// `ObjOp::Delete { store, key }` to the object-op shard queue.
+    fn run_pre_delete_sync(&self, store: StoreId, key: ObjectKey, target: ObjectKey, seq: u64) {
+        if !self.is_sync_seq_active(store, key, seq) {
+            return;
+        }
+        let Some(st) = self.store_for(store) else {
+            // An unmounted disk: its startup reconciliation removes the object
+            // once it is back (nothing lists it).
+            tracing::warn!(?key, %store, "disk not usable; deleting the copy later");
+            let mut gate = self.delete_gate.lock();
+            if gate
+                .pending_sync
+                .get(&(store, key))
+                .is_some_and(|p| p.seq == seq)
+            {
+                gate.pending_sync.remove(&(store, key));
+                let still_held = gate.held.contains_key(&(store, key));
+                drop(gate);
+                self.sync_fault_log.lock().clear(store, key);
+                if !still_held {
+                    self.st.lock().fenced.remove(&(store, key));
+                }
+            }
+            return;
+        };
+        #[cfg(debug_assertions)]
+        {
+            let hook = self.before_pre_delete_sync.0.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        match self.sync_replacement_before_delete(store, &st, target) {
+            Ok(true) => {
+                let mut gate = self.delete_gate.lock();
+                if gate
+                    .pending_sync
+                    .get(&(store, key))
+                    .is_some_and(|p| p.seq == seq)
+                {
+                    gate.pending_sync.remove(&(store, key));
+                    // Enqueue onto the unbounded shard channel while still
+                    // holding `delete_gate` so a concurrent `drain_ops()` /
+                    // `drain_in_flight()` cannot see `pending_sync` empty and
+                    // flush `shards` before the delete is queued (unless a
+                    // newer `held` entry still gates deletion on durable
+                    // metadata).
+                    if !gate.held.contains_key(&(store, key)) {
+                        self.submit(ObjOp::Delete { store, key });
+                    }
+                    drop(gate);
+                    if let Some(suppressed) = self.sync_fault_log.lock().clear(store, key) {
+                        tracing::info!(
+                            ?key,
+                            ?target,
+                            %store,
+                            suppressed,
+                            "syncing replacement object before delete recovered"
+                        );
+                    }
+                }
+            }
+            Ok(false) => {
+                if !self.is_sync_seq_active(store, key, seq) {
+                    return;
+                }
+                if let Some(suppressed) =
+                    self.sync_fault_log
+                        .lock()
+                        .record(store, key, SyncFaultKind::Missing)
+                {
+                    tracing::warn!(
+                        ?key,
+                        ?target,
+                        %store,
+                        suppressed,
+                        "replacement object missing while still referenced; keeping superseded object on disk and retrying"
+                    );
+                }
+                self.submit_sync_later(store, key, target, seq);
+            }
+            Err(e) => {
+                if !self.is_sync_seq_active(store, key, seq) {
+                    return;
+                }
+                if let Some(suppressed) =
+                    self.sync_fault_log
+                        .lock()
+                        .record(store, key, SyncFaultKind::Io)
+                {
+                    tracing::error!(
+                        ?key,
+                        ?target,
+                        %store,
+                        error = %e,
+                        suppressed,
+                        "syncing replacement object before delete failed; keeping superseded object on disk and retrying"
+                    );
+                }
+                self.submit_sync_later(store, key, target, seq);
+            }
+        }
+    }
+
     /// Run one object operation. Idempotent: reconciliation and replayed
     /// effects may repeat work.
     fn run_op(&self, op: ObjOp) -> RunOutcome {
         match op {
-            ObjOp::Delete {
-                store,
-                key,
-                sync_before,
-            } => {
+            ObjOp::Delete { store, key } => {
                 let Some(st) = self.store_for(store) else {
                     // An unmounted disk: its startup reconciliation removes
                     // the object once it is back (nothing lists it).
                     tracing::warn!(?key, %store, "disk not usable; deleting the copy later");
                     self.sync_fault_log.lock().clear(store, key);
-                    self.st.lock().fenced.remove(&(store, key));
+                    if !self.is_delete_held(store, key) {
+                        self.st.lock().fenced.remove(&(store, key));
+                    }
                     return RunOutcome::Done;
                 };
-                if let Some(target) = sync_before {
-                    match self.sync_replacement_before_delete(store, &st, target) {
-                        Ok(true) => {
-                            if let Some(suppressed) = self.sync_fault_log.lock().clear(store, key) {
-                                tracing::info!(
-                                    ?key,
-                                    ?target,
-                                    %store,
-                                    suppressed,
-                                    "syncing replacement object before delete recovered"
-                                );
-                            }
-                        }
-                        Ok(false) => {
-                            if let Some(suppressed) = self.sync_fault_log.lock().record(
-                                store,
-                                key,
-                                SyncFaultKind::Missing,
-                            ) {
-                                tracing::warn!(
-                                    ?key,
-                                    ?target,
-                                    %store,
-                                    suppressed,
-                                    "replacement object missing while still referenced; keeping superseded object on disk and retrying"
-                                );
-                            }
-                            self.submit_later(ObjOp::Delete {
-                                store,
-                                key,
-                                sync_before: Some(target),
-                            });
-                            return RunOutcome::Done;
-                        }
-                        Err(e) => {
-                            if let Some(suppressed) =
-                                self.sync_fault_log
-                                    .lock()
-                                    .record(store, key, SyncFaultKind::Io)
-                            {
-                                tracing::error!(
-                                    ?key,
-                                    ?target,
-                                    %store,
-                                    error = %e,
-                                    suppressed,
-                                    "syncing replacement object before delete failed; keeping superseded object on disk and retrying"
-                                );
-                            }
-                            self.submit_later(ObjOp::Delete {
-                                store,
-                                key,
-                                sync_before: Some(target),
-                            });
-                            return RunOutcome::Done;
-                        }
-                    }
-                }
                 match self.remove_unlisted(store, &st, key) {
                     // Somebody is putting this copy here again, or was as
                     // it was invalidated: look again when they are done.
-                    Ok(Removal::Claimed) => self.submit_later(ObjOp::Delete {
-                        store,
-                        key,
-                        sync_before: None,
-                    }),
+                    Ok(Removal::Claimed) => self.submit_later(ObjOp::Delete { store, key }),
                     Ok(Removal::Kept) => {
                         if !self.is_delete_held(store, key) {
                             self.st.lock().fenced.remove(&(store, key));
@@ -1624,7 +1971,9 @@ impl DataNode {
                     }
                     Ok(Removal::Removed) => {
                         self.deletions.fetch_add(1, Ordering::Relaxed);
-                        self.st.lock().fenced.remove(&(store, key));
+                        if !self.is_delete_held(store, key) {
+                            self.st.lock().fenced.remove(&(store, key));
+                        }
                     }
                     // Stays fenced; startup reconciliation retries.
                     Err(e) => {
@@ -2368,12 +2717,25 @@ async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work:
         if let RunOutcome::NeedDurableBeforeRekey { key, from, index } = outcome {
             // Sync metadata durably BEFORE rekeying `from -> key` in place
             // without holding `work`, so reconciliation can never deadlock.
+            if *node.stopping.borrow() {
+                continue;
+            }
+            let mut stop = node.stopping.subscribe();
             let synced = if let Some(meta) = node.meta.get() {
-                meta.refresh_cluster_durable_meta(index).await >= index
-                    || meta.sync_barrier().await.is_ok()
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => false,
+                    res = async {
+                        meta.refresh_cluster_durable_meta(index).await >= index
+                            || meta.sync_barrier().await.is_ok()
+                    } => res,
+                }
             } else {
                 false
             };
+            if *node.stopping.borrow() {
+                continue;
+            }
             if synced {
                 let turn = work.clone().read_owned().await;
                 let node3 = node.clone();
@@ -2403,11 +2765,38 @@ async fn worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<ObjOp>, work:
     }
 }
 
+async fn sync_worker(d: Weak<DataNode>, mut rx: mpsc::UnboundedReceiver<SyncOp>) {
+    while let Some(op) = rx.recv().await {
+        match op {
+            SyncOp::Flush(tx) => {
+                let _ = tx.send(());
+            }
+            SyncOp::SyncAndDelete {
+                store,
+                key,
+                target,
+                seq,
+            } => {
+                let Some(node) = d.upgrade() else { return };
+                let node2 = node.clone();
+                if tokio::task::spawn_blocking(move || {
+                    node2.run_pre_delete_sync(store, key, target, seq);
+                })
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CLAIMED_RETRY, FaultLogLimiter, REWRITE_COPY_THRESHOLD, SYNC_RETRY_LOG_INTERVAL,
-        SyncFaultKind, gone, pick_by_room,
+        CLAIMED_RETRY, DeleteGate, DeleteHold, FaultLogLimiter, REWRITE_COPY_THRESHOLD,
+        SYNC_RETRY_LOG_INTERVAL, SyncFaultKind, gone, pick_by_room,
     };
     use nest_store::ObjectKey;
     use nest_types::{FileId, Generation, NewFiles, StoreId};
@@ -2416,6 +2805,71 @@ mod tests {
     #[test]
     fn rewrite_copy_threshold_is_4_mib() {
         assert_eq!(REWRITE_COPY_THRESHOLD, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn delete_gate_tracks_held_and_pending_sync_atomically() {
+        let mut gate = DeleteGate::default();
+        let store = StoreId(1);
+        let k1 = ObjectKey::new(FileId(42), Generation(1));
+        let k2 = ObjectKey::new(FileId(42), Generation(2));
+        let k3 = ObjectKey::new(FileId(42), Generation(3));
+        let other = ObjectKey::new(FileId(43), Generation(1));
+
+        assert!(gate.is_empty());
+        assert_eq!(gate.distinct_len(), 0);
+        assert_eq!(gate.hold_state(store, k1), None);
+
+        // Held delete preserves highest index and highest replacement target generation.
+        gate.insert_held(store, k1, 10, false, Some(k3));
+        gate.insert_held(store, k1, 8, false, Some(k2));
+        assert_eq!(gate.hold_state(store, k1), Some(DeleteHold::Meta));
+        assert_eq!(gate.distinct_len(), 1);
+        assert_eq!(gate.held[&(store, k1)].index, 10);
+        assert_eq!(gate.held[&(store, k1)].sync_before, Some(k3));
+
+        // Moving to pending_sync allocates monotonic seq and never downgrades target/index.
+        let (t1, seq1) = gate.begin_sync(store, k1, 10, k3);
+        assert_eq!(t1, k3);
+        // While present in BOTH `held` and `pending_sync`, `distinct_len` does not double-count
+        // and `hold_state` reports `Meta` first.
+        assert_eq!(gate.distinct_len(), 1);
+        assert_eq!(gate.hold_state(store, k1), Some(DeleteHold::Meta));
+
+        gate.held.remove(&(store, k1));
+        assert_eq!(
+            gate.hold_state(store, k1),
+            Some(DeleteHold::ReplacementSync)
+        );
+        assert_eq!(gate.distinct_len(), 1);
+
+        // A second `begin_sync` supersedes `seq1` while keeping the higher target/index.
+        let (t2, seq2) = gate.begin_sync(store, k1, 9, k2);
+        assert_eq!(t2, k3);
+        assert_ne!(seq2, seq1);
+        assert_eq!(gate.pending_sync[&(store, k1)].index, 10);
+        assert_eq!(gate.pending_sync[&(store, k1)].seq, seq2);
+
+        // Separate key counted independently.
+        gate.insert_held(store, other, 20, false, None);
+        assert_eq!(gate.distinct_len(), 2);
+
+        // Stale ReplicaPublished (index < 10) must NOT cancel `k1`.
+        assert!(!gate.cancel_on_publish(store, k1, 9));
+        assert_eq!(
+            gate.hold_state(store, k1),
+            Some(DeleteHold::ReplacementSync)
+        );
+
+        // Covering ReplicaPublished (index >= 10) cancels `k1`'s pending sync.
+        assert!(gate.cancel_on_publish(store, k1, 10));
+        assert_eq!(gate.hold_state(store, k1), None);
+        assert_eq!(gate.distinct_len(), 1);
+
+        // Cancelling `other`'s held delete returns false (not a pending sync) and empties gate.
+        assert!(!gate.cancel_on_publish(store, other, 20));
+        assert!(gate.is_empty());
+        assert_eq!(gate.distinct_len(), 0);
     }
 
     #[test]

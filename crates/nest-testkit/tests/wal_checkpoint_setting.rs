@@ -4685,6 +4685,733 @@ async fn sync_replacement_failure_retries_and_deletes_old_generation_when_cleare
     }
 }
 
+/// Regression test for #1626:
+/// A stalled pre-delete replacement `fsync` runs off the 8 hot object-write
+/// shard queues:
+/// 1. New file writes (`ObjOp::Prepare`) and plain deletes (`sync_before: None`)
+///    landing on the EXACT SAME object shard (`file.0 % 8`) complete immediately
+///    without waiting for the stalled replacement sync.
+/// 2. `reconcile()` runs without blocking and keeps the superseded generation
+///    intact while its replacement sync is in flight.
+/// 3. `drain_ops()` waits for the stalled pre-delete sync AND its follow-up
+///    `ObjOp::Delete`, and the replacement object + shard dir are proven
+///    durable strictly BEFORE the superseded generation is unlinked.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pre_delete_replacement_sync_runs_off_object_shards_without_blocking_same_shard_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let file_a = write_stable_file(&c, 1, "sync-stalled-a.bin", &[0x11u8; 64 << 10]).await;
+    let k_a1 = ObjectKey::new(file_a, c.attr(1, file_a).unwrap().generation);
+    let k_a2 = ObjectKey::new(file_a, Generation(k_a1.generation.0 + 1));
+    let target_shard = file_a.0 % 8;
+
+    // Also pre-create a separate file `file_c` on the EXACT same object shard
+    // so we can test plain `ObjOp::Delete` (sync_before == None) on the same
+    // shard while `file_a`'s replacement sync is stalled.
+    let mut seq = 0u64;
+    let file_c = loop {
+        seq += 1;
+        let name = format!("plain-del-probe-{seq}.bin");
+        let f = write_stable_file(&c, 1, &name, b"plain-delete-same-shard").await;
+        if f.0 % 8 == target_shard {
+            break (f, name);
+        }
+    };
+    let k_c = ObjectKey::new(file_c.0, c.attr(1, file_c.0).unwrap().generation);
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let s1 = StoreHookGuard::register(store1.root());
+    s1.reset();
+
+    // Non-truncating rewrite of `file_a`: creates `k_a2` without inline fsync
+    // and holds `k_a1` with `sync_before = Some(k_a2)`.
+    let (fh_a, _) = c.node(1).vfs.open(file_a, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_a, 0, vec![0x22u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh_a, None).await;
+    c.eventually("file_a rewritten and stable", Duration::from_secs(5), |c| {
+        c.attr(1, file_a)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_a2.generation)
+    })
+    .await;
+    assert!(store1.exists(k_a1) && store1.exists(k_a2));
+
+    // Deterministically stall `file_a`'s off-shard pre-delete replacement sync.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("pre-delete sync worker must enter before_pre_delete_sync hook")
+        .unwrap();
+
+    assert!(
+        store1.exists(k_a1),
+        "superseded generation k_a1 must remain intact while pre-delete sync is stalled"
+    );
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 1);
+    assert!(c.node(1).data.has_held_deletes());
+
+    // 1. `reconcile()` must not block behind the stalled sync and must NOT
+    //    prematurely delete `k_a1`.
+    tokio::time::timeout(Duration::from_secs(3), c.node(1).data.reconcile())
+        .await
+        .expect("reconcile must not block on stalled pre-delete sync")
+        .unwrap();
+    assert!(
+        store1.exists(k_a1) && c.node(1).data.pending_sync_delete_count() == 1,
+        "reconcile must keep k_a1 intact while its pre-delete sync is pending"
+    );
+
+    // 2. New file writes landing on the EXACT SAME object shard (`file_b.0 % 8 == file_a.0 % 8`)
+    //    must complete immediately while `file_a`'s replacement sync is stalled!
+    let file_b = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            seq += 1;
+            let name = format!("same-shard-write-{seq}.bin");
+            let payload = format!("fresh-write-on-shard-{target_shard}-{seq}").into_bytes();
+            let f = write_stable_file(&c, 1, &name, &payload).await;
+            if f.0 % 8 == target_shard {
+                break (f, payload);
+            }
+        }
+    })
+    .await
+    .expect("same-shard file creation/write must not wait for stalled pre-delete sync");
+    assert_eq!(read_all_file(&c, 1, file_b.0).await, file_b.1);
+
+    // 3. Plain delete (`sync_before == None`) on the EXACT SAME object shard
+    //    also completes immediately without waiting for `file_a`'s stalled sync.
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, file_c.1.as_bytes())
+        .await
+        .unwrap();
+    c.eventually(
+        "file_c removed in metadata after unlink orphan release",
+        Duration::from_secs(5),
+        |c| c.attr(1, file_c.0).is_none(),
+    )
+    .await;
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    c.eventually(
+        "same-shard plain delete completes while replacement sync is stalled",
+        Duration::from_secs(5),
+        |c| !c.node(1).data.store().exists(k_c),
+    )
+    .await;
+    assert!(
+        store1.exists(k_a1),
+        "k_a1 must still be intact while its own pre-delete sync is stalled"
+    );
+
+    // 4. `drain_ops()` MUST wait until the in-flight pre-delete sync AND its
+    //    resulting `ObjOp::Delete` finish, and `k_a2` + shard dir MUST already
+    //    be durable at the moment `k_a1` is about to be unlinked.
+    let delete_checked = Arc::new(AtomicBool::new(false));
+    let k_a2_durable_before_unlink = Arc::new(AtomicBool::new(false));
+    let delete_checked_cb = delete_checked.clone();
+    let k_a2_durable_cb = k_a2_durable_before_unlink.clone();
+    let s1_root = store1.root().to_path_buf();
+    let s1_order = StoreHookGuard::register(&s1_root);
+    *store1.before_delete.0.lock().unwrap() = Some(Box::new(move || {
+        k_a2_durable_cb.store(s1_order.durable_objects().contains(&k_a2), Ordering::SeqCst);
+        delete_checked_cb.store(true, Ordering::SeqCst);
+    }));
+
+    let data1 = c.node(1).data.clone();
+    let drain_done = Arc::new(AtomicBool::new(false));
+    let drain_done_task = drain_done.clone();
+    let drain_task = tokio::spawn(async move {
+        data1.drain_ops().await;
+        drain_done_task.store(true, Ordering::SeqCst);
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !drain_done.load(Ordering::SeqCst),
+        "drain_ops() must wait for in-flight pre-delete sync before returning"
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), drain_task)
+        .await
+        .expect("drain_ops() must finish promptly once pre-delete sync unblocks")
+        .unwrap();
+
+    assert!(
+        !store1.exists(k_a1),
+        "k_a1 must be unlinked once drain_ops() completes"
+    );
+    assert!(
+        delete_checked.load(Ordering::SeqCst) && k_a2_durable_before_unlink.load(Ordering::SeqCst),
+        "k_a2 + shard dir must be durably synced strictly BEFORE k_a1 is unlinked: {:?}",
+        s1.events()
+    );
+    assert_eq!(c.node(1).data.held_delete_count(), 0);
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 0);
+    let got_a = read_all_file(&c, 1, file_a).await;
+    assert_eq!(got_a.len(), 64 << 10);
+    assert!(got_a[..4096].iter().all(|&b| b == 0x22));
+    assert!(got_a[4096..].iter().all(|&b| b == 0x11));
+}
+
+/// Regression test for #1626:
+/// 1. Saturating ALL 4 off-shard pre-delete sync workers simultaneously still
+///    leaves all 8 object-write shard queues completely responsive.
+/// 2. Same-file concurrent operations while `gen 1`'s pre-delete sync
+///    (targeting `gen 2`) is stalled — non-truncating rewrite `gen 2 -> gen 3`
+///    (both undurable clone and durable in-place rekey) and file unlink —
+///    complete cleanly without data loss, premature deletion, or leaked orphans.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pre_delete_sync_saturated_workers_do_not_stall_object_shards_and_preserve_same_file_ordering()
+ {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let s1 = StoreHookGuard::register(store1.root());
+
+    // Part A: Saturate all 4 pre-delete sync workers simultaneously.
+    let mut sync_files: [Option<FileId>; 4] = [None; 4];
+    let mut seq = 0u64;
+    while sync_files.iter().any(Option::is_none) {
+        seq += 1;
+        let f = write_stable_file(&c, 1, &format!("sat-base-{seq}.bin"), &[0x10u8; 8192]).await;
+        let slot = (f.0 as usize) % 4;
+        if sync_files[slot].is_none() {
+            sync_files[slot] = Some(f);
+        }
+    }
+    let sync_files: Vec<FileId> = sync_files.into_iter().map(Option::unwrap).collect();
+    checkpoint_baseline_and_freeze(&c).await;
+    s1.reset();
+
+    let mut releases = Vec::new();
+    let mut old_keys = Vec::new();
+    let mut new_keys = Vec::new();
+    for (idx, &f) in sync_files.iter().enumerate() {
+        let k_old = ObjectKey::new(f, c.attr(1, f).unwrap().generation);
+        let k_new = ObjectKey::new(f, Generation(k_old.generation.0 + 1));
+        let (fh, _) = c.node(1).vfs.open(f, oflags::WRONLY).await.unwrap();
+        c.node(1)
+            .vfs
+            .write(fh, 0, vec![0x30 + idx as u8; 4096])
+            .await
+            .unwrap();
+        c.node(1).vfs.release(fh, None).await;
+        c.eventually("sat rewrite stable", Duration::from_secs(5), |c| {
+            c.attr(1, f).is_some_and(|a| {
+                a.gen_state == GenState::Stable && a.generation == k_new.generation
+            })
+        })
+        .await;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        c.node(1).vfs.sync_metadata().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("sync shard must enter barrier")
+            .unwrap();
+        releases.push(release_tx);
+        old_keys.push(k_old);
+        new_keys.push(k_new);
+    }
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 4);
+
+    // While ALL 4 pre-delete sync workers are stalled, write & read fresh files
+    // across ALL 8 object-write shards under a tight timeout.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seen_shards = [false; 8];
+        while !seen_shards.iter().all(|&s| s) {
+            seq += 1;
+            let payload = format!("all-8-shards-{seq}").into_bytes();
+            let f = write_stable_file(&c, 1, &format!("sat-new-{seq}.bin"), &payload).await;
+            seen_shards[(f.0 as usize) % 8] = true;
+            assert_eq!(read_all_file(&c, 1, f).await, payload);
+        }
+    })
+    .await
+    .expect("all 8 object shards must remain responsive while all 4 sync workers are stalled");
+
+    for tx in releases {
+        let _ = tx.send(());
+    }
+    tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+        .await
+        .expect("drain_ops after releasing saturated sync workers");
+    for (&k_old, &k_new) in old_keys.iter().zip(&new_keys) {
+        assert!(!store1.exists(k_old), "{k_old:?} must be deleted");
+        assert!(
+            s1.durable_objects().contains(&k_new),
+            "{k_new:?} must be durable before {k_old:?} was deleted"
+        );
+    }
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 0);
+
+    // Part B1: Same-file concurrent non-truncating rewrite (`gen 2 -> gen 3`)
+    // while `gen 1`'s pre-delete sync (targeting `gen 2`) is stalled in flight.
+    let file_f = write_stable_file(&c, 1, "same-file-chain.bin", &[0x41u8; 16 << 10]).await;
+    let k_f1 = ObjectKey::new(file_f, c.attr(1, file_f).unwrap().generation);
+    let k_f2 = ObjectKey::new(file_f, Generation(k_f1.generation.0 + 1));
+    let k_f3 = ObjectKey::new(file_f, Generation(k_f1.generation.0 + 2));
+    checkpoint_baseline_and_freeze(&c).await;
+    s1.reset();
+
+    let (fh, _) = c.node(1).vfs.open(file_f, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh, 0, vec![0x42u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh, None).await;
+    c.eventually("file_f gen 2 stable", Duration::from_secs(5), |c| {
+        c.attr(1, file_f)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_f2.generation)
+    })
+    .await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Rewrite `file_f` AGAIN (`gen 2 -> gen 3`) while `k_f1`'s sync of `k_f2` is stalled!
+    let (fh, _) = c.node(1).vfs.open(file_f, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh, 0, vec![0x43u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh, None).await;
+    c.eventually("file_f gen 3 stable", Duration::from_secs(5), |c| {
+        c.attr(1, file_f)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_f3.generation)
+    })
+    .await;
+    assert_eq!(
+        read_all_file(&c, 1, file_f).await[..4096],
+        vec![0x43u8; 4096]
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+        .await
+        .expect("drain_ops after same-file concurrent rewrite");
+    assert!(!store1.exists(k_f1) && !store1.exists(k_f2) && store1.exists(k_f3));
+    assert!(
+        s1.durable_objects().contains(&k_f3),
+        "k_f3 must be durable before k_f2 is unlinked"
+    );
+    let got_f = read_all_file(&c, 1, file_f).await;
+    assert_eq!(got_f.len(), 16 << 10);
+    assert!(got_f[..4096].iter().all(|&b| b == 0x43));
+    assert!(got_f[4096..].iter().all(|&b| b == 0x41));
+
+    // Part B2: Same-file durable `unlink` removes `gen 2` on the object shard
+    // WHILE `gen 1`'s pre-delete sync (targeting `gen 2`) is stalled in flight:
+    // releasing the barrier must handle `NotFound` cleanly and delete `gen 1`.
+    let file_g = write_stable_file(&c, 1, "same-file-unlink-race.bin", &[0x51u8; 8192]).await;
+    let k_g1 = ObjectKey::new(file_g, c.attr(1, file_g).unwrap().generation);
+    let k_g2 = ObjectKey::new(file_g, Generation(k_g1.generation.0 + 1));
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let (fh, _) = c.node(1).vfs.open(file_g, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh, 0, vec![0x52u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh, None).await;
+    c.eventually("file_g gen 2 stable", Duration::from_secs(5), |c| {
+        c.attr(1, file_g)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_g2.generation)
+    })
+    .await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Unlink `file_g`, wait for orphan release to commit `FileDeleted`, and
+    // sync metadata so `k_g2` is actually unlinked while `k_g1`'s sync
+    // targeting `k_g2` is still paused at the hook!
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"same-file-unlink-race.bin")
+        .await
+        .unwrap();
+    c.eventually(
+        "file_g removed in metadata after unlink orphan release",
+        Duration::from_secs(5),
+        |c| c.attr(1, file_g).is_none(),
+    )
+    .await;
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    c.eventually(
+        "k_g2 unlinked while k_g1 pre-delete sync is stalled",
+        Duration::from_secs(5),
+        |c| !c.node(1).data.store().exists(k_g2),
+    )
+    .await;
+    assert!(store1.exists(k_g1));
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+        .await
+        .expect("drain_ops after unlink-during-pre-delete-sync");
+    assert!(
+        !store1.exists(k_g1) && !store1.exists(k_g2),
+        "both k_g1 and k_g2 must be cleanly removed after unlink race"
+    );
+    assert_eq!(c.node(1).data.held_delete_count(), 0);
+    assert_eq!(c.node(1).data.pending_sync_delete_count(), 0);
+}
+
+/// Regression test for #1626:
+/// Orderly daemon shutdown (`Node::shutdown`) MUST wait for in-flight off-shard
+/// pre-delete replacement syncs AND their follow-up `ObjOp::Delete` unlinks
+/// before writing the clean-shutdown marker, while leaving uncheckpointed
+/// `held_deletes` (waiting on voter quorum durability) intact on disk.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn orderly_shutdown_drains_in_flight_pre_delete_sync_and_keeps_uncheckpointed_held_deletes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let file_x = write_stable_file(&c, 1, "shutdown-sync-x.bin", &[0x61u8; 16 << 10]).await;
+    let file_y = write_stable_file(&c, 1, "shutdown-held-y.bin", b"keep-until-quorum").await;
+    let k_x1 = ObjectKey::new(file_x, c.attr(1, file_x).unwrap().generation);
+    let k_x2 = ObjectKey::new(file_x, Generation(k_x1.generation.0 + 1));
+    let k_y = ObjectKey::new(file_y, c.attr(1, file_y).unwrap().generation);
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let s1 = StoreHookGuard::register(store1.root());
+    s1.reset();
+
+    // Non-truncating rewrite of `file_x`, then release its pre-delete sync and
+    // deterministically stall it in flight.
+    let (fh_x, _) = c.node(1).vfs.open(file_x, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_x, 0, vec![0x62u8; 4096])
+        .await
+        .unwrap();
+    c.node(1).vfs.release(fh_x, None).await;
+    c.eventually("file_x rewritten", Duration::from_secs(5), |c| {
+        c.attr(1, file_x)
+            .is_some_and(|a| a.gen_state == GenState::Stable && a.generation == k_x2.generation)
+    })
+    .await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    *c.node(1).data.before_pre_delete_sync.0.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("pre-delete sync for file_x must start before shutdown")
+        .unwrap();
+
+    // Unlink `file_y` WITHOUT syncing metadata -> sits in `delete_gate.held`.
+    c.node(1)
+        .vfs
+        .unlink(FileId::ROOT, b"shutdown-held-y.bin")
+        .await
+        .unwrap();
+    c.eventually("file_y deleted in metadata", Duration::from_secs(5), |c| {
+        c.attr(1, file_y).is_none()
+    })
+    .await;
+    assert!(store1.exists(k_x1) && store1.exists(k_y));
+
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_done_check = shutdown_done.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown_done_check.load(Ordering::SeqCst),
+            "Node::shutdown() must wait for in-flight pre-delete sync + unlink"
+        );
+        let _ = release_tx.send(());
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), c.stop(1))
+        .await
+        .expect("orderly shutdown must complete promptly once pre-delete sync unblocks");
+    shutdown_done.store(true, Ordering::SeqCst);
+    releaser.await.unwrap();
+
+    assert!(
+        !store1.exists(k_x1),
+        "in-flight pre-delete sync's follow-up unlink of k_x1 must finish before shutdown returns"
+    );
+    assert!(
+        s1.durable_objects().contains(&k_x2),
+        "k_x2 + shard dir must be synced before k_x1 is unlinked during shutdown: {:?}",
+        s1.events()
+    );
+    assert!(
+        store1.exists(k_y),
+        "uncheckpointed held delete k_y must stay intact on disk across shutdown"
+    );
+    let marker = std::fs::read_to_string(c.state_dir(1).join("run.json")).unwrap();
+    assert!(
+        marker.contains("\"clean\": true") || marker.contains("\"clean\":true"),
+        "clean shutdown marker must be true: {marker}"
+    );
+
+    // Restart node 1 and verify clean recovery + intact rewritten file_x.
+    c.restart(1).await;
+    c.eventually(
+        "node 1 restarted and serving",
+        Duration::from_secs(15),
+        |c| c.node(1).data.caught_up() && c.node(1).data.lease_valid(),
+    )
+    .await;
+    let got_x = read_all_file(&c, 1, file_x).await;
+    assert_eq!(got_x.len(), 16 << 10);
+    assert!(got_x[..4096].iter().all(|&b| b == 0x62));
+    assert!(got_x[4096..].iter().all(|&b| b == 0x61));
+}
+
+/// Regression test for #1626:
+/// When an off-shard pre-delete replacement sync fails and enters retry:
+/// 1. Same-shard writes continue immediately without stalling.
+/// 2. `reconcile()` keeps the superseded object intact and `drain_ops()`
+///    completes without deadlocking.
+/// 3. `DataNode::look(..., clear=true)` fails closed (`NestError::Io`) instead
+///    of unlinking the superseded object ahead of its replacement sync.
+/// 4. Once the fault clears, the off-shard retry deletes the superseded object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sync_replacement_failure_stays_off_shard_and_claim_look_fails_closed() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let c = TestCluster::start_with(3, tuning).await;
+    c.eventually("voters serving", Duration::from_secs(10), |c| {
+        (1..=3).all(|i| c.node(i).data.caught_up() && c.node(i).data.lease_valid())
+    })
+    .await;
+
+    let store1 = c.node(1).data.store().clone();
+    let file_a = write_stable_file(&c, 1, "fault-off-shard-a.bin", &[0x71u8; 8192]).await;
+    let k_a1 = ObjectKey::new(file_a, c.attr(1, file_a).unwrap().generation);
+    let k_a2 = ObjectKey::new(file_a, Generation(k_a1.generation.0 + 1));
+    let target_shard = file_a.0 % 8;
+    checkpoint_baseline_and_freeze(&c).await;
+
+    let (fh_a, _) = c.node(1).vfs.open(file_a, oflags::WRONLY).await.unwrap();
+    c.node(1)
+        .vfs
+        .write(fh_a, 0, vec![0x72u8; 4096])
+        .await
+        .unwrap();
+    assert!(store1.exists(k_a1) && store1.exists(k_a2));
+
+    // Move `k_a2` aside while still open for write -> `Ok(false)` retry loop.
+    let k_a2_path = store1.path(k_a2);
+    let k_a2_aside = store1
+        .root()
+        .join("staging")
+        .join("fault-off-shard-k2.aside");
+    std::fs::rename(&k_a2_path, &k_a2_aside).unwrap();
+
+    c.node(1).vfs.sync_metadata().await.unwrap();
+    c.eventually(
+        "k_a1 moved to off-shard pending_sync retry loop",
+        Duration::from_secs(5),
+        |c| c.node(1).data.pending_sync_delete_count() == 1,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(store1.exists(k_a1));
+
+    // 1. Same-shard write succeeds immediately while `k_a1` is retrying.
+    let mut seq = 0u64;
+    let (file_b, payload_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            seq += 1;
+            let payload = format!("during-sync-retry-{seq}").into_bytes();
+            let f =
+                write_stable_file(&c, 1, &format!("retry-same-shard-{seq}.bin"), &payload).await;
+            if f.0 % 8 == target_shard {
+                break (f, payload);
+            }
+        }
+    })
+    .await
+    .expect("same-shard writes must not block during off-shard sync retries");
+    assert_eq!(read_all_file(&c, 1, file_b).await, payload_b);
+
+    // 2. `drain_ops()` must not deadlock while an off-shard sync is awaiting retry.
+    tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+        .await
+        .expect("drain_ops() must not deadlock when an off-shard sync is awaiting retry");
+    assert!(store1.exists(k_a1));
+
+    // 3. `Claim::look(..., clear=true)` fails closed while `k_a1`'s replacement
+    //    sync has not succeeded, refusing to unlink `k_a1`.
+    let claim = Arc::new(
+        c.node(1)
+            .data
+            .claim(NodeId(1).live_store(), &store1, k_a1)
+            .await,
+    );
+    let err = c.node(1).data.look(&claim, true).await.unwrap_err();
+    assert!(
+        matches!(err, NestError::Io(_)),
+        "Claim::look must fail closed with NestError::Io while replacement sync fails, got: {err:?}"
+    );
+    drop(claim);
+    assert!(
+        store1.exists(k_a1),
+        "Claim::look must leave k_a1 intact on disk when replacement sync fails"
+    );
+
+    // 4. Restore `k_a2` -> off-shard retry succeeds and unlinks `k_a1`.
+    std::fs::rename(&k_a2_aside, &k_a2_path).unwrap();
+    c.eventually(
+        "k_a1 deleted after replacement reappears",
+        Duration::from_secs(5),
+        |c| {
+            !c.node(1).data.store().exists(k_a1)
+                && c.node(1).data.pending_sync_delete_count() == 0
+                && c.node(1).data.held_delete_count() == 0
+        },
+    )
+    .await;
+    c.node(1).vfs.release(fh_a, None).await;
+
+    // 5. Transient sync I/O error (`Err(PermissionDenied)` while `k_b2` still
+    //    exists on disk): `reconcile()` MUST keep `k_b1` intact (protected by
+    //    `pending_sync`) and same-shard writes + `drain_ops()` stay healthy.
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file_io = write_stable_file(&c, 1, "fault-off-shard-io.bin", &[0x81u8; 8192]).await;
+        let k_io1 = ObjectKey::new(file_io, c.attr(1, file_io).unwrap().generation);
+        let k_io2 = ObjectKey::new(file_io, Generation(k_io1.generation.0 + 1));
+        checkpoint_baseline_and_freeze(&c).await;
+
+        let (fh_io, _) = c.node(1).vfs.open(file_io, oflags::WRONLY).await.unwrap();
+        c.node(1)
+            .vfs
+            .write(fh_io, 0, vec![0x82u8; 4096])
+            .await
+            .unwrap();
+        c.node(1).vfs.release(fh_io, None).await;
+        c.eventually(
+            "file_io rewritten and stable",
+            Duration::from_secs(5),
+            |c| {
+                c.attr(1, file_io).is_some_and(|a| {
+                    a.gen_state == GenState::Stable && a.generation == k_io2.generation
+                })
+            },
+        )
+        .await;
+
+        let k_io2_path = store1.path(k_io2);
+        let orig_mode = std::fs::metadata(&k_io2_path).unwrap().permissions().mode();
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+        let restore = RestoreMode(k_io2_path.clone(), orig_mode);
+        std::fs::set_permissions(&k_io2_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        c.node(1).vfs.sync_metadata().await.unwrap();
+        c.eventually(
+            "k_io1 moved to pending_sync retry on Io error",
+            Duration::from_secs(5),
+            |c| c.node(1).data.pending_sync_delete_count() == 1,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(store1.exists(k_io1));
+
+        // With `k_io2` present on disk, `reconcile()` MUST keep `k_io1` intact
+        // because `is_delete_held` covers `pending_sync`.
+        c.node(1).data.reconcile().await.unwrap();
+        assert!(
+            store1.exists(k_io1) && c.node(1).data.pending_sync_delete_count() == 1,
+            "reconcile must keep k_io1 intact while its replacement sync fails with EACCES"
+        );
+        tokio::time::timeout(Duration::from_secs(5), c.node(1).data.drain_ops())
+            .await
+            .expect("drain_ops must not deadlock on EACCES sync retry");
+        assert!(store1.exists(k_io1));
+
+        drop(restore);
+        c.eventually(
+            "k_io1 deleted after EACCES clears",
+            Duration::from_secs(5),
+            |c| {
+                !c.node(1).data.store().exists(k_io1)
+                    && c.node(1).data.pending_sync_delete_count() == 0
+            },
+        )
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn bench_import_5000_clean_4k_files() {

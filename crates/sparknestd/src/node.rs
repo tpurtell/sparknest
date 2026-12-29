@@ -940,6 +940,9 @@ impl Node {
         }
         self.data.shutdown();
         let flushed = self.meta.shutdown().await;
+        if mark_clean {
+            self.data.drain_in_flight().await;
+        }
         self.rpc.shutdown();
         if mark_clean && flushed {
             if let Err(e) = self.runstate.lock().end_clean() {
