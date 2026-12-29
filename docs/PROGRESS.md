@@ -3,6 +3,51 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-29 — Version 0.11.4: release notes
+
+- **Learner disk isolation (#1460):** Non-voting learners keep their Raft log
+  in an in-memory overlay with periodic checkpointing paused and run
+  `meta.sqlite` (`synchronous=NORMAL`) with threshold-triggered passive
+  checkpoints (64 MiB active WAL), avoiding disk-fsync heartbeat and read-lease
+  stalls during heavy local writeback while syncing `meta.sqlite` before
+  `raft.sqlite` on promotion and orderly shutdown. Repeated WAL checkpoint
+  errors over a 60 s continuous streak stop the node cleanly instead of looping
+  indefinitely.
+- **Re-enabled `nest hf import --move` (#1524):** `hf import --move` is
+  re-enabled with zero-checksum structural safety guards: bidirectional
+  pre-swap hub/alias canary probes, single-filesystem / `openat2` / `statx`
+  mount-ID checks, metadata and remote-holder reachability verification (1-byte
+  tail read for non-empty files and `AdminReq::Info` ping for 0-byte files),
+  ref commit equality checks, durable `sync_metadata()` before atomic
+  `RENAME_EXCHANGE` swap, and fd-anchored staged cleanup.
+- **Voter WAL interval, durable `Sync` barriers, and fast imports (#1599,
+  ADR-123):** Raised the default voter periodic SQLite WAL checkpoint interval
+  from 1 s to 30 s and exposed the live cluster setting `wal-checkpoint-secs`
+  (`1..=3600` s, 32 MiB active WAL backstop, bounded 1 s retry on incomplete
+  `PASSIVE` checkpoints or errors). Hardened `Sync` durability barriers to wait
+  for apply and flush both `meta.sqlite` and `raft.sqlite` across a majority,
+  wired batched (~256) barriers into replica evictions and `import --move`, and
+  flushed both WALs before writing the clean-shutdown marker on orderly voter
+  stops. `import` stages batches without inline fsync and runs object and
+  deduplicated shard-dir fsyncs in parallel across 24 threads (~9–10× faster on
+  5,000 clean 4 KiB files on local NVMe btrfs: ~2.5–3.5 s vs 26–31 s).
+  Interrupted `import --move` retries clean already-imported sources using an
+  O(1) `(st_dev, st_ino)` live-store match (no byte-for-byte fallback) and
+  report cleaned and remaining skipped counts in job notes.
+- **Shared-inode isolation and eviction drain (#1606):** Imports isolate
+  shared-inode aliases via O(1) CoW reflinks on reflink-capable filesystems
+  (and bounded copies on non-reflink filesystems only for inodes already seen
+  in the import or already in the local store, with free-space checks and job
+  notes), while preserving ADR-096 sealed no-copy hard-link backing for
+  non-`--move` imports. Added `DataNode::drain_ops()` in `hf import --move`
+  verification so asynchronous `ObjOp::Delete` unlinks after `--spread`
+  evictions settle before strict `st_ctime` auditing.
+
+0.11.3 and 0.11.4 can run together in one cluster (including rollback); the
+schema version stays 4 and no wire formats break. The full all-host power-cut
+guarantee (`meta.sqlite` + `raft.sqlite` `Sync` barrier) takes effect once
+every voter runs 0.11.4 or newer (older voters sync `raft.sqlite` only).
+
 ## 2026-12-28 — Version 0.11.3: release notes
 
 - **Import move safety:** `nest import --move` and `nest hf import --move`

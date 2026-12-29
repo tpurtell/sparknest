@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "nest-api"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "nest-cli"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1039,14 +1039,14 @@ dependencies = [
 
 [[package]]
 name = "nest-client"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "nest-types",
 ]
 
 [[package]]
 name = "nest-data"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "nest-fabric"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "bytes",
  "cc",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "nest-fuse"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "fuser",
  "io-uring",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "nest-meta"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "nest-types",
  "postcard",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "nest-place"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "bytes",
  "futures",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "nest-push"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "libc",
  "nix",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "nest-raft"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "nest-rpc"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "bytes",
  "futures",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "nest-store"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "io-uring",
  "libc",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "nest-testkit"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "nest-types"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "libc",
  "serde",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "sparknestd"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "anyhow",
  "bytes",
