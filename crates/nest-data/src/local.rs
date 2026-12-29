@@ -887,6 +887,11 @@ impl DataNode {
     /// Wait until every `ObjOp` already queued on local object-operation
     /// shards (for example asynchronous `ObjOp::Delete` unlinks after
     /// `RetireReplica`) has finished executing.
+    ///
+    /// Does not cover delayed retries re-enqueued via `submit_later` (such as
+    /// an `ObjOp::Delete` that hit `Removal::Claimed`), which fails safe for
+    /// callers like `hfimport --move` by leaving the source entry aside if a
+    /// later unlink advances `st_ctime`.
     pub async fn drain_ops(&self) {
         let mut rxs = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
