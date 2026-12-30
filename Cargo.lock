@@ -1170,6 +1170,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures",
+ "libc",
  "nest-meta",
  "nest-raft",
  "nest-rpc",

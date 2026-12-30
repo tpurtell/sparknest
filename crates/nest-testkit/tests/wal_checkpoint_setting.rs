@@ -3484,8 +3484,10 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
     );
     assert_eq!(store1.size(k1).unwrap(), payload.len() as u64);
 
-    // 2. Find the staged `.clone.` file in `staging/` and truncate it to 1 MiB
-    //    (reproducing SIGKILL mid-clone leaving 1 of 2 MiB).
+    // 2. Snapshot node 1's state dir right here (as if `SIGKILL` hit mid-clone
+    //    before rename, preserving page-cache WAL and the staged `.clone.` file),
+    //    then truncate the staged `.clone.` copy inside `killed_n1/staging/` to
+    //    1 MiB (reproducing SIGKILL mid-clone leaving 1 of 2 MiB).
     let staging_dir = c.state_dir(1).join("staging");
     let staged_files: Vec<_> = std::fs::read_dir(&staging_dir)
         .unwrap()
@@ -3498,24 +3500,33 @@ async fn kill_during_rewrite_clone_leaves_staging_orphan_and_recovers_intact_old
         1,
         "expected exactly one staged clone file: {staged_files:?}"
     );
+    let snap_dir = tempfile::tempdir().unwrap();
+    let killed_n1 = snap_dir.path().join("n1-killed");
+    copy_daemon_kill_state(&c.state_dir(1), &killed_n1);
+    let killed_staged = killed_n1
+        .join("staging")
+        .join(staged_files[0].file_name().unwrap());
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&staged_files[0])
+        .open(&killed_staged)
         .unwrap()
         .set_len(1 << 20)
         .unwrap();
 
-    // 3. Snapshot node 1's state dir right here (as if `SIGKILL` hit mid-clone
-    //    before rename, preserving page-cache WAL and the truncated staging file).
-    let snap_dir = tempfile::tempdir().unwrap();
-    let killed_n1 = snap_dir.path().join("n1-killed");
-    copy_daemon_kill_state(&c.state_dir(1), &killed_n1);
-
-    // Release the hook so the in-process task can unwind, then stop node 1,
-    // replace its state dir with the killed snapshot, and restart it.
+    // 3. Abort the in-process writer task and remove the live staging file
+    //    BEFORE releasing the hook so the unwinding shard worker fails
+    //    `rename_noreplace` with ENOENT and NEVER promotes `k2` or finalizes
+    //    a truncated file into the live Raft cluster before `c.stop(1)`.
+    writer.abort();
+    let _ = std::fs::remove_file(&staged_files[0]);
     let _ = go_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
     c.stop(1).await;
+    assert_eq!(
+        c.attr(2, f).unwrap().gen_state,
+        GenState::Owned,
+        "file must still be Owned in Raft before killed node 1 restarts"
+    );
     std::fs::remove_dir_all(c.state_dir(1)).unwrap();
     copy_daemon_kill_state(&killed_n1, &c.state_dir(1));
 

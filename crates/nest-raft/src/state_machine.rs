@@ -82,6 +82,7 @@ pub struct StateMachine {
     #[cfg(test)]
     pause: Option<SnapshotPause>,
     db: Arc<Mutex<Connection>>,
+    sync_fd: Arc<std::fs::File>,
     meta_path: PathBuf,
     snap_dir: PathBuf,
     handler: Arc<dyn EffectHandler>,
@@ -181,6 +182,12 @@ impl StateMachine {
             )
         })?;
         let c = nest_meta::open_write(&meta_path)?;
+        let sync_fd = Arc::new(std::fs::File::open(&meta_path).map_err(|e| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!("opening sync fd for {}: {e}", meta_path.display())),
+            )
+        })?);
         c.pragma_update(None, "wal_autocheckpoint", 0)?;
         c.pragma_update(None, "journal_size_limit", crate::checkpoint::WAL_LIMIT)?;
         c.execute_batch(SM_SCHEMA)?;
@@ -219,7 +226,7 @@ impl StateMachine {
             // an un-fsynced WAL living only in page cache can never be reported
             // as durable (#1603 R2).
             if startup_applied > 0 {
-                crate::durability::sync_db_and_wal(&meta_path).map_err(|e| {
+                crate::durability::sync_db_and_wal(&meta_path, &sync_fd).map_err(|e| {
                     rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
                         Some(format!("syncing {} on startup: {e}", meta_path.display())),
@@ -260,6 +267,7 @@ impl StateMachine {
         let db = Arc::new(Mutex::new(c));
         role.attach_meta(MetaDb {
             db: db.clone(),
+            sync_fd: sync_fd.clone(),
             path: meta_path.clone(),
             ckpt: ckpt.clone(),
         });
@@ -268,6 +276,7 @@ impl StateMachine {
             #[cfg(test)]
             pause: None,
             db,
+            sync_fd,
             meta_path,
             snap_dir,
             handler,
@@ -607,9 +616,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         self.role.record_meta_applied(index);
         if is_voter {
             let path = self.meta_path.clone();
-            tokio::task::spawn_blocking(move || crate::durability::sync_db_and_wal(&path))
-                .await
-                .map_err(io::Error::other)??;
+            let sync_fd = self.sync_fd.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::durability::sync_db_and_wal(&path, &sync_fd)
+            })
+            .await
+            .map_err(io::Error::other)??;
             self.role.advance_local_durable_meta(index);
         }
         self.handler.on_event(&SmEvent::Resync { index });

@@ -182,6 +182,15 @@ fn has_nonempty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
+const UNIX_SHM_DMS_OFFSET: libc::off_t = 128;
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn is_sqlite_error(e: &rusqlite::Error) -> bool {
     matches!(
         e,
@@ -195,39 +204,46 @@ fn should_retry_rw(path: &Path, e: &rusqlite::Error) -> bool {
         || (is_sqlite_error(e) && (has_nonempty_file(&wal_path(path)) || shm_path(path).exists()))
 }
 
-/// Safely recover an unowned SQLite database whose `-shm` WAL-index may be
-/// stale or truncated (for example on QNAP `6.6.32-qnap` ZFS where SQLite's
-/// `ftruncate(shm, 3)` frees regions >= 32 KiB without zeroing page 0, so
-/// `walIndexTryHdr()` accepts a stale `mxFrame > 4,062` header and
-/// `walHashGet()` fails with `SQLITE_ERROR`, or smaller WALs silently read
-/// zeroed page-boundary hash slots).
+/// Check whether another process holds a POSIX `fcntl` lock on SQLite's
+/// WAL-index deadman-switch byte (`UNIX_SHM_DMS = 128`) in `shm`.
 ///
-/// Acquires SQLite's `locking_mode = EXCLUSIVE` lock on `path` (which
-/// immediately fails with `SQLITE_BUSY` when any other in-process or
-/// cross-process WAL connection holds `path`). Under `EXCLUSIVE` locking mode,
-/// SQLite opens the WAL in `WAL_HEAPMEMORY_MODE` without reading or mapping
-/// `<path>-shm`. While still holding the exclusive lock, we remove any stale
-/// `<path>-shm` file so subsequent normal opens allocate a fresh inode. On
-/// close, SQLite checkpoints and unlinks `<path>-wal` — unless
-/// `preserve_newer_schema` is set and `user_version > SCHEMA_VERSION`, in
-/// which case `NO_CKPT_ON_CLOSE` leaves `path` and `<path>-wal` untouched.
-fn recover_unowned_exclusive(
-    path: &Path,
-    busy_timeout: Duration,
-    preserve_newer_schema: bool,
-) -> rusqlite::Result<()> {
-    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(busy_timeout)?;
-    c.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
-    if preserve_newer_schema {
-        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > SCHEMA_VERSION {
-            c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        }
+/// Mirrors SQLite's own `unixIsSharingShmNode()` guard, which SQLite skips in
+/// `WAL_HEAPMEMORY_MODE` (`pFile->pShm == 0`). Protects older running daemons
+/// (such as `0.11.4` / `0.11.5`) whose main-DB POSIX lock may have been dropped
+/// by closing a separate descriptor on the main DB file while their `-shm` DMS
+/// lock remains held.
+///
+/// Caller MUST already hold SQLite's `EXCLUSIVE` lock on the main DB file
+/// (which SQLite's in-process `unixInodeInfo` refuses with `SQLITE_BUSY` if any
+/// other connection in this process has the DB open/locked), so opening and
+/// closing `shm` here cannot drop an in-process SQLite `-shm` lock.
+fn other_process_holds_shm_dms(shm: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(shm)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = UNIX_SHM_DMS_OFFSET;
+    fl.l_len = 1;
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let shm = shm_path(path);
-    match std::fs::remove_file(&shm) {
+    Ok(fl.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+fn remove_stale_shm(path: &Path, shm: &Path) {
+    match std::fs::remove_file(shm) {
         Ok(()) => {
             tracing::info!(
                 path = %path.display(),
@@ -243,14 +259,93 @@ fn recover_unowned_exclusive(
             );
         }
     }
+}
+
+/// Safely recover an unowned SQLite database whose `-shm` WAL-index may be
+/// stale or truncated (for example on QNAP `6.6.32-qnap` ZFS where SQLite's
+/// `ftruncate(shm, 3)` frees regions >= 32 KiB without zeroing page 0, so
+/// `walIndexTryHdr()` accepts a stale `mxFrame > 4,062` header and
+/// `walHashGet()` fails with `SQLITE_ERROR`, or smaller WALs silently read
+/// zeroed page-boundary hash slots).
+///
+/// Immediately disables checkpoint-on-close (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`)
+/// before any PRAGMA or read, acquires SQLite's `locking_mode = EXCLUSIVE` lock
+/// on `path` in `WAL_HEAPMEMORY_MODE` (bypassing `-shm` and failing immediately
+/// with `SQLITE_BUSY` if any other in-process or cross-process WAL connection
+/// holds `path`), and verifies via `F_GETLK` on `-shm` byte 128 (`UNIX_SHM_DMS`)
+/// that no older daemon still holds `-shm`. Only after both the DMS check and
+/// schema version/parseability checks pass does it remove stale `<path>-shm`
+/// and re-enable checkpoint-on-close so dropping the connection checkpoints and
+/// unlinks `<path>-wal`. Newer-schema (`user_version > SCHEMA_VERSION`) and
+/// unparseable databases keep `NO_CKPT_ON_CLOSE = true` so `path` and
+/// `<path>-wal` stay byte-for-byte untouched.
+fn recover_unowned_exclusive(
+    path: &Path,
+    busy_timeout: Duration,
+    preserve_newer_schema: bool,
+) -> rusqlite::Result<()> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    c.busy_timeout(busy_timeout)?;
+    c.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+
+    // Acquire EXCLUSIVE in WAL_HEAPMEMORY_MODE and read `user_version` from the
+    // page-1 header without parsing `sqlite_master` yet.
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+
+    let shm = shm_path(path);
+    match other_process_holds_shm_dms(&shm) {
+        Ok(true) => {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some(format!(
+                    "another process holds the SQLite -shm DMS lock on {}",
+                    shm.display()
+                )),
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_LOCK),
+                Some(format!(
+                    "checking SQLite -shm DMS lock on {}: {e}",
+                    shm.display()
+                )),
+            ));
+        }
+    }
+
+    if preserve_newer_schema && version > SCHEMA_VERSION {
+        // Newer release DB: keep NO_CKPT_ON_CLOSE = true so `path` and
+        // `<path>-wal` remain byte-for-byte untouched, while removing an
+        // unowned stale `-shm` cache so read-only checks see `user_version`.
+        remove_stale_shm(path, &shm);
+        return Ok(());
+    }
+
+    // Verify this SQLite build can parse the schema before touching `-shm` or
+    // re-enabling checkpoint-on-close.
+    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+
+    remove_stale_shm(path, &shm);
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(())
 }
 
 /// Open (creating and initializing if needed) the database for the single
 /// writer: the state machine.
 pub fn open_write(path: &Path) -> rusqlite::Result<Connection> {
-    if matches!(path.try_exists(), Ok(true)) && shm_path(path).exists() {
-        let _ = recover_unowned_exclusive(path, Duration::ZERO, true);
+    if matches!(path.try_exists(), Ok(true))
+        && shm_path(path).exists()
+        && let Err(e) = recover_unowned_exclusive(path, Duration::ZERO, true)
+        && !is_busy(&e)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "exclusive SQLite WAL recovery before open_write failed; continuing with normal open"
+        );
     }
     let conn = Connection::open(path)?;
     pragmas(&conn)?;
@@ -267,8 +362,15 @@ pub fn open_existing(path: &Path) -> rusqlite::Result<Option<Connection>> {
     if let Ok(false) = path.try_exists() {
         return Ok(None);
     }
-    if shm_path(path).exists() {
-        let _ = recover_unowned_exclusive(path, Duration::ZERO, true);
+    if shm_path(path).exists()
+        && let Err(e) = recover_unowned_exclusive(path, Duration::ZERO, true)
+        && !is_busy(&e)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "exclusive SQLite WAL recovery before open_existing failed; falling back to read-only open"
+        );
     }
     let read = |c: Connection| {
         c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
@@ -276,10 +378,22 @@ pub fn open_existing(path: &Path) -> rusqlite::Result<Option<Connection>> {
     };
     match open_read(path).and_then(read) {
         Err(e) if should_retry_rw(path, &e) => {
-            if recover_unowned_exclusive(path, Duration::from_millis(500), true).is_err() {
-                let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                c.busy_timeout(Duration::from_secs(5))?;
-                read(c)?;
+            match recover_unowned_exclusive(path, Duration::from_millis(500), true) {
+                Ok(()) => {}
+                Err(rec_err) if is_busy(&rec_err) => {
+                    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+                    c.busy_timeout(Duration::from_secs(5))?;
+                    read(c)?;
+                }
+                Err(rec_err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %rec_err,
+                        "exclusive SQLite WAL recovery failed"
+                    );
+                    return Err(rec_err);
+                }
             }
             open_read(path).and_then(read).map(Some)
         }

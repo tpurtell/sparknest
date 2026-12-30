@@ -24,6 +24,7 @@ const SHM_PAGE_BYTES: u64 = 32 * 1024;
 const UNIX_SHM_DMS_OFFSET: libc::off_t = 128;
 const LOCK_ENV: &str = "NEST_TEST_HOLD_DMS_LOCK_PATH";
 const WRITER_ENV: &str = "NEST_TEST_HOLD_LIVE_WRITER_PATH";
+const LEGACY_WRITER_ENV: &str = "NEST_TEST_HOLD_LEGACY_DAEMON_PATH";
 
 fn wal_path(db: &Path) -> PathBuf {
     let mut s = db.as_os_str().to_owned();
@@ -129,6 +130,48 @@ fn hold_live_writer_helper() {
     drop(c);
 }
 
+/// Helper subprocess: opens a live WAL writer connection, then simulates an
+/// older `0.11.4`/`0.11.5` daemon whose `sync_db_and_wal` opened and closed
+/// `meta.sqlite` — dropping its POSIX `fcntl` lock on `meta.sqlite` while
+/// keeping its `-shm` DMS `F_RDLCK` on byte 128. Verifies subsequent reads and
+/// writes succeed without `I/O error 522` after the parent runs `check()` and
+/// `open_existing()`.
+#[test]
+#[ignore]
+fn hold_legacy_daemon_writer_helper() {
+    let path = PathBuf::from(std::env::var_os(LEGACY_WRITER_ENV).expect("LEGACY_WRITER_ENV set"));
+    let c = open_write(&path).unwrap();
+    c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO kv (k, v) VALUES ('legacy_before', 101)",
+        [],
+    )
+    .unwrap();
+    // Simulate older 0.11.4/0.11.5 sync_db_and_wal opening and closing the
+    // main DB file: under POSIX this drops our process's fcntl lock on `path`
+    // while leaving SQLite's DMS F_RDLCK on `path-shm` byte 128 intact.
+    std::fs::File::open(&path).unwrap().sync_data().unwrap();
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    // Live reader and subsequent writes MUST still work cleanly (no I/O error 522).
+    let reader = open_read(&path).unwrap();
+    let before: i64 = reader
+        .query_row("SELECT v FROM kv WHERE k = 'legacy_before'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(before, 101);
+    drop(reader);
+    c.execute(
+        "INSERT OR REPLACE INTO kv (k, v) VALUES ('legacy_after', 202)",
+        [],
+    )
+    .unwrap();
+    drop(c);
+}
+
 /// Populate `db` with an uncheckpointed WAL exceeding `min_frames` frames and
 /// return `(writer_conn, frame_count, last_key_id)`.
 fn populate_uncheckpointed_wal(db: &Path, min_frames: u64) -> (Connection, u64, u64) {
@@ -204,41 +247,76 @@ fn multi_region_wal_with_stale_32k_shm_reproduces_sql_logic_error_and_recovers()
         "expected multi-region -shm"
     );
 
-    // 1. Test `open_existing()` + `check()` under exact QNAP ZFS state.
+    // 1. Reproduce exact QNAP ZFS SQLITE_ERROR ("SQL logic error", code 1) via
+    //    cross-process DMS F_RDLCK, and prove our DMS protection guard refuses
+    //    to touch `-shm` or `-wal` while another process holds DMS byte 128.
+    let cut_dms = dir.path().join("cut_dms.sqlite");
+    snapshot_with_qnap_truncated_32k_shm(&src, &cut_dms);
+    let dms_wal_bytes = std::fs::read(wal_path(&cut_dms)).unwrap();
+    let dms_shm_ino = std::fs::metadata(shm_path(&cut_dms)).unwrap().ino();
+    {
+        let _dms_lock = ChildGuard::spawn("hold_dms_lock_helper", LOCK_ENV, &shm_path(&cut_dms));
+
+        // Prove raw `open_read` AND naive RW `SELECT` both fail with exact
+        // SQLITE_ERROR ("SQL logic error", code 1).
+        let raw_ro_err = open_read(&cut_dms)
+            .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            matches!(
+                raw_ro_err,
+                rusqlite::Error::SqliteFailure(err, _)
+                    if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
+            ),
+            "expected raw open_read to reproduce SQLITE_ERROR, got {raw_ro_err:?}"
+        );
+        let naive_rw_err = Connection::open_with_flags(&cut_dms, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            matches!(
+                naive_rw_err,
+                rusqlite::Error::SqliteFailure(err, _)
+                    if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
+            ),
+            "expected naive RW SELECT to also hit SQLITE_ERROR, got {naive_rw_err:?}"
+        );
+
+        // While DMS byte 128 is held by another process, `open_existing()` must
+        // refuse to unlink `-shm` or checkpoint/modify `-wal`.
+        assert!(open_existing(&cut_dms).is_err());
+        assert_eq!(
+            std::fs::metadata(shm_path(&cut_dms)).unwrap().ino(),
+            dms_shm_ino,
+            "DMS-locked -shm inode must never be unlinked"
+        );
+        assert_eq!(
+            std::fs::read(wal_path(&cut_dms)).unwrap(),
+            dms_wal_bytes,
+            "DMS-locked -wal must never be modified or unlinked"
+        );
+    }
+
+    // 2. Now test unowned QNAP ZFS state (no live DMS holder): keep a hard link
+    //    to the stale `-shm` inode. Without `WAL_HEAPMEMORY_MODE` recovery,
+    //    SQLite would call `ftruncate(hShm, 3)` and rewrite the same inode
+    //    (mutating `shm_watch`). With our fix, `check()` and `open_existing()`
+    //    bypass `-shm` completely (leaving `shm_watch` byte-for-byte
+    //    identical), unlink the stale `-shm`, checkpoint `-wal` to 0 bytes, and
+    //    recover every row past frame 4,062.
     let cut = dir.path().join("cut.sqlite");
     snapshot_with_qnap_truncated_32k_shm(&src, &cut);
+    let stale_shm_bytes = std::fs::read(shm_path(&cut)).unwrap();
     let stale_shm_ino = std::fs::metadata(shm_path(&cut)).unwrap().ino();
-    let _dms_lock = ChildGuard::spawn("hold_dms_lock_helper", LOCK_ENV, &shm_path(&cut));
+    let shm_watch = dir.path().join("cut.sqlite-shm.watch");
+    std::fs::hard_link(shm_path(&cut), &shm_watch).unwrap();
 
-    // Prove raw `open_read` AND naive RW `SELECT` both fail with exact
-    // SQLITE_ERROR ("SQL logic error", code 1) before recovery.
-    let raw_ro_err = open_read(&cut)
-        .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
-        .unwrap_err();
-    assert!(
-        matches!(
-            raw_ro_err,
-            rusqlite::Error::SqliteFailure(err, _)
-                if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
-        ),
-        "expected raw open_read to reproduce SQLITE_ERROR, got {raw_ro_err:?}"
-    );
-    let naive_rw_err = Connection::open_with_flags(&cut, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
-        .unwrap_err();
-    assert!(
-        matches!(
-            naive_rw_err,
-            rusqlite::Error::SqliteFailure(err, _)
-                if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
-        ),
-        "expected naive RW SELECT to also hit SQLITE_ERROR, got {naive_rw_err:?}"
-    );
-
-    // Now `check()` and `open_existing()` must recover cleanly via
-    // WAL_HEAPMEMORY_MODE, remove stale -shm, checkpoint -wal, and preserve
-    // every committed row written past frame 4,062.
     check(&cut).unwrap();
+    assert_eq!(
+        std::fs::read(&shm_watch).unwrap(),
+        stale_shm_bytes,
+        "exclusive recovery must bypass stale -shm without calling ftruncate(3) or writing to it"
+    );
     let conn = open_existing(&cut).unwrap().expect("existing db");
     let count: i64 = conn
         .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
@@ -253,8 +331,6 @@ fn multi_region_wal_with_stale_32k_shm_reproduces_sql_logic_error_and_recovers()
         .unwrap();
     assert_eq!(tail_rev as u64, last_seq);
     drop(conn);
-    // All > 17 MiB of WAL frames were checkpointed; any `-wal` recreated by the
-    // read-only WAL-header open is 0 bytes, and any `-shm` is a fresh inode.
     assert_eq!(
         std::fs::metadata(wal_path(&cut)).map_or(0, |m| m.len()),
         0,
@@ -268,11 +344,18 @@ fn multi_region_wal_with_stale_32k_shm_reproduces_sql_logic_error_and_recovers()
         );
     }
 
-    // 2. Test `open_write()` directly on the same broken state (Outcome::Normal).
+    // 3. Test `open_write()` directly on the same unowned broken state.
     let cut_rw = dir.path().join("cut_rw.sqlite");
     snapshot_with_qnap_truncated_32k_shm(&src, &cut_rw);
-    let _dms_lock_rw = ChildGuard::spawn("hold_dms_lock_helper", LOCK_ENV, &shm_path(&cut_rw));
+    let rw_shm_bytes = std::fs::read(shm_path(&cut_rw)).unwrap();
+    let rw_shm_watch = dir.path().join("cut_rw.sqlite-shm.watch");
+    std::fs::hard_link(shm_path(&cut_rw), &rw_shm_watch).unwrap();
     let rw_conn = open_write(&cut_rw).unwrap();
+    assert_eq!(
+        std::fs::read(&rw_shm_watch).unwrap(),
+        rw_shm_bytes,
+        "open_write must bypass and unlink stale -shm without calling ftruncate(3) on it"
+    );
     let rw_count: i64 = rw_conn
         .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
         .unwrap();
@@ -296,40 +379,96 @@ fn multi_region_wal_newer_schema_after_frame_4062_refused_without_mutation() {
     let no_shm = dir.path().join("no_shm.sqlite");
     std::fs::copy(&src, &no_shm).unwrap();
     std::fs::copy(wal_path(&src), wal_path(&no_shm)).unwrap();
+    let db_before_a = std::fs::read(&no_shm).unwrap();
+    let wal_before_a = std::fs::read(wal_path(&no_shm)).unwrap();
     let err = check(&no_shm).unwrap_err();
     assert!(
         err.contains(&format!("schema {}", SCHEMA_VERSION + 1)),
         "{err}"
     );
+    assert_eq!(std::fs::read(&no_shm).unwrap(), db_before_a);
+    assert_eq!(std::fs::read(wal_path(&no_shm)).unwrap(), wal_before_a);
 
-    // Case B: stale 32 KiB -shm + DMS lock reproducing SQLITE_ERROR.
+    // Case B: stale 32 KiB -shm (unowned, QNAP ZFS restart).
     let stuck = dir.path().join("stuck.sqlite");
     snapshot_with_qnap_truncated_32k_shm(&src, &stuck);
     let db_before = std::fs::read(&stuck).unwrap();
     let wal_before = std::fs::read(wal_path(&stuck)).unwrap();
-    let _dms_lock = ChildGuard::spawn("hold_dms_lock_helper", LOCK_ENV, &shm_path(&stuck));
-
-    let raw_err = open_read(&stuck)
-        .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
-        .unwrap_err();
-    assert!(
-        matches!(
-            raw_err,
-            rusqlite::Error::SqliteFailure(err, _)
-                if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
-        ),
-        "expected raw open_read to reproduce SQLITE_ERROR, got {raw_err:?}"
-    );
+    let stale_shm_bytes = std::fs::read(shm_path(&stuck)).unwrap();
+    let shm_watch = dir.path().join("stuck.sqlite-shm.watch");
+    std::fs::hard_link(shm_path(&stuck), &shm_watch).unwrap();
 
     let err = check(&stuck).unwrap_err();
     assert!(
         err.contains(&format!("schema {}", SCHEMA_VERSION + 1)),
         "{err}"
     );
-    // Newer-schema database and WAL must remain untouched (NO_CKPT_ON_CLOSE).
+    // Stale -shm inode was unlinked without ftruncate(3), and newer-schema DB
+    // and WAL remain byte-for-byte untouched (NO_CKPT_ON_CLOSE).
+    assert_eq!(std::fs::read(&shm_watch).unwrap(), stale_shm_bytes);
     assert_eq!(std::fs::read(&stuck).unwrap(), db_before);
     assert_eq!(std::fs::read(wal_path(&stuck)).unwrap(), wal_before);
     drop(writer);
+}
+
+#[test]
+fn unparseable_newer_schema_with_uncheckpointed_wal_leaves_db_and_wal_untouched() {
+    for target_version in [SCHEMA_VERSION + 1, SCHEMA_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.sqlite");
+        let cut = dir.path().join("cut.sqlite");
+        let c = open_write(&src).unwrap();
+        c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO kv (k, v) VALUES ('before_future', 9)",
+            [],
+        )
+        .unwrap();
+        // Inject an unparseable future-SQLite DDL row into sqlite_master inside
+        // the uncheckpointed WAL so this SQLite build fails to parse the schema.
+        c.pragma_update(None, "writable_schema", "ON").unwrap();
+        c.execute(
+            "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) \
+             VALUES ('table', 'future_tbl', 'future_tbl', 2, \
+             'CREATE TABLE future_tbl (id INT) FUTURE_SQLITE_CLAUSE')",
+            [],
+        )
+        .unwrap();
+        c.pragma_update(None, "writable_schema", "OFF").unwrap();
+        c.pragma_update(None, "user_version", target_version)
+            .unwrap();
+
+        std::fs::copy(&src, &cut).unwrap();
+        std::fs::copy(wal_path(&src), wal_path(&cut)).unwrap();
+        std::fs::copy(shm_path(&src), shm_path(&cut)).unwrap();
+        drop(c);
+
+        let db_before = std::fs::read(&cut).unwrap();
+        let wal_before = std::fs::read(wal_path(&cut)).unwrap();
+        assert!(
+            !wal_before.is_empty(),
+            "expected non-empty uncheckpointed WAL"
+        );
+
+        assert!(
+            check(&cut).is_err(),
+            "unparseable schema (version={target_version}) must fail check()"
+        );
+        assert!(
+            open_existing(&cut).is_err(),
+            "unparseable schema (version={target_version}) must fail open_existing()"
+        );
+        assert_eq!(
+            std::fs::read(&cut).unwrap(),
+            db_before,
+            "main DB must remain byte-for-byte untouched on unparseable schema (version={target_version})"
+        );
+        assert_eq!(
+            std::fs::read(wal_path(&cut)).unwrap(),
+            wal_before,
+            "-wal must remain byte-for-byte untouched on unparseable schema (version={target_version})"
+        );
+    }
 }
 
 #[test]
@@ -344,9 +483,16 @@ fn single_region_wal_with_zeroed_shm_page_boundaries_recovers_all_rows() {
 
     let cut = dir.path().join("cut.sqlite");
     snapshot_with_qnap_truncated_32k_shm(&src, &cut);
-    let _dms_lock = ChildGuard::spawn("hold_dms_lock_helper", LOCK_ENV, &shm_path(&cut));
+    let stale_shm_bytes = std::fs::read(shm_path(&cut)).unwrap();
+    let shm_watch = dir.path().join("cut.sqlite-shm.watch");
+    std::fs::hard_link(shm_path(&cut), &shm_watch).unwrap();
 
     let conn = open_existing(&cut).unwrap().expect("existing db");
+    assert_eq!(
+        std::fs::read(&shm_watch).unwrap(),
+        stale_shm_bytes,
+        "1-region stale -shm must be bypassed and unlinked rather than reused"
+    );
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
@@ -357,6 +503,53 @@ fn single_region_wal_with_zeroed_shm_page_boundaries_recovers_all_rows() {
     assert_eq!(count as u64, last_seq);
     drop(conn);
     drop(writer);
+}
+
+#[test]
+fn older_daemon_holding_only_shm_dms_lock_is_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("meta.sqlite");
+    let child = ChildGuard::spawn("hold_legacy_daemon_writer_helper", LEGACY_WRITER_ENV, &p);
+    let shm_ino_before = std::fs::metadata(shm_path(&p)).unwrap().ino();
+    let wal_len_before = std::fs::metadata(wal_path(&p)).unwrap().len();
+    assert!(
+        wal_len_before > 0,
+        "expected uncheckpointed WAL from legacy daemon"
+    );
+
+    // Parent runs both `check()` and `open_existing()` while the child holds
+    // ONLY the `-shm` DMS F_RDLCK (main DB POSIX lock was dropped just like
+    // 0.11.4/0.11.5 `sync_db_and_wal`). Both must succeed via concurrent
+    // read-only access without unlinking `-shm` or checkpointing/unlinking `-wal`.
+    check(&p).unwrap();
+    let reader = open_existing(&p).unwrap().expect("existing db");
+    let v: i64 = reader
+        .query_row("SELECT v FROM kv WHERE k = 'legacy_before'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(v, 101);
+    drop(reader);
+    assert_eq!(
+        std::fs::metadata(shm_path(&p)).unwrap().ino(),
+        shm_ino_before,
+        "DMS guard must not unlink live legacy daemon's -shm"
+    );
+    assert!(
+        std::fs::metadata(wal_path(&p)).unwrap().len() >= wal_len_before,
+        "DMS guard must not truncate/unlink live legacy daemon's -wal"
+    );
+
+    // Let child verify its own read + follow-up write succeed cleanly.
+    drop(child);
+
+    let after = open_existing(&p).unwrap().expect("existing db");
+    let v_after: i64 = after
+        .query_row("SELECT v FROM kv WHERE k = 'legacy_after'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(v_after, 202);
 }
 
 #[test]

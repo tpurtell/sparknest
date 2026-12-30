@@ -877,6 +877,13 @@ async fn offgrid_learner_restarts_and_rejoins_after_refound_with_multi_region_wa
     std::fs::copy(saved.path().join("meta.sqlite"), &meta_path).unwrap();
     std::fs::copy(saved.path().join("meta.sqlite-wal"), &meta_wal).unwrap();
     std::fs::copy(saved.path().join("meta.sqlite-shm"), &meta_shm).unwrap();
+    // Keep a hard link to the restored stale 32 KiB `-shm` inode: without the
+    // #1680 WAL_HEAPMEMORY_MODE recovery fix, startup `schema::check` calls
+    // `ftruncate(hShm, 3)` and rewrites this inode in place (mutating
+    // `shm_watch`). With the fix, startup bypasses and unlinks stale `-shm` so
+    // `shm_watch` stays byte-for-byte identical to `truncated_shm`.
+    let shm_watch = saved.path().join("meta.sqlite-shm.watch");
+    std::fs::hard_link(&meta_shm, &shm_watch).unwrap();
     std::fs::write(
         n4_dir.join("run.json"),
         r#"{"boot_id":"recovery pending","clean":false,"refound":null,"recovery":{"set_aside":true,"plan":null,"raft_sound":null}}"#,
@@ -886,6 +893,11 @@ async fn offgrid_learner_restarts_and_rejoins_after_refound_with_multi_region_wa
     // Learner 4 must pass schema::check, join the re-founded cluster cleanly,
     // pass recovery fsck with 0 lost files, and keep serving its sole copy.
     c.restart(4).await;
+    assert_eq!(
+        std::fs::read(&shm_watch).unwrap(),
+        truncated_shm,
+        "startup schema::check must bypass and unlink stale -shm without calling ftruncate(3) on it"
+    );
     c.eventually(
         "off-grid learner rejoined new incarnation and serving",
         Duration::from_secs(20),

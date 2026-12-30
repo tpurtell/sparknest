@@ -536,3 +536,196 @@ async fn learner_orderly_shutdown_checkpoints_and_truncates_multi_region_wal() {
         n.rpc.shutdown();
     }
 }
+
+const LIVE_PROBE_DIR_ENV: &str = "NEST_TEST_LIVE_PROBE_DIR";
+
+/// Helper subprocess: opens the live `MetaNode`'s `meta.sqlite` via
+/// `schema::check` + `schema::open_existing` and `raft.sqlite` via
+/// `LogStore::probe` while the parent `MetaNode` is running after
+/// `sync_barrier()`.
+#[test]
+#[ignore]
+fn cross_process_probe_live_node_helper() {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os(LIVE_PROBE_DIR_ENV).expect("LIVE_PROBE_DIR_ENV set"),
+    );
+    let meta = dir.join("meta.sqlite");
+    let raft = dir.join("raft.sqlite");
+    nest_meta::schema::check(&meta).unwrap();
+    let conn = nest_meta::schema::open_existing(&meta)
+        .unwrap()
+        .expect("meta.sqlite exists");
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM rules WHERE name LIKE 'before-%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 10, "cross-process reader must see initial rows");
+    drop(conn);
+    assert_eq!(
+        nest_raft::log_store::LogStore::probe(&raft, NodeId(1)).unwrap(),
+        nest_raft::log_store::Found::Current
+    );
+}
+
+/// Regression test for #1680 R2 [BLOCKER]:
+/// Calling `sync_barrier()` on a live `MetaNode` must NEVER drop SQLite's
+/// POSIX `fcntl` locks on `meta.sqlite` or `raft.sqlite` (persistent `sync_fd`
+/// stays open for the connection's lifetime). A second process running
+/// `schema::check`, `open_existing`, and `LogStore::probe` against the live
+/// node's databases must NOT acquire `EXCLUSIVE`, must NOT unlink `-shm`/`-wal`,
+/// and the live daemon must continue reading, writing 100+ rows, and running
+/// `sync_barrier()` cleanly with ZERO lost rows even after an abrupt kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_meta_node_after_sync_barrier_preserves_locks_against_cross_process_opens() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command as ProcCommand;
+
+    let dir = tempfile::tempdir().unwrap();
+    let n1_dir = dir.path().join("n1");
+    let rpc = Rpc::bind(RpcConfig {
+        node: NodeId(1),
+        cluster: "test".into(),
+        secret: b"secret".to_vec(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        connect_timeout: Duration::from_millis(500),
+    })
+    .await
+    .unwrap();
+    let mut cfg = MetaNodeConfig::new(NodeId(1), n1_dir.clone(), "test");
+    cfg.heartbeat_ms = 50;
+    cfg.election_min_ms = 200;
+    cfg.election_max_ms = 400;
+    cfg.propose_deadline = Duration::from_secs(5);
+    cfg.checkpoint_interval = Duration::from_secs(3600);
+    let node = MetaNode::start(cfg, rpc.clone(), Arc::new(|_: &SmEvent| {}))
+        .await
+        .unwrap();
+    assert!(
+        node.bootstrap(BTreeMap::from([(
+            1,
+            BasicNode {
+                addr: rpc.local_addr().to_string(),
+            },
+        )]))
+        .await
+        .unwrap()
+    );
+    wait_until("node 1 is leader", || node.leader() == Some(NodeId(1))).await;
+
+    for i in 0..10u64 {
+        node.propose(Command::SetRule {
+            name: format!("before-{i:03}"),
+            spec: "v0".into(),
+            expect_revision: None,
+        })
+        .await
+        .unwrap();
+    }
+    // Exercise `sync_db_and_wal` on BOTH `meta.sqlite` and `raft.sqlite`.
+    node.sync_barrier().await.unwrap();
+
+    let meta_shm = n1_dir.join("meta.sqlite-shm");
+    let raft_shm = n1_dir.join("raft.sqlite-shm");
+    let meta_shm_ino = std::fs::metadata(&meta_shm).unwrap().ino();
+    let raft_shm_ino = std::fs::metadata(&raft_shm).unwrap().ino();
+
+    // Run `check`, `open_existing`, and `LogStore::probe` from a SEPARATE process.
+    let exe = std::env::current_exe().unwrap();
+    let status = ProcCommand::new(exe)
+        .args([
+            "--exact",
+            "cross_process_probe_live_node_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(LIVE_PROBE_DIR_ENV, &n1_dir)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "cross-process probe of live MetaNode failed: {status}"
+    );
+
+    // Neither -shm inode may have been unlinked/replaced!
+    assert_eq!(
+        std::fs::metadata(&meta_shm).unwrap().ino(),
+        meta_shm_ino,
+        "live meta.sqlite-shm inode was unlinked/replaced after sync_barrier"
+    );
+    assert_eq!(
+        std::fs::metadata(&raft_shm).unwrap().ino(),
+        raft_shm_ino,
+        "live raft.sqlite-shm inode was unlinked/replaced after sync_barrier"
+    );
+
+    // Live daemon readers, 105 more acknowledged writes, and another sync_barrier
+    // must all succeed without I/O error 522.
+    {
+        let r = node.open_reader().unwrap();
+        let before: i64 = r
+            .query_row(
+                "SELECT count(*) FROM rules WHERE name LIKE 'before-%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 10);
+    }
+    for i in 0..105u64 {
+        node.propose(Command::SetRule {
+            name: format!("after-{i:03}"),
+            spec: format!("v-{i}"),
+            expect_revision: None,
+        })
+        .await
+        .unwrap();
+    }
+    let last_applied = node.applied_index();
+    node.sync_barrier().await.unwrap();
+
+    // Snapshot the live files BEFORE orderly shutdown (dropping -shm as after
+    // a hard kill) and verify all 115 rows survive in meta.sqlite AND all Raft
+    // entries up to `last_applied` survive in raft.sqlite!
+    let killed = tempfile::tempdir().unwrap();
+    for name in [
+        "meta.sqlite",
+        "meta.sqlite-wal",
+        "raft.sqlite",
+        "raft.sqlite-wal",
+    ] {
+        let src = n1_dir.join(name);
+        if src.exists() {
+            std::fs::copy(&src, killed.path().join(name)).unwrap();
+        }
+    }
+    node.shutdown().await;
+    rpc.shutdown();
+
+    let meta_conn = nest_meta::schema::open_existing(&killed.path().join("meta.sqlite"))
+        .unwrap()
+        .expect("killed meta.sqlite exists");
+    let total_rules: i64 = meta_conn
+        .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        total_rules, 115,
+        "all 105 post-probe acknowledged rows must survive in meta.sqlite after kill"
+    );
+    drop(meta_conn);
+
+    assert_eq!(
+        nest_raft::log_store::LogStore::probe(&killed.path().join("raft.sqlite"), NodeId(1))
+            .unwrap(),
+        nest_raft::log_store::Found::Current
+    );
+    let reopened_log =
+        nest_raft::log_store::LogStore::open(&killed.path().join("raft.sqlite"), NodeId(1))
+            .unwrap();
+    assert!(
+        reopened_log.last_index().unwrap().unwrap_or(0) >= last_applied,
+        "raft.sqlite must retain all acknowledged entries through {last_applied}"
+    );
+}

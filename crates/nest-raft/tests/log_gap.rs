@@ -268,11 +268,75 @@ async fn empty_purged_window_ends_only_the_stalled_stream() {
     receiver.shutdown();
 }
 
+const LOG_GAP_DMS_ENV: &str = "NEST_TEST_LOG_GAP_DMS_PATH";
+
+#[test]
+#[ignore]
+fn hold_raft_dms_lock_helper() {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    let path = std::env::var_os(LOG_GAP_DMS_ENV).expect("LOG_GAP_DMS_ENV set");
+    let file = std::fs::File::open(&path).unwrap();
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_RDLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = 128; // UNIX_SHM_DMS
+    fl.l_len = 1;
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
+    assert_eq!(rc, 0, "F_SETLK on raft -shm DMS byte failed");
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    drop(file);
+}
+
+fn spawn_dms_holder(
+    shm: &std::path::Path,
+) -> (
+    std::process::Child,
+    std::io::BufReader<std::process::ChildStdout>,
+) {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "hold_raft_dms_lock_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(LOG_GAP_DMS_ENV, shm)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "hold_raft_dms_lock_helper exited early");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+    (child, reader)
+}
+
 #[test]
 fn probe_recovers_multi_region_wal_with_stale_32k_shm() {
+    use std::os::unix::fs::MetadataExt;
+
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.sqlite");
     let cut = dir.path().join("raft.sqlite");
+    let cut_wal = dir.path().join("raft.sqlite-wal");
+    let cut_shm = dir.path().join("raft.sqlite-shm");
     let node = NodeId(7);
 
     let log = LogStore::open(&src, node).unwrap();
@@ -317,25 +381,91 @@ fn probe_recovers_multi_region_wal_with_stale_32k_shm() {
     }
 
     // Snapshot with QNAP-ZFS-style truncated 32 KiB -shm and zeroed page ends.
-    std::fs::copy(&src, &cut).unwrap();
-    std::fs::copy(
-        dir.path().join("src.sqlite-wal"),
-        dir.path().join("raft.sqlite-wal"),
-    )
-    .unwrap();
     let mut shm = std::fs::read(dir.path().join("src.sqlite-shm")).unwrap();
     shm.truncate(32 * 1024);
     for pg in 0..8usize {
         shm[pg * 4096 + 4095] = 0;
     }
-    std::fs::write(dir.path().join("raft.sqlite-shm"), &shm).unwrap();
+    let snapshot_qnap = |dst: &std::path::Path| {
+        let mut dst_wal = dst.as_os_str().to_owned();
+        dst_wal.push("-wal");
+        let mut dst_shm = dst.as_os_str().to_owned();
+        dst_shm.push("-shm");
+        std::fs::copy(&src, dst).unwrap();
+        std::fs::copy(dir.path().join("src.sqlite-wal"), &dst_wal).unwrap();
+        std::fs::write(&dst_shm, &shm).unwrap();
+    };
+    let cut_dms = dir.path().join("raft_dms.sqlite");
+    let cut_dms_wal = dir.path().join("raft_dms.sqlite-wal");
+    let cut_dms_shm = dir.path().join("raft_dms.sqlite-shm");
+    snapshot_qnap(&cut_dms);
+    snapshot_qnap(&cut);
     drop(db);
     drop(log);
+
+    // 1. With a cross-process DMS F_RDLCK holder: raw open_read reproduces exact
+    //    SQLITE_ERROR, and LogStore::probe refuses to unlink `-shm` or modify `-wal`.
+    let dms_shm_ino = std::fs::metadata(&cut_dms_shm).unwrap().ino();
+    let dms_wal_len = std::fs::metadata(&cut_dms_wal).unwrap().len();
+    {
+        let (mut child, _reader) = spawn_dms_holder(&cut_dms_shm);
+        let raw_err = nest_meta::open_read(&cut_dms)
+            .and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())))
+            .unwrap_err();
+        assert!(
+            matches!(
+                raw_err,
+                rusqlite::Error::SqliteFailure(err, _)
+                    if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
+            ),
+            "expected raw open_read on raft.sqlite to reproduce SQLITE_ERROR, got {raw_err:?}"
+        );
+        assert!(LogStore::probe(&cut_dms, node).is_err());
+        assert_eq!(
+            std::fs::metadata(&cut_dms_shm).unwrap().ino(),
+            dms_shm_ino,
+            "DMS-locked raft.sqlite-shm must not be unlinked"
+        );
+        assert_eq!(
+            std::fs::metadata(&cut_dms_wal).unwrap().len(),
+            dms_wal_len,
+            "DMS-locked raft.sqlite-wal must not be modified"
+        );
+        let _ = child.stdin.take();
+        let _ = child.wait();
+    }
+
+    // 2. Unowned (no live DMS holder): keep a hard link to the stale -shm inode.
+    //    Without our fix, SQLite calls ftruncate(3) and rewrites the same inode
+    //    (mutating `shm_watch`) and leaves `-wal` > 17 MiB. With our fix,
+    //    LogStore::probe bypasses `-shm` via WAL_HEAPMEMORY_MODE (leaving
+    //    `shm_watch` byte-for-byte identical), unlinks stale `-shm`, and
+    //    checkpoints `-wal` to 0 bytes.
+    let stale_shm_ino = std::fs::metadata(&cut_shm).unwrap().ino();
+    let shm_watch = dir.path().join("raft.sqlite-shm.watch");
+    std::fs::hard_link(&cut_shm, &shm_watch).unwrap();
 
     assert_eq!(
         LogStore::probe(&cut, node).unwrap(),
         nest_raft::log_store::Found::Current
     );
+    assert_eq!(
+        std::fs::read(&shm_watch).unwrap(),
+        shm,
+        "LogStore::probe must bypass and unlink stale -shm without calling ftruncate(3) on it"
+    );
+    assert_eq!(
+        std::fs::metadata(&cut_wal).map_or(0, |m| m.len()),
+        0,
+        "LogStore::probe recovery must checkpoint raft.sqlite-wal"
+    );
+    if let Ok(meta) = std::fs::metadata(&cut_shm) {
+        assert_ne!(
+            meta.ino(),
+            stale_shm_ino,
+            "stale raft.sqlite-shm inode must have been replaced"
+        );
+    }
     let reopened = LogStore::open(&cut, node).unwrap();
     assert_eq!(reopened.last_index().unwrap(), Some(seq - 1));
 }

@@ -36,6 +36,7 @@ pub struct LogStore {
     node: nest_types::NodeId,
     pub purged_next: Arc<AtomicU64>,
     db: Arc<Mutex<Connection>>,
+    _sync_fd: Arc<std::fs::File>,
     #[cfg(any(test, feature = "test-hooks"))]
     path: PathBuf,
     #[allow(dead_code)]
@@ -148,6 +149,12 @@ impl LogStore {
             }
         }
         let c = Connection::open(path)?;
+        let sync_fd = Arc::new(std::fs::File::open(path).map_err(|e| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(format!("opening sync fd for {}: {e}", path.display())),
+            )
+        })?);
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.pragma_update(None, "synchronous", "NORMAL")?;
         c.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -166,6 +173,7 @@ impl LogStore {
         let mem = Arc::new(Mutex::new(MemLog::default()));
         role.attach_log(LogDb {
             db: db.clone(),
+            sync_fd: sync_fd.clone(),
             path: path.to_path_buf(),
             ckpt: ckpt.clone(),
             mem: mem.clone(),
@@ -174,6 +182,7 @@ impl LogStore {
             node,
             purged_next: Arc::new(AtomicU64::new(next)),
             db,
+            _sync_fd: sync_fd,
             #[cfg(any(test, feature = "test-hooks"))]
             path: path.to_path_buf(),
             ckpt,
@@ -766,9 +775,11 @@ mod tests {
         let raft_path = dir.path().join("raft.sqlite");
         let meta_path = dir.path().join("meta.sqlite");
         let meta_conn = nest_meta::open_write(&meta_path).unwrap();
+        let meta_sync_fd = Arc::new(std::fs::File::open(&meta_path).unwrap());
         let meta_ckpt = crate::checkpoint::start(&meta_path, crate::checkpoint::INTERVAL);
         role.attach_meta(MetaDb {
             db: Arc::new(Mutex::new(meta_conn)),
+            sync_fd: meta_sync_fd,
             path: meta_path,
             ckpt: meta_ckpt,
         });

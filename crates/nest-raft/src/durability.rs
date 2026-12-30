@@ -80,6 +80,11 @@ impl MemLog {
 #[derive(Clone)]
 pub(crate) struct LogDb {
     pub(crate) db: Arc<Mutex<Connection>>,
+    /// Long-lived descriptor on `path` kept open for the connection's lifetime
+    /// (dropped AFTER `db`). POSIX drops all `fcntl` locks of a process on an
+    /// inode whenever ANY descriptor to that inode is closed, so `sync_db_and_wal`
+    /// must sync this persistent handle rather than opening and closing `path`.
+    pub(crate) sync_fd: Arc<std::fs::File>,
     pub(crate) path: PathBuf,
     pub(crate) ckpt: Checkpointer,
     pub(crate) mem: Arc<Mutex<MemLog>>,
@@ -88,6 +93,10 @@ pub(crate) struct LogDb {
 #[derive(Clone)]
 pub(crate) struct MetaDb {
     pub(crate) db: Arc<Mutex<Connection>>,
+    /// Long-lived descriptor on `path` kept open for the connection's lifetime
+    /// (dropped AFTER `db`) so syncing never closes an fd on `meta.sqlite` and
+    /// drops SQLite's POSIX `fcntl` locks.
+    pub(crate) sync_fd: Arc<std::fs::File>,
     pub(crate) path: PathBuf,
     pub(crate) ckpt: Checkpointer,
 }
@@ -146,35 +155,54 @@ fn sync_parent_dir(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
+pub(crate) fn sync_db_and_wal(db: &std::path::Path, db_fd: &std::fs::File) -> io::Result<()> {
     sync_wal(db)?;
-    match std::fs::File::open(db) {
-        Ok(f) => f.sync_data()?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    db_fd.sync_data()?;
     sync_parent_dir(db)
 }
 
-/// Best-effort bounded WAL checkpoint (`TRUNCATE`) run during orderly shutdown
-/// so neither learners (`LEARNER_WAL_THRESHOLD = 64 MiB`) nor voters under long
+fn is_sqlite_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Bounded WAL checkpoint (`TRUNCATE`) run during orderly shutdown so neither
+/// learners (`LEARNER_WAL_THRESHOLD = 64 MiB`) nor voters under long
 /// checkpoint intervals leave a large uncheckpointed WAL tail behind on disk.
-/// Never fails shutdown: `sync_db_and_wal` runs immediately afterwards so
-/// durability holds even if a lingering reader caused `busy != 0`.
-fn best_effort_checkpoint_truncate(
-    c: &Connection,
-    path: &std::path::Path,
-    restore_busy_timeout: Duration,
-) {
+///
+/// Only busy/locked outcomes (`busy != 0` or `SQLITE_BUSY`/`SQLITE_LOCKED`)
+/// are treated as non-fatal (`sync_db_and_wal` runs immediately afterwards so
+/// durability holds even when a lingering reader blocks truncation). Any other
+/// error (such as `SQLITE_IOERR`, `SQLITE_FULL`, or `SQLITE_CORRUPT`) is
+/// returned so a failed checkpoint fsync can never be masked by a subsequent
+/// `sync_db_and_wal` recording a clean stop.
+fn best_effort_checkpoint_truncate(c: &Connection, path: &std::path::Path) -> io::Result<()> {
+    let prev_ms: u64 = c
+        .pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(5_000);
     let _ = c.busy_timeout(Duration::from_millis(500));
-    match c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+    let res = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
         ))
-    }) {
-        Ok((0, _, _)) => {}
+    });
+    let _ = c.busy_timeout(Duration::from_millis(prev_ms));
+    match res {
+        Ok((0, log, checkpointed)) if log >= 0 && checkpointed >= 0 => Ok(()),
+        Ok((0, log, checkpointed)) => {
+            let msg = format!(
+                "shutdown WAL checkpoint(TRUNCATE) on {} returned unavailable WAL frame count (log={log}, checkpointed={checkpointed})",
+                path.display()
+            );
+            tracing::warn!(db = %path.display(), log, checkpointed, "{msg}");
+            Err(io::Error::other(msg))
+        }
         Ok((busy, log, checkpointed)) => {
             tracing::debug!(
                 db = %path.display(),
@@ -183,16 +211,25 @@ fn best_effort_checkpoint_truncate(
                 checkpointed,
                 "shutdown WAL checkpoint(TRUNCATE) incomplete; syncing WAL as-is"
             );
+            Ok(())
+        }
+        Err(e) if is_sqlite_busy(&e) => {
+            tracing::debug!(
+                db = %path.display(),
+                error = %e,
+                "shutdown WAL checkpoint(TRUNCATE) deferred because database is busy; syncing WAL as-is"
+            );
+            Ok(())
         }
         Err(e) => {
             tracing::warn!(
                 db = %path.display(),
                 error = %e,
-                "shutdown WAL checkpoint(TRUNCATE) failed; syncing WAL as-is"
+                "shutdown WAL checkpoint(TRUNCATE) failed"
             );
+            Err(sql(e))
         }
     }
-    let _ = c.busy_timeout(restore_busy_timeout);
 }
 
 fn sql(e: rusqlite::Error) -> io::Error {
@@ -623,7 +660,7 @@ impl RoleState {
             let applied_before = self.meta_applied();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _c = meta2.db.lock();
-                sync_db_and_wal(&meta2.path)
+                sync_db_and_wal(&meta2.path, &meta2.sync_fd)
             })
             .await
             .map_err(io::Error::other)??;
@@ -719,7 +756,7 @@ impl RoleState {
                         let _ = c.pragma_update(None, "synchronous", "NORMAL");
                         tx_res.map_err(sql)?;
                     }
-                    sync_db_and_wal(&log2.path)?;
+                    sync_db_and_wal(&log2.path, &log2.sync_fd)?;
                     Ok(())
                 })
                 .await
@@ -767,15 +804,15 @@ impl RoleState {
             let _guard = self.transition.read().await;
             let mem_active = log.as_ref().is_some_and(|l| l.mem.lock().active);
             if !mem_active {
-                let meta_path = meta.as_ref().map(|m| m.path.clone());
-                let log_path = log.as_ref().map(|l| l.path.clone());
+                let meta_sync = meta.as_ref().map(|m| (m.path.clone(), m.sync_fd.clone()));
+                let log_sync = log.as_ref().map(|l| (l.path.clone(), l.sync_fd.clone()));
                 let applied_before = self.meta_applied();
                 tokio::task::spawn_blocking(move || -> io::Result<()> {
-                    if let Some(p) = meta_path {
-                        sync_db_and_wal(&p)?;
+                    if let Some((p, fd)) = meta_sync {
+                        sync_db_and_wal(&p, &fd)?;
                     }
-                    if let Some(p) = log_path {
-                        sync_db_and_wal(&p)?;
+                    if let Some((p, fd)) = log_sync {
+                        sync_db_and_wal(&p, &fd)?;
                     }
                     Ok(())
                 })
@@ -790,8 +827,9 @@ impl RoleState {
         let _guard = self.transition.write().await;
         if let Some(meta) = meta {
             let path = meta.path.clone();
+            let sync_fd = meta.sync_fd.clone();
             let applied_before = self.meta_applied();
-            tokio::task::spawn_blocking(move || sync_db_and_wal(&path))
+            tokio::task::spawn_blocking(move || sync_db_and_wal(&path, &sync_fd))
                 .await
                 .map_err(io::Error::other)??;
             self.advance_local_durable_meta(applied_before);
@@ -827,9 +865,9 @@ impl RoleState {
             return tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let c = log2.db.lock();
                 if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &log2.path, Duration::ZERO);
+                    best_effort_checkpoint_truncate(&c, &log2.path)?;
                 }
-                sync_db_and_wal(&log2.path)
+                sync_db_and_wal(&log2.path, &log2.sync_fd)
             })
             .await
             .map_err(io::Error::other)?;
@@ -871,10 +909,10 @@ impl RoleState {
                 }
                 tx.commit().map_err(sql)?;
                 if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &log2.path, Duration::ZERO);
+                    best_effort_checkpoint_truncate(&c, &log2.path)?;
                 }
             }
-            sync_db_and_wal(&log2.path)
+            sync_db_and_wal(&log2.path, &log2.sync_fd)
         })
         .await
         .map_err(io::Error::other)??;
@@ -904,9 +942,9 @@ impl RoleState {
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let c = meta.db.lock();
                 if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &meta.path, Duration::from_secs(5));
+                    best_effort_checkpoint_truncate(&c, &meta.path)?;
                 }
-                sync_db_and_wal(&meta.path)
+                sync_db_and_wal(&meta.path, &meta.sync_fd)
             })
             .await
             .map_err(io::Error::other)??;
@@ -916,5 +954,80 @@ impl RoleState {
             self.flush_log_locked(&log, checkpoint_truncate).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy_timeout_ms(c: &Connection) -> i64 {
+        c.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn shutdown_checkpoint_truncate_skips_busy_propagates_non_busy_and_restores_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.sqlite");
+        let wal = dir.path().join("raft.sqlite-wal");
+
+        let writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+        assert_eq!(
+            busy_timeout_ms(&writer),
+            5_000,
+            "rusqlite default busy_timeout is 5000 ms"
+        );
+
+        // 1. Busy reader blocking TRUNCATE: returns Ok(()) and restores busy_timeout to 5000 ms.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        writer
+            .execute("INSERT INTO t (k, v) VALUES (1, 'busy-case')", [])
+            .unwrap();
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        best_effort_checkpoint_truncate(&writer, &path).unwrap();
+        assert_eq!(
+            busy_timeout_ms(&writer),
+            5_000,
+            "busy_timeout must be restored to 5000 ms after busy checkpoint"
+        );
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+
+        // 2. Clean TRUNCATE once reader releases snapshot: WAL shrinks to 0 bytes and timeout stays 5000 ms.
+        best_effort_checkpoint_truncate(&writer, &path).unwrap();
+        assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+        assert_eq!(busy_timeout_ms(&writer), 5_000);
+
+        // 3. Non-busy error (e.g. non-WAL rollback mode returns (-1,-1) or read-only connection
+        //    returns SQLITE_READONLY): MUST propagate Err instead of swallowing, and still restore
+        //    busy_timeout to 5000 ms.
+        writer
+            .execute("INSERT INTO t (k, v) VALUES (2, 'ro-err')", [])
+            .unwrap();
+        let ro =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(busy_timeout_ms(&ro), 5_000);
+        let err = best_effort_checkpoint_truncate(&ro, &path).unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "non-busy checkpoint error must propagate"
+        );
+        assert_eq!(
+            busy_timeout_ms(&ro),
+            5_000,
+            "busy_timeout must be restored even when checkpoint returns a non-busy error"
+        );
+        drop(ro);
+        drop(writer);
     }
 }
