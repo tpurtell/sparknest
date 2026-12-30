@@ -155,14 +155,9 @@ async fn a_read_fails_once_the_wait_is_spent() {
     v2.release(fh, None).await;
 }
 
-/// Start a new generation of `f` on `owner`, which has its only copy, as a
-/// write does, and read it on `reader` as soon as that host knows.
-async fn read_as_a_rewrite_starts(
-    c: &TestCluster,
-    f: FileId,
-    owner: u64,
-    reader: u64,
-) -> NestResult<Vec<u8>> {
+/// Open on the reader before granting a rewrite to the only holder.
+/// Return the handle once the reader has applied the grant.
+async fn start_rewrite(c: &TestCluster, f: FileId, owner: u64, reader: u64) -> u64 {
     let r = c.node(reader);
     let (fh, _) = r.vfs.open(f, 0).await.unwrap();
     let grant = Command::AcquireOwner {
@@ -173,8 +168,19 @@ async fn read_as_a_rewrite_starts(
         now: Timestamp::now(),
     };
     r.meta.propose(grant).await.unwrap();
-    let got = r.vfs.read(fh, 0, 64).await;
-    r.vfs.release(fh, None).await;
+    fh
+}
+
+async fn read_as_a_rewrite_starts(
+    c: &TestCluster,
+    f: FileId,
+    owner: u64,
+    reader: u64,
+) -> NestResult<Vec<u8>> {
+    let fh = start_rewrite(c, f, owner, reader).await;
+    let v = &c.node(reader).vfs;
+    let got = v.read(fh, 0, 64).await;
+    v.release(fh, None).await;
     got
 }
 
@@ -183,6 +189,8 @@ async fn read_as_a_rewrite_starts(
 #[cfg(debug_assertions)]
 async fn hold_worker(c: &TestCluster, owner: u64, f: FileId) -> std::sync::mpsc::Sender<()> {
     let v = &c.node(owner).vfs;
+    // before_delete is shared by all shards. A checkpoint can release old
+    // deletes together, so drain earlier work and unlink only the matching spare.
     c.node(owner).data.drain_ops().await;
     let mut seq = 0u64;
     let (spare_id, spare_name) = loop {
@@ -304,21 +312,20 @@ async fn a_read_waiting_for_a_rewrite_ends_with_the_daemon() {
     let c = ready_with(3, tuning).await;
     let f = file(&c, 1, "weights", b"old bytes").await;
     let _hold = hold_worker(&c, 1, f).await;
-    let ended = async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        c.node(2).vfs.end_waits();
-        Instant::now()
-    };
-    let read = async {
-        let r = read_as_a_rewrite_starts(&c, f, 1, 2).await;
-        (r, Instant::now())
-    };
-    let ((r, done), ended) = tokio::join!(read, ended);
-    assert_eq!(r, Err(NestError::Stale));
-    let late = done
-        .checked_duration_since(ended)
-        .expect("the read did not wait");
-    assert!(late < Duration::from_millis(500), "ended {late:?} late");
+    let fh = start_rewrite(&c, f, 1, 2).await;
+    let v = &c.node(2).vfs;
+    // Only the read may count toward the wait, never opening the handle
+    // or replicating the grant. Keep the same read alive across shutdown.
+    let mut read = std::pin::pin!(v.read(fh, 0, 64));
+    tokio::time::timeout(Duration::from_millis(700), &mut read)
+        .await
+        .expect_err("the read did not wait for the rewrite");
+    v.end_waits();
+    let got = tokio::time::timeout(Duration::from_millis(500), read)
+        .await
+        .expect("the read kept waiting after shutdown");
+    assert_eq!(got, Err(NestError::Stale));
+    v.release(fh, None).await;
 }
 
 /// The owner hears of the rewrite after the reader does.
