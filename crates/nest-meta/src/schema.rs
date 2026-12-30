@@ -1,7 +1,9 @@
 //! SQLite schema for `meta.sqlite` and connection setup.
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Highest supported database version. Schema 4 is opt-in through Raft,
 /// with a distinct snapshot ID key to fence older readers.
@@ -164,9 +166,92 @@ fn pragmas(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn wal_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push("-wal");
+    PathBuf::from(s)
+}
+
+fn shm_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push("-shm");
+    PathBuf::from(s)
+}
+
+fn has_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+fn is_sqlite_error(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if (err.extended_code & 0xff) == rusqlite::ffi::SQLITE_ERROR
+    )
+}
+
+fn should_retry_rw(path: &Path, e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)
+        || (is_sqlite_error(e) && (has_nonempty_file(&wal_path(path)) || shm_path(path).exists()))
+}
+
+/// Safely recover an unowned SQLite database whose `-shm` WAL-index may be
+/// stale or truncated (for example on QNAP `6.6.32-qnap` ZFS where SQLite's
+/// `ftruncate(shm, 3)` frees regions >= 32 KiB without zeroing page 0, so
+/// `walIndexTryHdr()` accepts a stale `mxFrame > 4,062` header and
+/// `walHashGet()` fails with `SQLITE_ERROR`, or smaller WALs silently read
+/// zeroed page-boundary hash slots).
+///
+/// Acquires SQLite's `locking_mode = EXCLUSIVE` lock on `path` (which
+/// immediately fails with `SQLITE_BUSY` when any other in-process or
+/// cross-process WAL connection holds `path`). Under `EXCLUSIVE` locking mode,
+/// SQLite opens the WAL in `WAL_HEAPMEMORY_MODE` without reading or mapping
+/// `<path>-shm`. While still holding the exclusive lock, we remove any stale
+/// `<path>-shm` file so subsequent normal opens allocate a fresh inode. On
+/// close, SQLite checkpoints and unlinks `<path>-wal` — unless
+/// `preserve_newer_schema` is set and `user_version > SCHEMA_VERSION`, in
+/// which case `NO_CKPT_ON_CLOSE` leaves `path` and `<path>-wal` untouched.
+fn recover_unowned_exclusive(
+    path: &Path,
+    busy_timeout: Duration,
+    preserve_newer_schema: bool,
+) -> rusqlite::Result<()> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.busy_timeout(busy_timeout)?;
+    c.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    if preserve_newer_schema {
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        }
+    }
+    let shm = shm_path(path);
+    match std::fs::remove_file(&shm) {
+        Ok(()) => {
+            tracing::info!(
+                path = %path.display(),
+                "recovered unowned SQLite WAL in exclusive mode and removed stale -shm"
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                path = %shm.display(),
+                error = %e,
+                "could not remove stale SQLite -shm file during exclusive recovery"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Open (creating and initializing if needed) the database for the single
 /// writer: the state machine.
 pub fn open_write(path: &Path) -> rusqlite::Result<Connection> {
+    if matches!(path.try_exists(), Ok(true)) && shm_path(path).exists() {
+        let _ = recover_unowned_exclusive(path, Duration::ZERO, true);
+    }
     let conn = Connection::open(path)?;
     pragmas(&conn)?;
     init(&conn)?;
@@ -175,21 +260,27 @@ pub fn open_write(path: &Path) -> rusqlite::Result<Connection> {
 
 /// The metadata at `path`, read-only. None only if there is no such file:
 /// one that cannot be read is an error. A daemon killed while it first
-/// opened a seed leaves a rollback journal, which only a writer can apply.
+/// opened a seed leaves a rollback journal, which only a writer can apply;
+/// a stale `-shm` left beside an unowned WAL database is scrubbed via an
+/// exclusive `WAL_HEAPMEMORY_MODE` pass before opening read-only.
 pub fn open_existing(path: &Path) -> rusqlite::Result<Option<Connection>> {
     if let Ok(false) = path.try_exists() {
         return Ok(None);
+    }
+    if shm_path(path).exists() {
+        let _ = recover_unowned_exclusive(path, Duration::ZERO, true);
     }
     let read = |c: Connection| {
         c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
         Ok(c)
     };
     match open_read(path).and_then(read) {
-        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly) => {
-            read(Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )?)?;
+        Err(e) if should_retry_rw(path, &e) => {
+            if recover_unowned_exclusive(path, Duration::from_millis(500), true).is_err() {
+                let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                c.busy_timeout(Duration::from_secs(5))?;
+                read(c)?;
+            }
             open_read(path).and_then(read).map(Some)
         }
         r => r.map(Some),
@@ -336,5 +427,48 @@ mod tests {
             .query_row("SELECT v FROM kv WHERE k = 'probe'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(probe, 7, "existing data survives");
+    }
+
+    #[test]
+    fn should_retry_rw_only_on_readonly_or_sqlite_error_with_wal_or_shm() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.sqlite");
+        let readonly_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            None,
+        );
+        let sql_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            None,
+        );
+        let notadb_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            None,
+        );
+        let corrupt_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        );
+
+        assert!(should_retry_rw(&p, &readonly_err));
+        assert!(!should_retry_rw(&p, &sql_err));
+        assert!(!should_retry_rw(&p, &notadb_err));
+        assert!(!should_retry_rw(&p, &corrupt_err));
+
+        // Empty -wal without -shm does not trigger SQLITE_ERROR retry.
+        std::fs::write(wal_path(&p), b"").unwrap();
+        assert!(!should_retry_rw(&p, &sql_err));
+
+        // Non-empty -wal triggers SQLITE_ERROR retry, never NOTADB/CORRUPT.
+        std::fs::write(wal_path(&p), b"wal-bytes").unwrap();
+        assert!(should_retry_rw(&p, &sql_err));
+        assert!(!should_retry_rw(&p, &notadb_err));
+        assert!(!should_retry_rw(&p, &corrupt_err));
+
+        // Presence of -shm alone also triggers SQLITE_ERROR retry.
+        std::fs::remove_file(wal_path(&p)).unwrap();
+        std::fs::write(shm_path(&p), b"shm").unwrap();
+        assert!(should_retry_rw(&p, &sql_err));
+        assert!(!should_retry_rw(&p, &notadb_err));
     }
 }

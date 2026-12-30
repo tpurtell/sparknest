@@ -267,3 +267,75 @@ async fn empty_purged_window_ends_only_the_stalled_stream() {
     factory.rpc.shutdown();
     receiver.shutdown();
 }
+
+#[test]
+fn probe_recovers_multi_region_wal_with_stale_32k_shm() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.sqlite");
+    let cut = dir.path().join("raft.sqlite");
+    let node = NodeId(7);
+
+    let log = LogStore::open(&src, node).unwrap();
+    let db = rusqlite::Connection::open(&src).unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    // Write > 4,062 frames (> 16.7 MiB, >= 64 KiB -shm) of contiguous entries.
+    let mut seq = 0u64;
+    let payload = "p".repeat(3600);
+    loop {
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut st = tx
+                .prepare_cached("INSERT OR REPLACE INTO log(idx,entry) VALUES (?1,?2)")
+                .unwrap();
+            for _ in 0..64 {
+                let e = Entry {
+                    log_id: id(seq),
+                    payload: EntryPayload::Normal(nest_raft::Request {
+                        client: 1,
+                        seq,
+                        cmd: nest_meta::Command::SetRule {
+                            name: format!("r-{seq:06}"),
+                            spec: payload.clone(),
+                            expect_revision: None,
+                        },
+                    }),
+                };
+                st.execute(rusqlite::params![
+                    seq as i64,
+                    postcard::to_stdvec(&e).unwrap()
+                ])
+                .unwrap();
+                seq += 1;
+            }
+        }
+        tx.commit().unwrap();
+        let wal_len = std::fs::metadata(dir.path().join("src.sqlite-wal")).map_or(0, |m| m.len());
+        let shm_len = std::fs::metadata(dir.path().join("src.sqlite-shm")).map_or(0, |m| m.len());
+        if wal_len > 17 * 1024 * 1024 && shm_len >= 65_536 {
+            break;
+        }
+    }
+
+    // Snapshot with QNAP-ZFS-style truncated 32 KiB -shm and zeroed page ends.
+    std::fs::copy(&src, &cut).unwrap();
+    std::fs::copy(
+        dir.path().join("src.sqlite-wal"),
+        dir.path().join("raft.sqlite-wal"),
+    )
+    .unwrap();
+    let mut shm = std::fs::read(dir.path().join("src.sqlite-shm")).unwrap();
+    shm.truncate(32 * 1024);
+    for pg in 0..8usize {
+        shm[pg * 4096 + 4095] = 0;
+    }
+    std::fs::write(dir.path().join("raft.sqlite-shm"), &shm).unwrap();
+    drop(db);
+    drop(log);
+
+    assert_eq!(
+        LogStore::probe(&cut, node).unwrap(),
+        nest_raft::log_store::Found::Current
+    );
+    let reopened = LogStore::open(&cut, node).unwrap();
+    assert_eq!(reopened.last_index().unwrap(), Some(seq - 1));
+}

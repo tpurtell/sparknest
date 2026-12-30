@@ -23,9 +23,9 @@ pub struct OfflineReport {
 pub fn fsck(cfg: &Config) -> anyhow::Result<OfflineReport> {
     let dir = &cfg.node.state_dir;
     let meta = dir.join("meta.sqlite");
-    let c =
-        rusqlite::Connection::open_with_flags(&meta, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .with_context(|| format!("opening {}", meta.display()))?;
+    let c = nest_meta::schema::open_existing(&meta)
+        .with_context(|| format!("opening {}", meta.display()))?
+        .ok_or_else(|| anyhow::anyhow!("opening {}: no such file", meta.display()))?;
     let live = cfg.node.id.live_store();
     let listed: HashSet<ObjectKey> = query::store_inventory(&c, live)?
         .into_iter()

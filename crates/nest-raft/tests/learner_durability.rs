@@ -420,3 +420,119 @@ async fn voter_orderly_shutdown_syncs_meta_before_raft() {
         n.rpc.shutdown();
     }
 }
+
+/// Regression test for #1680: a non-voting learner that accumulates > 4,062
+/// uncheckpointed WAL frames (> 16.7 MiB, multi-region `-shm`, below
+/// `LEARNER_WAL_THRESHOLD = 64 MiB`) checkpoints and truncates `meta.sqlite-wal`
+/// (and `raft.sqlite-wal`) to 0 bytes during orderly shutdown while preserving
+/// the `meta.sqlite`-before-`raft.sqlite` fsync order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn learner_orderly_shutdown_checkpoints_and_truncates_multi_region_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(id, start_node(dir.path(), id, 100_000).await);
+    }
+    let members: BTreeMap<u64, BasicNode> = nodes
+        .iter()
+        .map(|(&id, n)| {
+            (
+                id,
+                BasicNode {
+                    addr: n.rpc.local_addr().to_string(),
+                },
+            )
+        })
+        .collect();
+    assert!(nodes[&1].meta.bootstrap(members).await.unwrap());
+    let leader = wait_leader(&nodes).await;
+
+    let n4 = start_node(dir.path(), 4, 100_000).await;
+    let addr4 = n4.rpc.local_addr().to_string();
+    nodes.insert(4, n4);
+    nodes[&leader]
+        .meta
+        .add_node(NodeId(4), addr4, false)
+        .await
+        .unwrap();
+    wait_until("node 4 in learner mode", || {
+        nodes[&4].meta.is_learner_durability()
+    })
+    .await;
+
+    let n4_dir = dir.path().join("n4");
+    let meta_path = n4_dir.join("meta.sqlite");
+    let meta_wal = n4_dir.join("meta.sqlite-wal");
+    let meta_shm = n4_dir.join("meta.sqlite-shm");
+    let raft_wal = n4_dir.join("raft.sqlite-wal");
+
+    let hook = HookGuard::register(&n4_dir);
+    let payload = "r".repeat(3600);
+    let mut seq = 0u64;
+    loop {
+        let mut batch = Vec::with_capacity(32);
+        for _ in 0..32 {
+            seq += 1;
+            batch.push(Command::SetRule {
+                name: format!("wal-1680-{seq:06}"),
+                spec: payload.clone(),
+                expect_revision: None,
+            });
+        }
+        nodes[&leader]
+            .meta
+            .propose(Command::Batch(batch))
+            .await
+            .unwrap();
+        let target = nodes[&leader].meta.applied_index();
+        wait_until("node 4 applied batch", || {
+            nodes[&4].meta.applied_index() >= target
+        })
+        .await;
+        let wal_len = std::fs::metadata(&meta_wal).map_or(0, |m| m.len());
+        let shm_len = std::fs::metadata(&meta_shm).map_or(0, |m| m.len());
+        if wal_len > 17 * 1024 * 1024 && shm_len >= 65_536 {
+            break;
+        }
+    }
+    let applied_before_stop = nodes[&4].meta.applied_index();
+    assert_eq!(hook.stats().raft_disk_writes, 0);
+    assert_eq!(
+        hook.stats().total_fsyncs(),
+        0,
+        "learner below 64 MiB threshold must not run background checkpoints"
+    );
+
+    hook.reset_stats();
+    let n4 = nodes.remove(&4).unwrap();
+    assert!(n4.meta.shutdown().await);
+    n4.rpc.shutdown();
+    drop(n4);
+
+    let st = hook.stats();
+    assert!(
+        st.meta_fsyncs >= 1 && st.raft_disk_writes >= 1 && st.raft_fsyncs >= 1,
+        "orderly learner shutdown must sync meta and flush/sync raft: {st:?}"
+    );
+    assert_meta_synced_before_raft(&hook.events(), "multi-region WAL learner shutdown");
+    assert_eq!(
+        std::fs::metadata(&meta_wal).map_or(0, |m| m.len()),
+        0,
+        "orderly learner shutdown must truncate > 16.7 MiB meta.sqlite-wal to 0 bytes"
+    );
+    assert_eq!(
+        std::fs::metadata(&raft_wal).map_or(0, |m| m.len()),
+        0,
+        "orderly learner shutdown must truncate raft.sqlite-wal to 0 bytes"
+    );
+    nest_meta::schema::check(&meta_path).unwrap();
+    let applied = nest_raft::seed::applied_of(&meta_path)
+        .unwrap()
+        .expect("applied_of present");
+    assert_eq!(applied.1, applied_before_stop);
+
+    for (_, n) in nodes {
+        n.meta.shutdown().await;
+        n.rpc.shutdown();
+    }
+}

@@ -156,6 +156,45 @@ pub(crate) fn sync_db_and_wal(db: &std::path::Path) -> io::Result<()> {
     sync_parent_dir(db)
 }
 
+/// Best-effort bounded WAL checkpoint (`TRUNCATE`) run during orderly shutdown
+/// so neither learners (`LEARNER_WAL_THRESHOLD = 64 MiB`) nor voters under long
+/// checkpoint intervals leave a large uncheckpointed WAL tail behind on disk.
+/// Never fails shutdown: `sync_db_and_wal` runs immediately afterwards so
+/// durability holds even if a lingering reader caused `busy != 0`.
+fn best_effort_checkpoint_truncate(
+    c: &Connection,
+    path: &std::path::Path,
+    restore_busy_timeout: Duration,
+) {
+    let _ = c.busy_timeout(Duration::from_millis(500));
+    match c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((0, _, _)) => {}
+        Ok((busy, log, checkpointed)) => {
+            tracing::debug!(
+                db = %path.display(),
+                busy,
+                log,
+                checkpointed,
+                "shutdown WAL checkpoint(TRUNCATE) incomplete; syncing WAL as-is"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                db = %path.display(),
+                error = %e,
+                "shutdown WAL checkpoint(TRUNCATE) failed; syncing WAL as-is"
+            );
+        }
+    }
+    let _ = c.busy_timeout(restore_busy_timeout);
+}
+
 fn sql(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
@@ -760,10 +799,10 @@ impl RoleState {
         let Some(log) = log else {
             return Ok(());
         };
-        self.flush_log_locked(&log).await
+        self.flush_log_locked(&log, false).await
     }
 
-    async fn flush_log_locked(&self, log: &LogDb) -> io::Result<()> {
+    async fn flush_log_locked(&self, log: &LogDb, checkpoint_truncate: bool) -> io::Result<()> {
         let snap = {
             let m = log.mem.lock();
             if !m.active {
@@ -786,7 +825,10 @@ impl RoleState {
         let Some(snap) = snap else {
             let log2 = log.clone();
             return tokio::task::spawn_blocking(move || -> io::Result<()> {
-                let _c = log2.db.lock();
+                let c = log2.db.lock();
+                if checkpoint_truncate {
+                    best_effort_checkpoint_truncate(&c, &log2.path, Duration::ZERO);
+                }
                 sync_db_and_wal(&log2.path)
             })
             .await
@@ -828,6 +870,9 @@ impl RoleState {
                     put_state(&tx, "vote", &v).map_err(sql)?;
                 }
                 tx.commit().map_err(sql)?;
+                if checkpoint_truncate {
+                    best_effort_checkpoint_truncate(&c, &log2.path, Duration::ZERO);
+                }
             }
             sync_db_and_wal(&log2.path)
         })
@@ -847,13 +892,20 @@ impl RoleState {
     /// Syncs `meta.sqlite` BEFORE `raft.sqlite` so a power cut mid-shutdown
     /// never leaves `raft.sqlite` ahead of durable `meta.sqlite`, and a power
     /// cut immediately after orderly stop never loses uncheckpointed WAL frames
-    /// while `run.json` records a clean shutdown.
+    /// while `run.json` records a clean shutdown. When shutdown was not caused
+    /// by a fatal storage error, also runs a bounded best-effort
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` on each database before syncing so
+    /// clean restarts do not inherit multi-region uncheckpointed WAL files.
     pub(crate) async fn flush_on_shutdown(&self) -> io::Result<()> {
         let _guard = self.transition.write().await;
+        let checkpoint_truncate = self.fatal_error().is_none();
         if let Some(meta) = self.meta.get().cloned() {
             let applied_before = self.meta_applied();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
-                let _c = meta.db.lock();
+                let c = meta.db.lock();
+                if checkpoint_truncate {
+                    best_effort_checkpoint_truncate(&c, &meta.path, Duration::from_secs(5));
+                }
                 sync_db_and_wal(&meta.path)
             })
             .await
@@ -861,7 +913,7 @@ impl RoleState {
             self.advance_local_durable_meta(applied_before);
         }
         if let Some(log) = self.log.get().cloned() {
-            self.flush_log_locked(&log).await?;
+            self.flush_log_locked(&log, checkpoint_truncate).await?;
         }
         Ok(())
     }

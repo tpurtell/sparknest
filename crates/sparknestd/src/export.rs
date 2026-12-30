@@ -40,8 +40,9 @@ fn object_path(roots: &[PathBuf], file: u64, generation: u64) -> Option<PathBuf>
 }
 
 pub fn run(a: &ExportArgs) -> Result<ExportReport> {
-    let c =
-        nest_meta::open_read(&a.meta).with_context(|| format!("opening {}", a.meta.display()))?;
+    let c = nest_meta::schema::open_existing(&a.meta)
+        .with_context(|| format!("opening {}", a.meta.display()))?
+        .ok_or_else(|| anyhow::anyhow!("opening {}: no such file", a.meta.display()))?;
     let entries =
         nest_place::backup::walk_structure(&c, &a.path).map_err(|e| anyhow::anyhow!("{e}"))?;
     if entries.is_empty() {

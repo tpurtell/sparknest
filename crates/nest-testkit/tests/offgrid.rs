@@ -784,3 +784,119 @@ async fn a_copy_that_fails_is_not_counted_as_done() {
     assert_eq!((h.total_files, h.total_bytes), (1, 1 << 20), "{job:?}");
     assert_eq!(holders(&c, f), [1]);
 }
+
+/// Regression test for #1680: an off-grid learner with > 4,062 uncheckpointed
+/// WAL frames (> 16.7 MiB, multi-region `-shm`) cleanly truncates its WAL on
+/// orderly stop, AND even when restarted from an uncheckpointed > 16.7 MiB WAL
+/// paired with a QNAP-ZFS-truncated 32 KiB `-shm` (and `set_aside: true` after
+/// a cluster re-found), passes `schema::check`, rejoins the new incarnation
+/// cleanly, and preserves its sole-copy objects with zero losses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn offgrid_learner_restarts_and_rejoins_after_refound_with_multi_region_wal() {
+    let mut c = with_offgrid(3, 4).await;
+    c.eventually("learner durability active", Duration::from_secs(10), |c| {
+        c.node(4).meta.is_learner_durability()
+    })
+    .await;
+
+    // A file held solely on off-grid learner 4 (like eyrie's sole copies).
+    let sole_payload = b"sole-copy-on-offgrid-learner-survives-1680";
+    let sole = file(&c, 4, "offgrid-sole.bin", sole_payload).await;
+    assert_eq!(holders(&c, sole), [4]);
+
+    // Grow learner 4's meta.sqlite-wal past 4,062 frames (> 17 MiB, >= 64 KiB -shm)
+    // while staying strictly below LEARNER_WAL_THRESHOLD (64 MiB).
+    let leader = c.wait_leader().await;
+    let n4_dir = c.state_dir(4);
+    let meta_path = n4_dir.join("meta.sqlite");
+    let meta_wal = n4_dir.join("meta.sqlite-wal");
+    let meta_shm = n4_dir.join("meta.sqlite-shm");
+    let spec = "w".repeat(3600);
+    let mut seq = 0u64;
+    loop {
+        let mut batch = Vec::with_capacity(32);
+        for _ in 0..32 {
+            seq += 1;
+            batch.push(Command::SetRule {
+                name: format!("og-1680-{seq:06}"),
+                spec: spec.clone(),
+                expect_revision: None,
+            });
+        }
+        c.node(leader)
+            .meta
+            .propose(Command::Batch(batch))
+            .await
+            .unwrap();
+        c.converge().await;
+        let wal_len = std::fs::metadata(&meta_wal).map_or(0, |m| m.len());
+        let shm_len = std::fs::metadata(&meta_shm).map_or(0, |m| m.len());
+        if wal_len > 17 * 1024 * 1024 && shm_len >= 65_536 {
+            break;
+        }
+    }
+
+    // Snapshot learner 4's uncheckpointed > 17 MiB WAL + QNAP-truncated 32 KiB
+    // `-shm` BEFORE orderly shutdown truncates it.
+    let saved = tempfile::tempdir().unwrap();
+    std::fs::copy(&meta_path, saved.path().join("meta.sqlite")).unwrap();
+    std::fs::copy(&meta_wal, saved.path().join("meta.sqlite-wal")).unwrap();
+    let mut truncated_shm = std::fs::read(&meta_shm).unwrap();
+    truncated_shm.truncate(32 * 1024);
+    for pg in 0..8usize {
+        truncated_shm[pg * 4096 + 4095] = 0;
+    }
+    std::fs::write(saved.path().join("meta.sqlite-shm"), &truncated_shm).unwrap();
+
+    // Orderly stop on learner 4 must truncate its > 17 MiB WAL to 0 bytes.
+    c.stop(4).await;
+    assert_eq!(
+        std::fs::metadata(&meta_wal).map_or(0, |m| m.len()),
+        0,
+        "orderly learner stop must truncate meta.sqlite-wal"
+    );
+
+    // Re-found the 3 voters into a brand-new cluster incarnation while learner 4
+    // is stopped (mirrors the 2026-12-30 aviary/eyrie re-found scenario).
+    for id in 1..=3 {
+        c.power_loss(id, None).await;
+    }
+    c.restart_many(&[1, 2, 3]).await;
+    c.wait_leader().await;
+    c.converge().await;
+    let new_inc = c.node(1).meta.incarnation();
+    assert!(new_inc.is_some(), "re-found must create a new incarnation");
+
+    // Put back the uncheckpointed > 17 MiB WAL + QNAP-truncated 32 KiB -shm
+    // and set_aside=true run.json (as left by pre-fix 0.11.4 Exit::LeftBehind).
+    // Remove old files first so the copied snapshot gets fresh inodes (never
+    // truncating a previously mmapped `-shm` inode in place).
+    for f in [&meta_path, &meta_wal, &meta_shm] {
+        let _ = std::fs::remove_file(f);
+    }
+    std::fs::copy(saved.path().join("meta.sqlite"), &meta_path).unwrap();
+    std::fs::copy(saved.path().join("meta.sqlite-wal"), &meta_wal).unwrap();
+    std::fs::copy(saved.path().join("meta.sqlite-shm"), &meta_shm).unwrap();
+    std::fs::write(
+        n4_dir.join("run.json"),
+        r#"{"boot_id":"recovery pending","clean":false,"refound":null,"recovery":{"set_aside":true,"plan":null,"raft_sound":null}}"#,
+    )
+    .unwrap();
+
+    // Learner 4 must pass schema::check, join the re-founded cluster cleanly,
+    // pass recovery fsck with 0 lost files, and keep serving its sole copy.
+    c.restart(4).await;
+    c.eventually(
+        "off-grid learner rejoined new incarnation and serving",
+        Duration::from_secs(20),
+        |c| {
+            c.node(4).data.caught_up()
+                && c.node(4).data.session().is_some()
+                && c.node(4).meta.incarnation() == new_inc
+        },
+    )
+    .await;
+    let rep = c.node(4).recovery.as_ref().expect("recovery fsck ran");
+    assert_eq!(rep.lost(), 0, "unexpected lost files on rejoin: {rep:?}");
+    assert_eq!(read_all(&c, 1, sole).await, sole_payload);
+}

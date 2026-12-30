@@ -74,10 +74,9 @@ pub enum Found {
 impl LogStore {
     /// Inspect `raft.sqlite` without changing it.
     pub fn probe(path: &Path, node: nest_types::NodeId) -> rusqlite::Result<Found> {
-        if !path.exists() {
+        let Some(c) = nest_meta::schema::open_existing(path)? else {
             return Ok(Found::Empty);
-        }
-        let c = Connection::open(path)?;
+        };
         let has_tables: bool = c.query_row(
             "SELECT count(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN ('log', 'state')",
             [],
