@@ -864,10 +864,13 @@ impl RoleState {
             let log2 = log.clone();
             return tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let c = log2.db.lock();
-                if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &log2.path)?;
-                }
-                sync_db_and_wal(&log2.path, &log2.sync_fd)
+                let ckpt_res = if checkpoint_truncate {
+                    best_effort_checkpoint_truncate(&c, &log2.path)
+                } else {
+                    Ok(())
+                };
+                let sync_res = sync_db_and_wal(&log2.path, &log2.sync_fd);
+                ckpt_res.and(sync_res)
             })
             .await
             .map_err(io::Error::other)?;
@@ -880,7 +883,7 @@ impl RoleState {
             .max(snap.last_purged.map_or(0, |l| l.index.saturating_add(1)));
         let log2 = log.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            {
+            let ckpt_res = {
                 let mut c = log2.db.lock();
                 #[cfg(any(test, feature = "test-hooks"))]
                 storage_hook::on_disk_write(&log2.path);
@@ -909,10 +912,13 @@ impl RoleState {
                 }
                 tx.commit().map_err(sql)?;
                 if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &log2.path)?;
+                    best_effort_checkpoint_truncate(&c, &log2.path)
+                } else {
+                    Ok(())
                 }
-            }
-            sync_db_and_wal(&log2.path, &log2.sync_fd)
+            };
+            let sync_res = sync_db_and_wal(&log2.path, &log2.sync_fd);
+            ckpt_res.and(sync_res)
         })
         .await
         .map_err(io::Error::other)??;
@@ -934,32 +940,58 @@ impl RoleState {
     /// by a fatal storage error, also runs a bounded best-effort
     /// `PRAGMA wal_checkpoint(TRUNCATE)` on each database before syncing so
     /// clean restarts do not inherit multi-region uncheckpointed WAL files.
+    ///
+    /// If `meta.sqlite`'s shutdown checkpoint fails, `sync_db_and_wal` still
+    /// runs on `meta.sqlite` and (provided that sync succeeds, preserving the
+    /// `meta`-before-`raft` invariant) `raft.sqlite` is still flushed and
+    /// synced before returning the first error.
     pub(crate) async fn flush_on_shutdown(&self) -> io::Result<()> {
         let _guard = self.transition.write().await;
         let checkpoint_truncate = self.fatal_error().is_none();
+        let mut first_err: Option<io::Error> = None;
         if let Some(meta) = self.meta.get().cloned() {
             let applied_before = self.meta_applied();
-            tokio::task::spawn_blocking(move || -> io::Result<()> {
-                let c = meta.db.lock();
-                if checkpoint_truncate {
-                    best_effort_checkpoint_truncate(&c, &meta.path)?;
-                }
-                sync_db_and_wal(&meta.path, &meta.sync_fd)
-            })
-            .await
-            .map_err(io::Error::other)??;
-            self.advance_local_durable_meta(applied_before);
+            let (ckpt_res, sync_res) =
+                tokio::task::spawn_blocking(move || -> (io::Result<()>, io::Result<()>) {
+                    let c = meta.db.lock();
+                    let ckpt_res = if checkpoint_truncate {
+                        best_effort_checkpoint_truncate(&c, &meta.path)
+                    } else {
+                        Ok(())
+                    };
+                    let sync_res = sync_db_and_wal(&meta.path, &meta.sync_fd);
+                    (ckpt_res, sync_res)
+                })
+                .await
+                .map_err(io::Error::other)?;
+            if let Err(e) = ckpt_res {
+                first_err = Some(e);
+            }
+            if let Err(e) = sync_res {
+                return Err(first_err.unwrap_or(e));
+            }
+            if first_err.is_none() {
+                self.advance_local_durable_meta(applied_before);
+            }
         }
-        if let Some(log) = self.log.get().cloned() {
-            self.flush_log_locked(&log, checkpoint_truncate).await?;
+        if let Some(log) = self.log.get().cloned()
+            && let Err(e) = self.flush_log_locked(&log, checkpoint_truncate).await
+            && first_err.is_none()
+        {
+            first_err = Some(e);
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_hook::{DbKind, EventKind, HookGuard};
+    use openraft::entry::RaftEntry;
 
     fn busy_timeout_ms(c: &Connection) -> i64 {
         c.pragma_query_value(None, "busy_timeout", |r| r.get(0))
@@ -1029,5 +1061,207 @@ mod tests {
         );
         drop(ro);
         drop(writer);
+    }
+
+    #[tokio::test]
+    async fn flush_on_shutdown_syncs_meta_and_flushes_raft_when_meta_checkpoint_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("meta.sqlite");
+        let raft_path = dir.path().join("raft.sqlite");
+        let raft_wal = dir.path().join("raft.sqlite-wal");
+
+        // Create a real WAL-mode meta.sqlite with an uncheckpointed WAL, then
+        // attach a read-only handle so meta's shutdown checkpoint fails with
+        // SQLITE_READONLY while sync_db_and_wal on meta still succeeds.
+        let meta_writer = Connection::open(&meta_path).unwrap();
+        meta_writer
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        meta_writer
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        meta_writer
+            .execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let meta_ro =
+            Connection::open_with_flags(&meta_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let meta_sync_fd = Arc::new(std::fs::File::open(&meta_path).unwrap());
+
+        // Create a real WAL-mode raft.sqlite with a learner MemLog entry
+        // waiting to be flushed during shutdown.
+        let raft_conn = Connection::open(&raft_path).unwrap();
+        raft_conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        raft_conn
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        raft_conn
+            .execute_batch(
+                "CREATE TABLE log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL);
+                 CREATE TABLE state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+        let raft_sync_fd = Arc::new(std::fs::File::open(&raft_path).unwrap());
+
+        let role = RoleState::new_with_interval(nest_types::NodeId(4), Duration::from_secs(3600));
+        let meta_ckpt =
+            crate::checkpoint::start_with_fatal(&meta_path, Duration::from_secs(3600), None);
+        let raft_ckpt =
+            crate::checkpoint::start_with_fatal(&raft_path, Duration::from_secs(3600), None);
+        meta_ckpt.set_paused();
+        raft_ckpt.set_paused();
+        role.attach_meta(MetaDb {
+            db: Arc::new(Mutex::new(meta_ro)),
+            sync_fd: meta_sync_fd,
+            path: meta_path.clone(),
+            ckpt: meta_ckpt.clone(),
+        });
+        let vote = Vote::new_committed(1, 1);
+        let log_id = LogId::new(*vote.leader_id(), 1);
+        let mem = Arc::new(Mutex::new(MemLog {
+            active: true,
+            vote: Some(vote),
+            committed: Some(log_id),
+            last_purged: None,
+            disk_valid_end: 1,
+            entries: BTreeMap::from([(1, Entry::new_blank(log_id))]),
+        }));
+        role.attach_log(LogDb {
+            db: Arc::new(Mutex::new(raft_conn)),
+            sync_fd: raft_sync_fd,
+            path: raft_path.clone(),
+            ckpt: raft_ckpt.clone(),
+            mem: mem.clone(),
+        });
+        role.record_meta_applied(7);
+
+        let hook = HookGuard::register(dir.path());
+        let err = role
+            .flush_on_shutdown()
+            .await
+            .expect_err("meta checkpoint error must still be returned");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty error from meta checkpoint failure"
+        );
+        assert_eq!(
+            role.local_durable_meta_index(),
+            0,
+            "failed meta checkpoint must not advance local_durable_meta"
+        );
+
+        let events = hook.events();
+        let first_meta_sync = events
+            .iter()
+            .position(|e| e.db == DbKind::Meta && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+            .unwrap_or_else(|| panic!("expected meta sync_db_and_wal event in {events:?}"));
+        let first_raft_op = events
+            .iter()
+            .position(|e| e.db == DbKind::Raft)
+            .unwrap_or_else(|| panic!("expected raft flush event in {events:?}"));
+        let has_raft_sync = events
+            .iter()
+            .any(|e| e.db == DbKind::Raft && e.kind == EventKind::Fsync(FsyncKind::SyncWal));
+        assert!(
+            first_meta_sync < first_raft_op && has_raft_sync,
+            "meta sync must run before raft flush/sync even on meta checkpoint error: {events:?}"
+        );
+
+        // Verify the learner's buffered Raft entry actually flushed to disk and
+        // its WAL was truncated to 0 bytes.
+        let verify_raft = Connection::open(&raft_path).unwrap();
+        let count: i64 = verify_raft
+            .query_row("SELECT count(*) FROM log WHERE idx = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "buffered learner Raft entry must be persisted");
+        assert_eq!(std::fs::metadata(&raft_wal).map_or(0, |m| m.len()), 0);
+
+        role.stop_checkpointers();
+        drop(verify_raft);
+        drop(meta_writer);
+    }
+
+    #[tokio::test]
+    async fn flush_on_shutdown_returns_first_error_when_both_checkpoints_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("meta.sqlite");
+        let raft_path = dir.path().join("raft.sqlite");
+
+        // Rollback-mode meta.sqlite causes best_effort_checkpoint_truncate to
+        // return (-1, -1) with an error message naming `meta.sqlite`.
+        let meta_conn = Connection::open(&meta_path).unwrap();
+        meta_conn
+            .execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let meta_sync_fd = Arc::new(std::fs::File::open(&meta_path).unwrap());
+
+        // WAL-mode raft.sqlite opened read-only causes raft's checkpoint to
+        // fail with SQLITE_READONLY (a distinct second error).
+        let raft_writer = Connection::open(&raft_path).unwrap();
+        raft_writer
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        raft_writer
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        raft_writer
+            .execute_batch(
+                "CREATE TABLE log (idx INTEGER PRIMARY KEY); INSERT INTO log VALUES (1);",
+            )
+            .unwrap();
+        let raft_ro =
+            Connection::open_with_flags(&raft_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let raft_sync_fd = Arc::new(std::fs::File::open(&raft_path).unwrap());
+
+        let role = RoleState::new_with_interval(nest_types::NodeId(1), Duration::from_secs(3600));
+        let meta_ckpt =
+            crate::checkpoint::start_with_fatal(&meta_path, Duration::from_secs(3600), None);
+        let raft_ckpt =
+            crate::checkpoint::start_with_fatal(&raft_path, Duration::from_secs(3600), None);
+        meta_ckpt.set_paused();
+        raft_ckpt.set_paused();
+        role.attach_meta(MetaDb {
+            db: Arc::new(Mutex::new(meta_conn)),
+            sync_fd: meta_sync_fd,
+            path: meta_path.clone(),
+            ckpt: meta_ckpt,
+        });
+        role.attach_log(LogDb {
+            db: Arc::new(Mutex::new(raft_ro)),
+            sync_fd: raft_sync_fd,
+            path: raft_path.clone(),
+            ckpt: raft_ckpt,
+            mem: Arc::new(Mutex::new(MemLog::default())),
+        });
+
+        let hook = HookGuard::register(dir.path());
+        let err = role
+            .flush_on_shutdown()
+            .await
+            .expect_err("expected first (meta) checkpoint error");
+        assert!(
+            err.to_string().contains("meta.sqlite"),
+            "flush_on_shutdown must return the first error (meta), got: {err}"
+        );
+
+        let events = hook.events();
+        let meta_sync = events
+            .iter()
+            .position(|e| e.db == DbKind::Meta && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+            .unwrap_or_else(|| panic!("expected meta sync in {events:?}"));
+        let raft_sync = events
+            .iter()
+            .position(|e| e.db == DbKind::Raft && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+            .unwrap_or_else(|| panic!("expected raft sync in {events:?}"));
+        assert!(
+            meta_sync < raft_sync,
+            "meta sync must precede raft sync when both checkpoints fail: {events:?}"
+        );
+
+        role.stop_checkpointers();
+        drop(raft_writer);
     }
 }

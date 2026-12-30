@@ -148,8 +148,11 @@ impl LogStore {
                 ));
             }
         }
+        // Declare `sync_fd` before `c` so even on an early `?` error return,
+        // `c` drops first and closes its SQLite connection before `sync_fd`.
+        let sync_fd;
         let c = Connection::open(path)?;
-        let sync_fd = Arc::new(std::fs::File::open(path).map_err(|e| {
+        sync_fd = Arc::new(std::fs::File::open(path).map_err(|e| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
                 Some(format!("opening sync fd for {}: {e}", path.display())),

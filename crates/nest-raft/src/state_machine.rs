@@ -181,8 +181,11 @@ impl StateMachine {
                 Some(e.to_string()),
             )
         })?;
+        // Declare `sync_fd` before `c` so even on an early `?` error return,
+        // `c` drops first and closes its SQLite connection before `sync_fd`.
+        let sync_fd;
         let c = nest_meta::open_write(&meta_path)?;
-        let sync_fd = Arc::new(std::fs::File::open(&meta_path).map_err(|e| {
+        sync_fd = Arc::new(std::fs::File::open(&meta_path).map_err(|e| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
                 Some(format!("opening sync fd for {}: {e}", meta_path.display())),
