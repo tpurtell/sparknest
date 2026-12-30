@@ -1,5 +1,5 @@
 //! Partial power-loss recovery when intact voters return to a leaderless
-//! running minority of their own incarnation (#1433, ADR-123, Review #5388).
+//! running minority of their own incarnation (#1433, ADR-124, Review #5388).
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -2004,4 +2004,238 @@ async fn successive_refounds_advertise_current_incarnation_applied_not_stale_par
         );
     }
     stop_running(&mut c).await;
+}
+
+/// Verify end-to-end `#1433` + `#1680` + `#1626` shutdown & reopen interaction:
+/// 1. Orderly shutdown of a degraded-cluster voter (`durable_log = true`) under
+///    a 3600 s checkpoint interval truncates BOTH `meta.sqlite-wal` and
+///    `raft.sqlite-wal` to 0 bytes (`#1680`), records `clean: true`, preserves
+///    `durable_log = true` on disk, and still rejoins a leaderless running
+///    group without re-founding (`#1433`).
+/// 2. A stale `-shm` left beside an unowned `raft.sqlite` is recovered cleanly
+///    through `open_existing` by `LogStore::last_log_id`,
+///    `is_durable_log_on_disk`, `repair_state_on_disk`, and `saved_vote` even
+///    before `LogStore::probe` runs (`#1680` + `#1433`).
+/// 3. Fatal storage checkpoint error (`Exit::Fatal` -> `shutdown_inner(false)`)
+///    skips `end_clean()` and persists a dirty recovery marker (`mark_dirty`)
+///    so BOTH same-boot and reboot restarts classify as `Prior::HostCrashed`
+///    (dirty) (`#1433` Review #5394 + `#1626` + `#1680`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn shutdown_1680_wal_truncate_fatal_dirty_marker_and_stale_shm_rejoin() {
+    let mut tuning = nest_testkit::fast_tuning();
+    tuning.checkpoint_interval = Duration::from_secs(3600);
+    let mut c = TestCluster::start_with(5, tuning).await;
+    c.eventually("5 voters serving", Duration::from_secs(15), |c| {
+        (1..=5).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+
+    let inc0 = c.node(1).meta.incarnation();
+
+    // 1. Stop voter 5 so adaptive durable_log engages on {1..4}.
+    c.stop(5).await;
+    c.eventually(
+        "durable_log engaged on 4 online voters",
+        Duration::from_secs(10),
+        |c| (1..=4).all(|i| c.node(i).meta.is_durable_log()),
+    )
+    .await;
+
+    let leader = c.wait_leader().await;
+    // Pick a follower voter with non-empty uncheckpointed WALs under 3600 s interval.
+    let follower = (1..=4).find(|&i| i != leader).unwrap();
+    let f0 = write_file(&c, follower, "base-1680").await;
+    let f1 = write_file(&c, follower, "degraded-1680").await;
+    c.converge().await;
+
+    let fdir = c.state_dir(follower);
+    assert!(
+        std::fs::metadata(fdir.join("meta.sqlite-wal")).map_or(0, |m| m.len()) > 0,
+        "expected uncheckpointed meta.sqlite-wal before shutdown"
+    );
+    assert!(
+        std::fs::metadata(fdir.join("raft.sqlite-wal")).map_or(0, |m| m.len()) > 0,
+        "expected uncheckpointed raft.sqlite-wal before shutdown"
+    );
+
+    // Snapshot follower's uncheckpointed raft.sqlite + raft.sqlite-wal into an
+    // unowned temp dir BEFORE orderly shutdown truncates them, then plant a
+    // stale `-shm` next to it (mirroring an unowned post-power-loss DB).
+    let unowned = tempfile::tempdir().unwrap();
+    let unowned_raft = unowned.path().join("raft.sqlite");
+    let unowned_wal = unowned.path().join("raft.sqlite-wal");
+    let unowned_shm = unowned.path().join("raft.sqlite-shm");
+    let shm_watch = unowned.path().join("raft.sqlite-shm.watch");
+    std::fs::copy(fdir.join("raft.sqlite"), &unowned_raft).unwrap();
+    std::fs::copy(fdir.join("raft.sqlite-wal"), &unowned_wal).unwrap();
+    let stale_bytes = vec![0xA5u8; 32_768];
+    std::fs::write(&unowned_shm, &stale_bytes).unwrap();
+    std::fs::hard_link(&unowned_shm, &shm_watch).unwrap();
+    let stale_shm_ino = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&unowned_shm).unwrap().ino()
+    };
+
+    // Orderly stop must truncate BOTH WALs to 0 bytes (#1680), record clean: true,
+    // and preserve durable_log = true on disk (#1433).
+    c.stop(follower).await;
+    assert_eq!(
+        std::fs::metadata(fdir.join("meta.sqlite-wal")).map_or(0, |m| m.len()),
+        0,
+        "orderly voter shutdown must truncate meta.sqlite-wal (#1680)"
+    );
+    assert_eq!(
+        std::fs::metadata(fdir.join("raft.sqlite-wal")).map_or(0, |m| m.len()),
+        0,
+        "orderly voter shutdown must truncate raft.sqlite-wal (#1680)"
+    );
+    let raw_clean: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fdir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(raw_clean["clean"].as_bool(), Some(true), "{raw_clean}");
+    assert!(
+        nest_raft::log_store::LogStore::is_durable_log_on_disk(&fdir.join("raft.sqlite")).unwrap(),
+        "durable_log = true must survive orderly shutdown WAL truncation"
+    );
+
+    // 2. Verify #1433's static helpers recover an unowned raft.sqlite with an
+    //    uncheckpointed WAL + stale `-shm` cleanly via open_existing (#1680)
+    //    even before LogStore::probe runs.
+    assert!(
+        nest_raft::log_store::LogStore::is_durable_log_on_disk(&unowned_raft).unwrap(),
+        "is_durable_log_on_disk must recover stale -shm and see durable_log = true from WAL"
+    );
+    assert!(
+        nest_raft::log_store::LogStore::last_log_id(&unowned_raft)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        nest_raft::log_store::LogStore::repair_state_on_disk(&unowned_raft).unwrap(),
+        (false, None)
+    );
+    assert!(
+        nest_raft::log_store::LogStore::saved_vote(&unowned_raft)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        std::fs::read(&shm_watch).unwrap(),
+        stale_bytes,
+        "open_existing must bypass stale -shm via WAL_HEAPMEMORY_MODE without mutating its inode"
+    );
+    assert_eq!(
+        std::fs::metadata(&unowned_wal).map_or(0, |m| m.len()),
+        0,
+        "open_existing exclusive recovery must checkpoint unowned raft.sqlite-wal"
+    );
+    if let Ok(meta) = std::fs::metadata(&unowned_shm) {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            meta.ino(),
+            stale_shm_ino,
+            "open_existing exclusive recovery must unlink the stale raft.sqlite-shm inode"
+        );
+    }
+
+    // Cut power to the leader (no handoff) so the 2 remaining running voters
+    // lose quorum and enter leaderless Running, then restart `follower` to
+    // prove it still rejoins the leaderless running group cleanly (#1433).
+    let remaining: Vec<u64> = (1..=4).filter(|&i| i != leader && i != follower).collect();
+    cut_power(&mut c, &[leader], &remaining, &[None]).await;
+    wait_leaderless(&c, &remaining).await;
+    c.restart(follower).await;
+    c.wait_leader().await;
+    c.converge().await;
+    assert_eq!(
+        c.node(follower).meta.incarnation(),
+        inc0,
+        "rejoined voter must preserve incarnation without re-founding"
+    );
+    assert_eq!(read_all(&c, follower, f0).await, b"base-1680");
+    assert_eq!(read_all(&c, follower, f1).await, b"degraded-1680");
+
+    // 3. Fatal storage checkpoint error (Exit::Fatal -> shutdown_inner(false))
+    //    must retain a dirty recovery marker (RunState::mark_dirty) so BOTH
+    //    same-boot and reboot restarts classify as dirty (Prior::HostCrashed).
+    c.restart(leader).await;
+    c.restart(5).await;
+    c.eventually("all 5 serving", Duration::from_secs(15), |c| {
+        (1..=5).all(|i| c.node(i).data.caught_up() && c.node(i).data.session().is_some())
+    })
+    .await;
+    let cur_leader = c.wait_leader().await;
+    let doomed = (1..=5).find(|&i| i != cur_leader).unwrap();
+    let doomed_dir = c.state_dir(doomed);
+    let doomed_boot = c.boot_id(doomed);
+    c.node(doomed)
+        .meta
+        .set_checkpoint_min_fatal_duration(Duration::from_millis(100));
+    let fatal_hook = nest_raft::storage_hook::HookGuard::register(&doomed_dir);
+    fatal_hook.set_checkpoint_fail(true);
+    // Lower checkpoint interval to 1 s via cluster setting so checkpointer triggers quickly.
+    c.node(cur_leader)
+        .meta
+        .propose(nest_meta::Command::SetSetting {
+            name: "wal-checkpoint-secs".into(),
+            value: Some(1),
+        })
+        .await
+        .unwrap();
+    // Drive writes until doomed's checkpointer trips fatal_error().
+    let mut seq = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while c.node(doomed).meta.fatal_error().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "doomed voter did not hit fatal checkpoint error in time"
+        );
+        seq += 1;
+        c.node(cur_leader)
+            .meta
+            .propose(nest_meta::Command::SetSetting {
+                name: format!("fatal-trigger-{seq}"),
+                value: Some(seq),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Drive Node::run's Exit::Fatal -> shutdown_inner(false) path.
+    let fatal_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.node(doomed).run(std::future::pending()),
+    )
+    .await
+    .expect("Node::run must exit on fatal storage error");
+    assert!(fatal_res.is_err(), "expected Exit::Fatal error");
+    drop(fatal_hook);
+
+    let raw_fatal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(doomed_dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(
+        raw_fatal["clean"].as_bool(),
+        Some(false),
+        "Exit::Fatal must never record clean: true ({raw_fatal})"
+    );
+    assert!(
+        !raw_fatal["recovery"].is_null(),
+        "Exit::Fatal must persist dirty recovery marker ({raw_fatal})"
+    );
+    let (_, prior_same) = RunState::begin(&doomed_dir, &doomed_boot).unwrap();
+    assert!(
+        prior_same.dirty(),
+        "same-boot restart after Exit::Fatal must be dirty, got {prior_same:?}"
+    );
+    let (_, prior_reboot) = RunState::begin(&doomed_dir, "next-boot").unwrap();
+    assert!(
+        prior_reboot.dirty(),
+        "reboot after Exit::Fatal must be dirty, got {prior_reboot:?}"
+    );
+
+    // Stop the remaining live nodes cleanly (doomed already shut down inside Node::run).
+    for i in c.running() {
+        if i != doomed {
+            c.stop(i).await;
+        }
+    }
 }

@@ -4802,7 +4802,7 @@ Neither side counted the other, leaving five up voters permanently stuck
    commit fsyncs) and non-voting learners remain off disk (`MemLog`, #1460).
    Whenever any committed voter misses heartbeats past `election_max_ms`, the
    leader switches itself and online committed voters (`RaftReq::DurableLog`)
-   into durable Raft log mode: `sync_wal()` + persisted `state['durable_log']
+   into durable Raft log mode: `sync_db_and_wal()` + persisted `state['durable_log']
    = true` under `PRAGMA synchronous = FULL`, keeping `synchronous=FULL` on
    all voter appends until all committed voters stay healthy continuously for
    `10 * election_max_ms` (when `durable_log = false` is fsynced under `FULL`
@@ -4864,7 +4864,7 @@ Neither side counted the other, leaving five up voters permanently stuck
    `RejoinState`.** OpenRaft `0.10.0-alpha.35` (`leader_id_adv`) totally orders
    `LogId` by `(term, node_id, index)`, not `(term, index)`. `HELLO Info`
    appends trailing `rejoin_state: RejoinState`:
-   - `Unknown`: pre-#1433 builds (0.10.3–0.11.4), strictly **fail-closed**
+   - `Unknown`: pre-#1433 builds (0.10.3–0.11.6), strictly **fail-closed**
      (never counted for leaderless rejoin).
    - `Ineligible`: non-voters, pending uncommitted learner→voter promotions,
      founding seeds, set-aside/fenced/relaxed-dirty hosts, or hosts busy with

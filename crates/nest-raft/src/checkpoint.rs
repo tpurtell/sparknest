@@ -749,9 +749,7 @@ fn start_inner(
 
 /// Make everything committed to `db` so far durable now: fsync its WAL.
 /// Used for the metadata barrier behind an application's fsync.
-pub fn sync_wal(db: &Path) -> std::io::Result<()> {
-    #[cfg(any(test, feature = "test-hooks"))]
-    crate::storage_hook::on_fsync(db, crate::storage_hook::FsyncKind::SyncWal);
+pub(crate) fn sync_wal_io(db: &Path) -> std::io::Result<()> {
     let mut wal = db.as_os_str().to_owned();
     wal.push("-wal");
     match std::fs::File::open(PathBuf::from(wal)) {
@@ -760,6 +758,12 @@ pub fn sync_wal(db: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+pub fn sync_wal(db: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::storage_hook::on_fsync(db, crate::storage_hook::FsyncKind::SyncWal);
+    sync_wal_io(db)
 }
 
 #[cfg(test)]

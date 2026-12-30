@@ -163,6 +163,18 @@ pub(crate) fn sync_db_and_wal(db: &std::path::Path, db_fd: &std::fs::File) -> io
     sync_parent_dir(db)
 }
 
+/// Sync `raft.sqlite` + its WAL + parent directory during adaptive durable-log
+/// mode certification or dirty-repair completion (`#1433`), reporting
+/// `FsyncKind::DurableLog` to test hooks separately from `Sync` barrier /
+/// shutdown `FsyncKind::SyncWal` events.
+pub(crate) fn sync_durable_log(db: &std::path::Path, db_fd: &std::fs::File) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    storage_hook::on_fsync(db, FsyncKind::DurableLog);
+    crate::checkpoint::sync_wal_io(db)?;
+    db_fd.sync_data()?;
+    sync_parent_dir(db)
+}
+
 fn is_sqlite_busy(e: &rusqlite::Error) -> bool {
     matches!(
         e.sqlite_error_code(),
@@ -1314,5 +1326,145 @@ mod tests {
 
         role.stop_checkpointers();
         drop(raft_writer);
+    }
+
+    /// Verify `#1433` + `#1680` shutdown interaction on a voter in durable-log
+    /// (`synchronous=FULL`) mode:
+    /// 1. Injected shutdown sync failure on `meta.sqlite` fails closed before
+    ///    touching `raft.sqlite` (preserving `meta`-before-`raft` and leaving
+    ///    `local_durable_meta_index` unadvanced).
+    /// 2. Injected shutdown sync failure on `raft.sqlite` alone still finishes
+    ///    `meta.sqlite` truncate+sync, then returns `Err` on `raft.sqlite`.
+    /// 3. Clean `flush_on_shutdown()` truncates BOTH `meta.sqlite-wal` and
+    ///    `raft.sqlite-wal` to 0 bytes (`#1680`), syncs `meta` before `raft`,
+    ///    advances `local_durable_meta_index`, and preserves `durable_log = true`
+    ///    on disk (`#1433`).
+    #[tokio::test]
+    async fn flush_on_shutdown_truncates_durable_log_voter_and_honors_shutdown_sync_fail_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dir = dir.path().join("meta");
+        let raft_dir = dir.path().join("raft");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::create_dir_all(&raft_dir).unwrap();
+        let meta_path = meta_dir.join("meta.sqlite");
+        let meta_wal = meta_dir.join("meta.sqlite-wal");
+        let raft_path = raft_dir.join("raft.sqlite");
+        let raft_wal = raft_dir.join("raft.sqlite-wal");
+
+        let meta_conn = Connection::open(&meta_path).unwrap();
+        meta_conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        meta_conn
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        meta_conn
+            .execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let meta_sync_fd = Arc::new(std::fs::File::open(&meta_path).unwrap());
+
+        let raft_conn = Connection::open(&raft_path).unwrap();
+        raft_conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        raft_conn
+            .pragma_update(None, "synchronous", "FULL")
+            .unwrap();
+        raft_conn
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        raft_conn
+            .execute_batch(
+                "CREATE TABLE log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL);
+                 CREATE TABLE state (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;",
+            )
+            .unwrap();
+        put_state(&raft_conn, "durable_log", &true).unwrap();
+        let raft_sync_fd = Arc::new(std::fs::File::open(&raft_path).unwrap());
+
+        assert!(std::fs::metadata(&meta_wal).unwrap().len() > 0);
+        assert!(std::fs::metadata(&raft_wal).unwrap().len() > 0);
+
+        let role = RoleState::new_with_interval(nest_types::NodeId(1), Duration::from_secs(3600));
+        let meta_ckpt =
+            crate::checkpoint::start_with_fatal(&meta_path, Duration::from_secs(3600), None);
+        let raft_ckpt =
+            crate::checkpoint::start_with_fatal(&raft_path, Duration::from_secs(3600), None);
+        meta_ckpt.set_paused();
+        raft_ckpt.set_paused();
+        role.attach_meta(MetaDb {
+            db: Arc::new(Mutex::new(meta_conn)),
+            sync_fd: meta_sync_fd,
+            path: meta_path.clone(),
+            ckpt: meta_ckpt,
+        });
+        role.attach_log(LogDb {
+            db: Arc::new(Mutex::new(raft_conn)),
+            sync_fd: raft_sync_fd,
+            path: raft_path.clone(),
+            ckpt: raft_ckpt,
+            mem: Arc::new(Mutex::new(MemLog::default())),
+            durable_log: Arc::new(AtomicBool::new(true)),
+            durable_requested: Arc::new(AtomicBool::new(true)),
+        });
+        role.record_meta_applied(11);
+
+        // 1. Fail shutdown sync on meta.sqlite: must fail before touching raft.sqlite.
+        let meta_hook = HookGuard::register(&meta_dir);
+        let raft_hook = HookGuard::register(&raft_dir);
+        meta_hook.set_shutdown_sync_fail(true);
+        let err = role
+            .flush_on_shutdown()
+            .await
+            .expect_err("injected meta shutdown sync failure must propagate");
+        assert!(err.to_string().contains("injected shutdown sync EIO"));
+        assert_eq!(role.local_durable_meta_index(), 0);
+        assert!(
+            raft_hook.events().is_empty(),
+            "meta shutdown sync failure must short-circuit before raft.sqlite: {:?}",
+            raft_hook.events()
+        );
+        assert!(std::fs::metadata(&meta_wal).unwrap().len() > 0);
+        assert!(std::fs::metadata(&raft_wal).unwrap().len() > 0);
+
+        // 2. Fail shutdown sync on raft.sqlite only: meta flushes, raft fails.
+        meta_hook.set_shutdown_sync_fail(false);
+        raft_hook.set_shutdown_sync_fail(true);
+        let err = role
+            .flush_on_shutdown()
+            .await
+            .expect_err("injected raft shutdown sync failure must propagate");
+        assert!(err.to_string().contains("injected shutdown sync EIO"));
+        assert_eq!(role.local_durable_meta_index(), 11);
+        assert_eq!(std::fs::metadata(&meta_wal).map_or(0, |m| m.len()), 0);
+        assert!(std::fs::metadata(&raft_wal).unwrap().len() > 0);
+
+        // 3. Clean shutdown flush truncates BOTH WALs and preserves durable_log = true.
+        raft_hook.set_shutdown_sync_fail(false);
+        let all_hook = HookGuard::register(dir.path());
+        role.flush_on_shutdown()
+            .await
+            .expect("clean durable-log voter shutdown flush must succeed");
+        assert_eq!(std::fs::metadata(&meta_wal).map_or(0, |m| m.len()), 0);
+        assert_eq!(std::fs::metadata(&raft_wal).map_or(0, |m| m.len()), 0);
+        let events = all_hook.events();
+        let meta_sync = events
+            .iter()
+            .position(|e| e.db == DbKind::Meta && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+            .unwrap_or_else(|| panic!("expected meta sync in {events:?}"));
+        let raft_sync = events
+            .iter()
+            .position(|e| e.db == DbKind::Raft && e.kind == EventKind::Fsync(FsyncKind::SyncWal))
+            .unwrap_or_else(|| panic!("expected raft sync in {events:?}"));
+        assert!(
+            meta_sync < raft_sync,
+            "meta must sync before raft: {events:?}"
+        );
+        assert!(
+            crate::log_store::LogStore::is_durable_log_on_disk(&raft_path).unwrap(),
+            "durable_log = true must survive clean shutdown WAL truncation"
+        );
+
+        role.stop_checkpointers();
     }
 }

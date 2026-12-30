@@ -1176,7 +1176,7 @@ pub async fn decide(
         // Going on with intact Raft state gives nothing up, and this host may
         // be what running voters of the same incarnation lack for a quorum
         // (either to confirm an existing leader or to elect one when the leader
-        // was among the lost hosts, #1433 / ADR-123).
+        // was among the lost hosts, #1433 / ADR-124).
         //
         // Safety (zero split-brain, zero committed-entry overwrite):
         // - `intact_voter` requires configured + committed Raft voter

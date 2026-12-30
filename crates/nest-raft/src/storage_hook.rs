@@ -31,6 +31,7 @@ pub enum FsyncKind {
     Checkpoint,
     SyncWal,
     PromotionFlush,
+    DurableLog,
 }
 
 /// Ordered storage event recorded by a [`HookGuard`] (used to verify exact
@@ -56,6 +57,7 @@ struct Counters {
     checkpoint_fsyncs: AtomicU64,
     sync_wal_fsyncs: AtomicU64,
     promotion_fsyncs: AtomicU64,
+    durable_log_fsyncs: AtomicU64,
     raft_disk_writes: AtomicU64,
     meta_disk_writes: AtomicU64,
 }
@@ -70,6 +72,7 @@ pub struct Stats {
     pub checkpoint_fsyncs: u64,
     pub sync_wal_fsyncs: u64,
     pub promotion_fsyncs: u64,
+    pub durable_log_fsyncs: u64,
     pub raft_disk_writes: u64,
     pub meta_disk_writes: u64,
 }
@@ -174,6 +177,7 @@ impl HookGuard {
             checkpoint_fsyncs: c.checkpoint_fsyncs.load(Ordering::Relaxed),
             sync_wal_fsyncs: c.sync_wal_fsyncs.load(Ordering::Relaxed),
             promotion_fsyncs: c.promotion_fsyncs.load(Ordering::Relaxed),
+            durable_log_fsyncs: c.durable_log_fsyncs.load(Ordering::Relaxed),
             raft_disk_writes: c.raft_disk_writes.load(Ordering::Relaxed),
             meta_disk_writes: c.meta_disk_writes.load(Ordering::Relaxed),
         }
@@ -198,6 +202,7 @@ impl HookGuard {
         c.checkpoint_fsyncs.store(0, Ordering::Relaxed);
         c.sync_wal_fsyncs.store(0, Ordering::Relaxed);
         c.promotion_fsyncs.store(0, Ordering::Relaxed);
+        c.durable_log_fsyncs.store(0, Ordering::Relaxed);
         c.raft_disk_writes.store(0, Ordering::Relaxed);
         c.meta_disk_writes.store(0, Ordering::Relaxed);
         self.state.events.lock().clear();
@@ -272,6 +277,11 @@ pub(crate) fn on_fsync(path: &Path, kind: FsyncKind) {
             }
             FsyncKind::PromotionFlush => {
                 h.counters.promotion_fsyncs.fetch_add(1, Ordering::Relaxed);
+            }
+            FsyncKind::DurableLog => {
+                h.counters
+                    .durable_log_fsyncs
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
         let ev = HookEvent {

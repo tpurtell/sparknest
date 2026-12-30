@@ -39,7 +39,7 @@ pub struct LogStore {
     repair_pending: Arc<AtomicBool>,
     repair_floor: Arc<Mutex<Option<LogId>>>,
     db: Arc<Mutex<Connection>>,
-    _sync_fd: Arc<std::fs::File>,
+    sync_fd: Arc<std::fs::File>,
     path: PathBuf,
     #[allow(dead_code)]
     ckpt: crate::checkpoint::Checkpointer,
@@ -141,10 +141,9 @@ impl LogStore {
     /// or purge record has been stored yet (e.g. a wiped or freshly opened
     /// database before any cluster state arrived).
     pub fn last_log_id(path: &Path) -> rusqlite::Result<Option<LogId>> {
-        if !path.exists() {
+        let Some(c) = nest_meta::schema::open_existing(path)? else {
             return Ok(None);
-        }
-        let c = Connection::open(path)?;
+        };
         let has_tables: bool = c.query_row(
             "SELECT count(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN ('log', 'state')",
             [],
@@ -161,10 +160,9 @@ impl LogStore {
     /// no dirty-rejoin repair is pending, proving zero un-fsynced WAL rollback
     /// (#1433 / Review #5394).
     pub fn is_durable_log_on_disk(path: &Path) -> rusqlite::Result<bool> {
-        if !path.exists() {
+        let Some(c) = nest_meta::schema::open_existing(path)? else {
             return Ok(false);
-        }
-        let c = Connection::open(path)?;
+        };
         let has_state: bool = c.query_row(
             "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
             [],
@@ -184,10 +182,9 @@ impl LogStore {
     /// persisted in `raft.sqlite` under `PRAGMA synchronous = FULL` (#1433 /
     /// Review #5394).
     pub fn repair_state_on_disk(path: &Path) -> rusqlite::Result<(bool, Option<LogId>)> {
-        if !path.exists() {
+        let Some(c) = nest_meta::schema::open_existing(path)? else {
             return Ok((false, None));
-        }
-        let c = Connection::open(path)?;
+        };
         let has_state: bool = c.query_row(
             "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
             [],
@@ -204,10 +201,9 @@ impl LogStore {
     /// The fsynced Raft [`Vote`] (`save_vote`, always written under
     /// `PRAGMA synchronous = FULL`, ADR-026) persisted in `raft.sqlite`, if any.
     pub fn saved_vote(path: &Path) -> rusqlite::Result<Option<Vote>> {
-        if !path.exists() {
+        let Some(c) = nest_meta::schema::open_existing(path)? else {
             return Ok(None);
-        }
-        let c = Connection::open(path)?;
+        };
         let has_state: bool = c.query_row(
             "SELECT count(*) = 1 FROM sqlite_master WHERE type = 'table' AND name = 'state'",
             [],
@@ -304,7 +300,7 @@ impl LogStore {
             repair_pending,
             repair_floor,
             db,
-            _sync_fd: sync_fd,
+            sync_fd,
             path: path.to_path_buf(),
             ckpt,
             mem,
@@ -375,6 +371,7 @@ impl LogStore {
             return Ok(());
         }
         let path = self.path.clone();
+        let sync_fd = self.sync_fd.clone();
         let durable_log = self.durable_log.clone();
         let durable_requested = self.durable_requested.clone();
         let repair_floor = self.repair_floor.clone();
@@ -384,7 +381,7 @@ impl LogStore {
                 return Ok(());
             }
             c.pragma_update(None, "synchronous", "FULL")?;
-            crate::checkpoint::sync_wal(&path).map_err(|e| {
+            crate::durability::sync_durable_log(&path, &sync_fd).map_err(|e| {
                 rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
                     Some(e.to_string()),
@@ -414,13 +411,14 @@ impl LogStore {
             return Ok(());
         }
         let path = self.path.clone();
+        let sync_fd = self.sync_fd.clone();
         let durable_log = self.durable_log.clone();
         let durable_requested = self.durable_requested.clone();
         let repair_pending = self.repair_pending.clone();
         let repair_floor = self.repair_floor.clone();
         self.blocking(move |c| {
             c.pragma_update(None, "synchronous", "FULL")?;
-            crate::checkpoint::sync_wal(&path).map_err(|e| {
+            crate::durability::sync_durable_log(&path, &sync_fd).map_err(|e| {
                 rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
                     Some(e.to_string()),
@@ -471,6 +469,7 @@ impl LogStore {
             return Ok(());
         }
         let path = self.path.clone();
+        let sync_fd = self.sync_fd.clone();
         let durable_log = self.durable_log.clone();
         let durable_requested = self.durable_requested.clone();
         let repair_pending = self.repair_pending.clone();
@@ -487,7 +486,7 @@ impl LogStore {
                 if durable_log.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                crate::checkpoint::sync_wal(&path).map_err(|e| {
+                crate::durability::sync_durable_log(&path, &sync_fd).map_err(|e| {
                     rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
                         Some(e.to_string()),
@@ -916,6 +915,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 return Ok(());
             }
         }
+        let durable = self.durable_log.clone();
+        let durable_requested = self.durable_requested.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let path = self.path.clone();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -926,7 +927,24 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 crate::storage_hook::on_disk_write(&path);
                 crate::storage_hook::maybe_wal_restart_fsync(c, &path, &pending);
             }
-            Self::put_state(c, "committed", &committed)
+            // OpenRaft allows `committed` to lag across crashes; keeping it at
+            // `synchronous=NORMAL` even while `durable_log` fsyncs every
+            // `append`/`save_vote`/`truncate`/`purge` avoids a redundant second
+            // fsync on every leader commit between broadcasting `leader_commit`
+            // and returning `client_write` (#1433).
+            let restore_full =
+                durable.load(Ordering::Acquire) || durable_requested.load(Ordering::Acquire);
+            if restore_full {
+                c.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            let r = Self::put_state(c, "committed", &committed);
+            if restore_full {
+                let restore = c.pragma_update(None, "synchronous", "FULL");
+                r?;
+                restore?;
+                return Ok(());
+            }
+            r
         })
         .await
     }
@@ -1227,11 +1245,12 @@ mod tests {
         assert_eq!(LogStore::last_log_id(&raft_path).unwrap(), Some(e2.log_id));
 
         // Enabling durable_log persists on disk, sets synchronous=FULL, and
-        // stays FULL even across save_vote.
+        // stays FULL across both save_vote and save_committed.
         store.set_durable_log(true).await.unwrap();
         assert!(store.is_durable_log());
         assert!(LogStore::is_durable_log_on_disk(&raft_path).unwrap());
         store.save_vote(&Vote::new(3, 1)).await.unwrap();
+        store.save_committed(Some(e2.log_id)).await.unwrap();
         let sync_level: i64 = store
             .db
             .lock()
@@ -1239,7 +1258,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             sync_level, 2,
-            "durable_log must keep synchronous=FULL across save_vote"
+            "durable_log must keep synchronous=FULL across save_vote and save_committed"
         );
 
         // Reopening preserves durable_log = true and synchronous=FULL.
