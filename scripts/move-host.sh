@@ -63,9 +63,9 @@ fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 # Each view to a file of its own (nest net's JSON outgrows an argument).
-cluster_json() { "$BIN/nest" --json cluster ls > "$TMP/cluster.json"; echo "$TMP/cluster.json"; }
-status_json() { "$BIN/nest" --json status > "$TMP/status.json"; echo "$TMP/status.json"; }
-net_json() { "$BIN/nest" --json net > "$TMP/net.json"; echo "$TMP/net.json"; }
+cluster_json() { "$BIN/nest" --json cluster ls > "$TMP/cluster.json" && echo "$TMP/cluster.json"; }
+status_json() { "$BIN/nest" --json status > "$TMP/status.json" && echo "$TMP/status.json"; }
+net_json() { "$BIN/nest" --json net > "$TMP/net.json" && echo "$TMP/net.json"; }
 
 fail=0
 bad() { echo "  FAIL: $*"; fail=1; }
@@ -252,11 +252,12 @@ sync_configs() {
   "$BIN/nest" cluster sync-configs
 }
 
-verify() {
-  echo "verify $host as $role:"
+verify_once() {
   local c s n
-  c=$(cluster_json); s=$(status_json); n=$(net_json)
-  python3 -I - "$host" "$role" "$c" "$s" "$n" <<'EOF' || fail=1
+  c=$(cluster_json) || return 1
+  s=$(status_json) || return 1
+  n=$(net_json) || return 1
+  python3 -I - "$host" "$role" "$c" "$s" "$n" <<'EOF'
 import json, sys
 host, role = sys.argv[1:3]
 c, s, net = (json.load(open(f)) for f in sys.argv[3:6])
@@ -293,6 +294,29 @@ sys.exit(rc)
 EOF
 }
 
+verify() {
+  local wait=${1:-0} deadline out remaining
+  deadline=$((SECONDS + wait))
+  if [ "$wait" -gt 0 ]; then
+    echo "verify $host as $role (waiting up to ${wait}s for serving and links):"
+  else
+    echo "verify $host as $role:"
+  fi
+  while true; do
+    if out=$(verify_once 2>&1); then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    remaining=$((deadline - SECONDS))
+    if [ "$remaining" -le 0 ]; then
+      printf '%s\n' "$out"
+      fail=1
+      return 0
+    fi
+    sleep $((remaining < 2 ? remaining : 2))
+  done
+}
+
 case "$cmd" in
   check)
     check_cluster; check_host
@@ -318,7 +342,7 @@ case "$cmd" in
       || { echo "$host: restart or wait-ready failed; it keeps its new role: check it, or cutover back"; exit 1; }
     update_cluster_env
     sync_configs
-    sleep 5; verify
+    verify 30
     [ $fail = 0 ] && echo "$host moved to $role" || { echo "moved, but verify found problems (above)"; exit 1; } ;;
   sync-configs) sync_configs ;;
   verify) verify; [ $fail = 0 ] || exit 1 ;;
