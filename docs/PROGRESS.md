@@ -3,6 +3,46 @@
 Newest first. One entry per meaningful step: what landed, what was measured,
 what is next. Keep entries short; link to benchmarks and ADRs.
 
+## 2026-12-30 — Version 0.11.6: release notes
+
+- **Stale SQLite `-shm` recovery and orderly shutdown WAL truncation (#1680):**
+  Fixed QNAP `6.6.32-qnap` ZFS restart crash-loops where `ftruncate(shm, 3)`
+  left stale page-0 `WalIndexHdr` headers with zeroed page-boundary hash slots
+  and caused `SQLITE_ERROR` (`SQL logic error`) on `> 4,062`-frame (`> 16.7 MiB`)
+  learner WALs. `nest_meta::schema::{open_existing, open_write}` now scrubs
+  stale `-shm` files on unowned databases via `locking_mode = EXCLUSIVE`
+  (`WAL_HEAPMEMORY_MODE`) with a DMS byte-128 guard protecting live
+  `0.11.4`/`0.11.5` daemons, retries `SQLITE_ERROR` alongside `ReadOnly` when
+  `-wal`/`-shm` is present, and sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` on open
+  (clearing it only after validating `user_version <= SCHEMA_VERSION` so
+  newer-release metadata and WAL files stay untouched). Kept a persistent
+  `sync_fd` for `sync_db_and_wal` (dropped after the SQLite handle) to avoid
+  POSIX `fcntl` lock drops, and routed `LogStore::probe()` and offline
+  `fsck`/`export` tools through `open_existing()`. On non-fatal orderly
+  shutdowns, `RoleState::flush_on_shutdown()` runs bounded best-effort
+  `PRAGMA wal_checkpoint(TRUNCATE)` on `meta.sqlite` and `raft.sqlite` before
+  `sync_db_and_wal()` (finishing sync/flush on checkpoint error while preserving
+  strict meta-before-raft ordering), leaving 0-byte WALs on clean stop and
+  `Exit::LeftBehind`.
+- **Out-of-band pre-delete replacement sync (#1626):** Moved
+  `sync_replacement_before_delete` off the 8 object-write shard queues onto 4
+  dedicated file-sharded sync workers (`SYNC_SHARDS = 4`) coordinated by a
+  unified `DeleteGate` (monotonic sequence fencing, fail-closed `Claim::look`
+  under `DeleteHold::{Meta, ReplacementSync}`, and `shutdown_closed`
+  producer-admission fencing on `drain_in_flight()`), preventing heavy
+  replacement fsyncs from stalling new object writes on the same shard.
+- **Usage test determinism (#1538):** Already included since `0.11.4`/`0.11.5`
+  (`e4e4a90`), fixing `usage.rs::make_room_moves_sole_copies_to_hosts_granted_room`
+  free-space reporting under parallel test runs.
+- **9-voter cluster operations scripts:** Updated `scripts/cluster.env` to move
+  `cassowary` (`10.55.0.8`) and `kakapo` (`10.55.0.7`) into `SPARKNEST_HOSTS`
+  for the 9-voter RDMA fabric layout, and replaced the fixed 5 s post-restart
+  sleep in `scripts/move-host.sh cutover` with a bounded 30 s RDMA link and
+  serving verification loop while propagating `nest` CLI failures.
+
+0.11.4, 0.11.5, and 0.11.6 can run together in one cluster (including
+rollback); schema version stays 4 and no wire formats break.
+
 ## 2026-12-29 — Version 0.11.5: release notes
 
 - **Metadata-durability-gated replica deletes (#1603):** Hold invalidated
